@@ -1,4 +1,5 @@
-use kestrel_core::{camel, router, shield, url_guard, util, ws};
+use crate::core_ffi::{camel, router, shield, url_guard};
+use crate::{util, ws};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};

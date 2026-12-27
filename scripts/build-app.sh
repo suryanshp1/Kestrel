@@ -4,24 +4,29 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "1/4 Building Rust workspace (release: libkestrel_core.a + kestrel CLI)..."
-MACOSX_DEPLOYMENT_TARGET=15.4 cargo build --release --workspace
+echo "1/4 Building Rust workspace (release: shared libkestrel_core.dylib + thin kestrel CLI)..."
+rm -f "$ROOT/target/release/libkestrel_core.a"
+MACOSX_DEPLOYMENT_TARGET=15.4 cargo build --release -p kestrel-core
+MACOSX_DEPLOYMENT_TARGET=15.4 cargo build --release -p kestrel-cli
 
-echo "2/4 Building Swift 6 native macOS app (KestrelApp)..."
-swift build -c release
+echo "2/4 Building Swift 6 native macOS app (KestrelApp, -Osize)..."
+rm -f "$(swift build -c release --show-bin-path 2>/dev/null || true)/KestrelApp"
+swift build -c release -Xswiftc -Osize
 
 SWIFT_BIN="$(swift build -c release --show-bin-path)/KestrelApp"
+DYLIB_BIN="$ROOT/target/release/libkestrel_core.dylib"
 CLI_BIN="$ROOT/target/release/kestrel"
 APP_DIR="$ROOT/dist/Kestrel.app"
 
 echo "3/4 Assembling Kestrel.app bundle..."
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/web" "$APP_DIR/Contents/Resources/extensions"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/web" "$APP_DIR/Contents/Resources/extensions"
 
 if [ ! -f "$ROOT/Resources/AppIcon.icns" ]; then
   python3 "$ROOT/scripts/make-icon.py"
 fi
 cp "$ROOT/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+cp "$DYLIB_BIN" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 cp "$SWIFT_BIN" "$APP_DIR/Contents/MacOS/KestrelApp"
 cp "$CLI_BIN" "$APP_DIR/Contents/MacOS/kestrel"
 cp "$ROOT/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
@@ -29,14 +34,28 @@ cp -R "$ROOT/Resources/web/"* "$APP_DIR/Contents/Resources/web/"
 if [ -d "$ROOT/Resources/extensions" ]; then
   cp -R "$ROOT/Resources/extensions/"* "$APP_DIR/Contents/Resources/extensions/"
 fi
-chmod +x "$APP_DIR/Contents/MacOS/KestrelApp" "$APP_DIR/Contents/MacOS/kestrel"
-strip -x "$APP_DIR/Contents/MacOS/KestrelApp"
+chmod +x "$APP_DIR/Contents/MacOS/KestrelApp" "$APP_DIR/Contents/MacOS/kestrel" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
+install_name_tool -id "@rpath/libkestrel_core.dylib" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/KestrelApp" 2>/dev/null || true
+install_name_tool -delete_rpath "$ROOT/target/release" "$APP_DIR/Contents/MacOS/kestrel" 2>/dev/null || true
+strip "$APP_DIR/Contents/MacOS/KestrelApp"
+strip -x "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 
 echo "4/4 Ad-hoc signing with Hardened Runtime & minimal entitlements..."
-codesign --force --options runtime --entitlements "$ROOT/Resources/Kestrel.entitlements" --sign - "$APP_DIR/Contents/MacOS/kestrel"
-codesign --force --options runtime --entitlements "$ROOT/Resources/Kestrel.entitlements" --sign - "$APP_DIR"
+# Ad-hoc (--sign -) builds carry no Team ID, so macOS Library Validation blocks loading our own
+# bundled libkestrel_core.dylib under --options runtime unless allowed solely for local ad-hoc runs.
+# Production Developer ID builds (scripts/notarize.sh) use Resources/Kestrel.entitlements strictly.
+ADHOC_ENT="$(mktemp -t kestrel-adhoc-ent.XXXXXX.plist)"
+trap 'rm -f "$ADHOC_ENT"' EXIT
+cp "$ROOT/Resources/Kestrel.entitlements" "$ADHOC_ENT"
+/usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ADHOC_ENT" >/dev/null
+codesign --force --options runtime --sign - "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
+codesign --force --options runtime --entitlements "$ADHOC_ENT" --sign - "$APP_DIR/Contents/MacOS/kestrel"
+codesign --force --options runtime --entitlements "$ADHOC_ENT" --sign - "$APP_DIR"
+rm -f "$ADHOC_ENT"
+trap - EXIT
 
 echo ""
 echo "Bundle complete:"
 du -sh "$APP_DIR"
-ls -lh "$APP_DIR/Contents/MacOS/"
+ls -lh "$APP_DIR/Contents/MacOS/" "$APP_DIR/Contents/Frameworks/"

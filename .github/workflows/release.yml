@@ -35,6 +35,7 @@ jobs:
         env:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-release-audit.jsonl
         run: |
+          cargo build --release -p kestrel-core
           cargo test --workspace --release
           make dmg
           make test-swift

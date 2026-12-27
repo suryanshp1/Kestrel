@@ -17,6 +17,9 @@ DMG="$ROOT/dist/Kestrel-0.1.0-arm64.dmg"
 
 echo "Signing with Developer ID & Hardened Runtime..."
 codesign --force --options runtime --timestamp \
+  --sign "$DEVELOPER_ID_APP" "$APP/Contents/Frameworks/libkestrel_core.dylib"
+
+codesign --force --options runtime --timestamp \
   --entitlements "$ROOT/Resources/Kestrel.entitlements" \
   --sign "$DEVELOPER_ID_APP" "$APP/Contents/MacOS/kestrel"
 

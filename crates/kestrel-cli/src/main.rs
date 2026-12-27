@@ -1,14 +1,18 @@
 mod bidi;
 mod cdp;
+mod core_ffi;
 mod mcp;
 mod mcp_tools;
+#[path = "../../kestrel-core/src/util.rs"]
+pub mod util;
+#[path = "../../kestrel-core/src/ws.rs"]
+pub mod ws;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kestrel_core::{camel, camel_pipeline, extension_audit, filters, http_client, importer, router, shield, url_guard, vault, worker_pool};
+use crate::core_ffi::{camel, camel_pipeline, extension_audit, filters, http_client, importer, router, shield, url_guard, vault, worker_pool};
 use serde_json::json;
 use std::env;
 use std::fs;
-use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -459,37 +463,8 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
         "bench" => {
-            let sample_urls = [
-                "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
-                "https://doubleclick.net/pixel.gif",
-                "https://cdn.jsdelivr.net/npm/app.js",
-                "https://github.com/rust-lang/rust",
-                "https://analytics.tiktok.com/i18n/pixel/events.js",
-            ];
-            let iters = 1000usize;
-            let t0 = Instant::now();
-            let mut blocked = 0usize;
-            for i in 0..iters {
-                if shield::check_url(sample_urls[i % sample_urls.len()], "https://news.example.com", "script").blocked {
-                    blocked += 1;
-                }
-            }
-            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-            let avg_us = elapsed_us / iters as f64;
-            let sla_pass = avg_us < 15.0;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "benchmark": "adblock-rust lookup microbenchmark",
-                    "iterations": iters,
-                    "blocked_count": blocked,
-                    "total_ms": (elapsed_us / 1000.0),
-                    "avg_us_per_lookup": avg_us,
-                    "sla_target_us": 15.0,
-                    "sla_pass": sla_pass
-                }))
-                .unwrap()
-            );
+            let out = shield::bench(1000);
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
         "pin" => {
             // ASI04 cryptographic SHA-256 fingerprint for MCP binary / config supply-chain pinning.

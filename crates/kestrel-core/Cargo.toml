@@ -6,7 +6,7 @@ license.workspace = true
 
 [lib]
 name = "kestrel_core"
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "content-blocking"] }

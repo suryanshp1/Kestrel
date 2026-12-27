@@ -1,6 +1,7 @@
 .PHONY: test test-swift build app dmg verify-web clean
 
 test:
+	cargo build -p kestrel-core
 	cargo test --workspace
 	$(MAKE) test-swift
 	KESTREL_AUDIT_PATH="$$(mktemp -t kestrel-redteam.XXXXXX)" sh -c './target/release/kestrel redteam || cargo run --bin kestrel -- redteam'
@@ -11,13 +12,15 @@ test-swift:
 			-Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
 			-Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
 			-Xlinker -F -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-			-Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks; \
+			-Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+			-Xlinker -rpath -Xlinker "$$PWD/target/release"; \
 	else \
-		swift test; \
+		swift test -Xlinker -rpath -Xlinker "$$PWD/target/release"; \
 	fi
 
 build:
-	cargo build --release --workspace
+	cargo build --release -p kestrel-core
+	cargo build --release -p kestrel-cli
 	swift build -c release
 
 app:

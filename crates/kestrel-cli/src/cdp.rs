@@ -6,7 +6,8 @@
 //!   ws://127.0.0.1:<port>/devtools/browser
 
 use crate::mcp::{self, ForwardResult};
-use kestrel_core::{camel, url_guard, util, ws};
+use crate::core_ffi::{camel, url_guard};
+use crate::{util, ws};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Write};

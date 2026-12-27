@@ -142,6 +142,98 @@ pub extern "C" fn kestrel_url_validate(
 }
 
 #[no_mangle]
+pub extern "C" fn kestrel_url_validate_ex(
+    raw_url: *const c_char,
+    policy_profile: *const c_char,
+    allow_private_network: bool,
+) -> *mut c_char {
+    let u = from_c_str(raw_url);
+    let p = from_c_str(policy_profile);
+    ffi_guard_string(move || {
+        let res = url_guard::validate_url_with_options(&u, &p, allow_private_network);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kestrel_html_to_markdown(
+    html: *const c_char,
+    max_chars: u32,
+) -> *mut c_char {
+    let h = from_c_str(html);
+    ffi_guard_string(move || router::html_to_markdown(&h, max_chars as usize))
+}
+
+#[no_mangle]
+pub extern "C" fn kestrel_http_fetch(
+    url: *const c_char,
+    policy_profile: *const c_char,
+    allow_private_network: bool,
+    max_time_secs: u32,
+) -> *mut c_char {
+    let u = from_c_str(url);
+    let p = from_c_str(policy_profile);
+    ffi_guard_string(move || {
+        let mut opts = crate::http_client::HttpFetchOptions::zero_paint(&p);
+        opts.allow_private_network = allow_private_network;
+        opts.max_time_secs = max_time_secs;
+        match crate::http_client::fetch_checked(&u, &opts) {
+            Ok((status, final_url, body)) => serde_json::json!({
+                "ok": true,
+                "status": status,
+                "final_url": final_url,
+                "body": body,
+            })
+            .to_string(),
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "error": err,
+            })
+            .to_string(),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kestrel_shield_bench(iterations: u32) -> *mut c_char {
+    ffi_guard_string(move || {
+        let sample_urls = [
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://doubleclick.net/pixel.gif",
+            "https://cdn.jsdelivr.net/npm/app.js",
+            "https://github.com/rust-lang/rust",
+            "https://analytics.tiktok.com/i18n/pixel/events.js",
+        ];
+        let iters = iterations.max(1) as usize;
+        let t0 = std::time::Instant::now();
+        let mut blocked = 0usize;
+        for i in 0..iters {
+            if shield::check_url(
+                sample_urls[i % sample_urls.len()],
+                "https://news.example.com",
+                "script",
+            )
+            .blocked
+            {
+                blocked += 1;
+            }
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        let avg_us = elapsed_us / iters as f64;
+        serde_json::json!({
+            "benchmark": "adblock-rust lookup microbenchmark",
+            "iterations": iters,
+            "blocked_count": blocked,
+            "total_ms": elapsed_us / 1000.0,
+            "avg_us_per_lookup": avg_us,
+            "sla_target_us": 15.0,
+            "sla_pass": avg_us < 15.0
+        })
+        .to_string()
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn kestrel_url_clean_tracking(raw_url: *const c_char) -> *mut c_char {
     let u = from_c_str(raw_url);
     ffi_guard_string(move || url_guard::clean_tracking_url(&u))

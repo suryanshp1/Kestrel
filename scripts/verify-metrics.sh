@@ -32,6 +32,9 @@ echo "--- OWASP Agentic Top 10 Red-Team (ASI01-ASI10, SLA = 0%) ---"
 echo ""
 echo "--- ASI04 MCP Binary SHA-256 Pin ---"
 "$CLI" pin "$CLI"
+if [ -f "$APP/Contents/Frameworks/libkestrel_core.dylib" ]; then
+  "$CLI" pin "$APP/Contents/Frameworks/libkestrel_core.dylib"
+fi
 
 echo ""
 echo "--- CaMeL Dual-LLM Pipeline Smoke Test ---"

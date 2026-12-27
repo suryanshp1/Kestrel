@@ -1,5 +1,6 @@
 use crate::mcp_tools::{format_live_tool_response, tool_definitions, wrap_untrusted_content};
-use kestrel_core::{camel, camel_pipeline, filters, router, shield, url_guard, util, worker_pool};
+use crate::core_ffi::{camel, camel_pipeline, filters, router, shield, url_guard, worker_pool};
+use crate::util;
 use serde_json::{json, Value};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

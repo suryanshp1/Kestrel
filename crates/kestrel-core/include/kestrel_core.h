@@ -38,6 +38,16 @@ char *kestrel_shield_stats(void);
 /* --- Strict URL Guard (OWASP ASI01 / ASI05) --- */
 /* Validates URL against RFC rules, rejects userinfo@ bypasses and prompt-smuggling query params. */
 char *kestrel_url_validate(const char *raw_url, const char *policy_profile);
+char *kestrel_url_validate_ex(const char *raw_url, const char *policy_profile, bool allow_private_network);
+
+/* Runs adblock-rust lookup microbenchmark inside core (no per-lookup JSON/FFI overhead). */
+char *kestrel_shield_bench(uint32_t iterations);
+
+/* Zero-paint HTTP fetch checked against URL Guard & redirect rules. */
+char *kestrel_http_fetch(const char *url, const char *policy_profile, bool allow_private_network, uint32_t max_time_secs);
+
+/* Converts sanitized HTML into readable markdown text. */
+char *kestrel_html_to_markdown(const char *html, uint32_t max_chars);
 
 /* Strips known tracking query params ($removeparam). Returns cleaned URL string. */
 char *kestrel_url_clean_tracking(const char *raw_url);

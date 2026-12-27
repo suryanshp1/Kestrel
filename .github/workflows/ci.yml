@@ -42,12 +42,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets
+        run: |
+          cargo build -p kestrel-core
+          cargo clippy --workspace --all-targets
 
       - name: Run Rust workspace tests
         env:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-rust-audit.jsonl
-        run: cargo test --workspace
+        run: |
+          cargo build -p kestrel-core
+          cargo test --workspace
 
       - name: Build release app bundle & DMG
         run: make dmg
