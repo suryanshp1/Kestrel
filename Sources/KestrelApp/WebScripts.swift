@@ -434,6 +434,296 @@ enum KestrelWebScripts {
         return "\(arr)[0]"
     }
 
+    /// Chrome/Brave-style single-window HTML5 Fullscreen API bridge.
+    /// Keeps the WKWebView mounted in MainWindowController (no detached WKFullScreenWindow or
+    /// placeholder-view flash), expands the target element edge-to-edge on pure #000000 black,
+    /// and coordinates with NSWindow.toggleFullScreen(_:) so YouTube enters/exits cleanly.
+    static let elementFullscreenBridgeJS = #"""
+    (() => {
+      'use strict';
+      if (location.protocol === 'kestrel:' || window.__kestrelFullscreenBridgeInstalled) return;
+      window.__kestrelFullscreenBridgeInstalled = true;
+
+      const STYLE_ID = '__kestrel-fullscreen-style';
+      const CSS_TEXT = [
+        'html[data-kestrel-fs="1"], html[data-kestrel-fs="1"] body {',
+        '  overflow: hidden !important;',
+        '  background: #000 !important;',
+        '}',
+        '[data-kestrel-fs-ancestor="1"] {',
+        '  transform: none !important;',
+        '  -webkit-transform: none !important;',
+        '  filter: none !important;',
+        '  -webkit-filter: none !important;',
+        '  backdrop-filter: none !important;',
+        '  -webkit-backdrop-filter: none !important;',
+        '  perspective: none !important;',
+        '  clip-path: none !important;',
+        '  contain: none !important;',
+        '  will-change: auto !important;',
+        '  overflow: visible !important;',
+        '  z-index: auto !important;',
+        '  opacity: 1 !important;',
+        '}',
+        '[data-kestrel-fs-el="1"] {',
+        '  position: fixed !important;',
+        '  top: 0 !important;',
+        '  left: 0 !important;',
+        '  right: 0 !important;',
+        '  bottom: 0 !important;',
+        '  width: 100vw !important;',
+        '  height: 100vh !important;',
+        '  max-width: none !important;',
+        '  max-height: none !important;',
+        '  min-width: 0 !important;',
+        '  min-height: 0 !important;',
+        '  margin: 0 !important;',
+        '  padding: 0 !important;',
+        '  border: 0 !important;',
+        '  border-radius: 0 !important;',
+        '  transform: none !important;',
+        '  z-index: 2147483647 !important;',
+        '  background: #000 !important;',
+        '  box-sizing: border-box !important;',
+        '}',
+        'video[data-kestrel-fs-el="1"] {',
+        '  object-fit: contain !important;',
+        '}'
+      ].join('\n');
+
+      let fsElement = null;
+      let activeChildFrame = null;
+      let savedScroll = null;
+      let exitWaiters = [];
+      let exitFallbackTimer = null;
+      const isTopFrame = (window.top === window.self);
+
+      const ensureStyle = () => {
+        if (document.getElementById(STYLE_ID)) return;
+        const style = document.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent = CSS_TEXT;
+        (document.head || document.documentElement).appendChild(style);
+      };
+
+      const dispatchFSChange = (target) => {
+        const node = (target && target.isConnected) ? target : document;
+        try { node.dispatchEvent(new Event('fullscreenchange', { bubbles: true, composed: true })); } catch (_) {}
+        try { node.dispatchEvent(new Event('webkitfullscreenchange', { bubbles: true, composed: true })); } catch (_) {}
+      };
+
+      const dispatchResize = () => {
+        try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+      };
+
+      const markFullscreenDOM = (el) => {
+        ensureStyle();
+        clearFullscreenDOM();
+        if (isTopFrame) {
+          savedScroll = { x: window.scrollX || 0, y: window.scrollY || 0 };
+        }
+        el.setAttribute('data-kestrel-fs-el', '1');
+        let p = el.parentElement;
+        while (p && p !== document.documentElement) {
+          p.setAttribute('data-kestrel-fs-ancestor', '1');
+          p = p.parentElement;
+        }
+        document.documentElement.setAttribute('data-kestrel-fs', '1');
+      };
+
+      const clearFullscreenDOM = () => {
+        document.documentElement.removeAttribute('data-kestrel-fs');
+        document.querySelectorAll('[data-kestrel-fs-el="1"]').forEach((n) => n.removeAttribute('data-kestrel-fs-el'));
+        document.querySelectorAll('[data-kestrel-fs-ancestor="1"]').forEach((n) => n.removeAttribute('data-kestrel-fs-ancestor'));
+      };
+
+      const resolveExitWaiters = () => {
+        if (exitFallbackTimer) {
+          clearTimeout(exitFallbackTimer);
+          exitFallbackTimer = null;
+        }
+        const pending = exitWaiters;
+        exitWaiters = [];
+        pending.forEach((r) => { try { r(); } catch (_) {} });
+      };
+
+      const applyDOMExit = () => {
+        const prev = fsElement;
+        const child = activeChildFrame;
+        fsElement = null;
+        activeChildFrame = null;
+        clearFullscreenDOM();
+        if (child && child.contentWindow) {
+          try { child.contentWindow.postMessage({ __kestrelFs: 'applyExit' }, '*'); } catch (_) {}
+        }
+        if (prev || child) {
+          dispatchFSChange(prev || document);
+        }
+        if (savedScroll) {
+          const sx = savedScroll.x;
+          const sy = savedScroll.y;
+          savedScroll = null;
+          requestAnimationFrame(() => {
+            try { window.scrollTo({ left: sx, top: sy, behavior: 'instant' }); } catch (_) {}
+            dispatchResize();
+          });
+        } else {
+          requestAnimationFrame(dispatchResize);
+        }
+        resolveExitWaiters();
+      };
+
+      window.__kestrelApplyFullscreenExit = applyDOMExit;
+      window.__kestrelNotifyFullscreenResize = () => {
+        requestAnimationFrame(() => {
+          dispatchResize();
+          setTimeout(dispatchResize, 60);
+        });
+      };
+
+      const postNative = (type) => {
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kestrel) {
+            window.webkit.messageHandlers.kestrel.postMessage({ type });
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      const enterElement = (el) => {
+        if (!el || el.nodeType !== 1) return Promise.reject(new TypeError('Invalid fullscreen element'));
+        if (fsElement === el) return Promise.resolve();
+        markFullscreenDOM(el);
+        fsElement = el;
+        dispatchFSChange(el);
+        if (isTopFrame) {
+          postNative('enterElementFullscreen');
+        } else {
+          try { window.parent.postMessage({ __kestrelFs: 'enter' }, '*'); } catch (_) {}
+        }
+        requestAnimationFrame(dispatchResize);
+        return Promise.resolve();
+      };
+
+      const requestExit = () => {
+        if (!fsElement && !activeChildFrame) return Promise.resolve();
+        return new Promise((resolve) => {
+          exitWaiters.push(resolve);
+          if (isTopFrame) {
+            const sent = postNative('exitElementFullscreen');
+            if (!sent) {
+              applyDOMExit();
+              return;
+            }
+          } else {
+            try { window.parent.postMessage({ __kestrelFs: 'exit' }, '*'); } catch (_) {}
+          }
+          if (!exitFallbackTimer) {
+            exitFallbackTimer = setTimeout(applyDOMExit, 1200);
+          }
+        });
+      };
+
+      const defineGetter = (proto, prop, getter) => {
+        try {
+          Object.defineProperty(proto, prop, {
+            configurable: true,
+            enumerable: true,
+            get: getter
+          });
+        } catch (_) {}
+      };
+
+      const defineMethod = (proto, prop, fn) => {
+        try {
+          Object.defineProperty(proto, prop, {
+            configurable: true,
+            writable: true,
+            value: fn
+          });
+        } catch (_) {}
+      };
+
+      defineMethod(Element.prototype, 'requestFullscreen', function() { return enterElement(this); });
+      defineMethod(Element.prototype, 'webkitRequestFullscreen', function() { return enterElement(this); });
+      defineMethod(Element.prototype, 'webkitRequestFullScreen', function() { return enterElement(this); });
+
+      defineMethod(Document.prototype, 'exitFullscreen', requestExit);
+      defineMethod(Document.prototype, 'webkitExitFullscreen', requestExit);
+      defineMethod(Document.prototype, 'webkitCancelFullScreen', requestExit);
+
+      const getFSEl = () => fsElement;
+      const getFSActive = () => Boolean(fsElement);
+      defineGetter(Document.prototype, 'fullscreenElement', getFSEl);
+      defineGetter(Document.prototype, 'webkitFullscreenElement', getFSEl);
+      defineGetter(Document.prototype, 'webkitCurrentFullScreenElement', getFSEl);
+      defineGetter(Document.prototype, 'fullscreen', getFSActive);
+      defineGetter(Document.prototype, 'webkitIsFullScreen', getFSActive);
+      defineGetter(Document.prototype, 'fullscreenEnabled', () => true);
+      defineGetter(Document.prototype, 'webkitFullscreenEnabled', () => true);
+
+      if (typeof ShadowRoot !== 'undefined') {
+        defineGetter(ShadowRoot.prototype, 'fullscreenElement', getFSEl);
+      }
+
+      // Cross-origin iframe propagation verified strictly against child iframe contentWindow or parent.
+      window.addEventListener('message', (e) => {
+        const d = e.data;
+        if (!d || typeof d !== 'object' || typeof d.__kestrelFs !== 'string') return;
+        if (d.__kestrelFs === 'applyExit') {
+          if (!isTopFrame && e.source === window.parent) {
+            applyDOMExit();
+          }
+          return;
+        }
+        if (d.__kestrelFs === 'enter') {
+          const iframes = document.querySelectorAll('iframe');
+          for (const frame of iframes) {
+            if (frame.contentWindow === e.source) {
+              activeChildFrame = frame;
+              markFullscreenDOM(frame);
+              fsElement = frame;
+              dispatchFSChange(frame);
+              if (isTopFrame) {
+                postNative('enterElementFullscreen');
+              } else {
+                try { window.parent.postMessage({ __kestrelFs: 'enter' }, '*'); } catch (_) {}
+              }
+              requestAnimationFrame(dispatchResize);
+              break;
+            }
+          }
+          return;
+        }
+        if (d.__kestrelFs === 'exit') {
+          if (activeChildFrame && activeChildFrame.contentWindow === e.source) {
+            requestExit();
+          }
+        }
+      });
+
+      // Match Chrome/Brave: Escape immediately exits active fullscreen.
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && (fsElement || activeChildFrame)) {
+          e.preventDefault();
+          e.stopPropagation();
+          requestExit();
+        }
+      }, true);
+
+      // Ensure native window chrome always restores if the page unloads while fullscreen.
+      window.addEventListener('pagehide', () => {
+        if (isTopFrame && (fsElement || activeChildFrame)) {
+          clearFullscreenDOM();
+          fsElement = null;
+          activeChildFrame = null;
+          postNative('exitElementFullscreen');
+        }
+      });
+    })();
+    """#
+
     static func clickRefJS(
         _ refID: String,
         expectedEpoch: Int? = nil,

@@ -20,12 +20,12 @@ extension MainWindowController {
         devToolsHeightConstraint = hConstraint
 
         NSLayoutConstraint.activate([
-            newWebBottom,
             dt.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
             dt.trailingAnchor.constraint(equalTo: agentDrawer.leadingAnchor),
             dt.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             hConstraint,
         ])
+        newWebBottom.isActive = !isElementFullscreenActive
 
         dt.onClose = { [weak self] in self?.closeDevTools() }
         dt.onResizeDelta = { [weak self] dy in self?.resizeDevTools(by: dy) }
@@ -96,6 +96,9 @@ extension MainWindowController {
     }
 
     func openDevTools(tab: DevToolsTab = .elements, inspectPoint: (Int, Int)? = nil) {
+        if isElementFullscreenActive, let activeID = store.activeTabID {
+            requestExitElementFullscreen(tabID: activeID)
+        }
         let dt = ensureDevToolsView()
         let wasClosed = !isDevToolsOpen
         isDevToolsOpen = true

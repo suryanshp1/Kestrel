@@ -10,6 +10,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebarOpen ? 12 : 74
     }
 
+    nonisolated static func toolbarLeadingInset(sidebarOpen: Bool, isWindowFullScreen: Bool) -> CGFloat {
+        isWindowFullScreen ? 12 : trafficLightSafeInset(sidebarOpen: sidebarOpen)
+    }
+
     let store: BrowserStore
     private let agentEngine: AgentEngine
     var onWindowClosed: ((MainWindowController) -> Void)?
@@ -19,9 +23,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let sidebarResizeHandle = SidebarResizeHandleView()
     let agentDrawer: AgentDrawerView
     private let toolbar = NSView()
+    private let topRule = NSBox()
     private var sidebarWidthConstraint: NSLayoutConstraint!
     private var leftStackLeadingConstraint: NSLayoutConstraint!
     private var drawerWidthConstraint: NSLayoutConstraint!
+    private var webContainerTopConstraint: NSLayoutConstraint!
+    private var webContainerLeadingConstraint: NSLayoutConstraint!
+    private var webContainerTrailingConstraint: NSLayoutConstraint!
+    private var fsEdgeConstraints: [NSLayoutConstraint] = []
+    private var fullscreenState = FullscreenTransitionState()
     private var expandedSidebarWidth: CGFloat = SidebarResizePolicy.clampPersistedWidth(
         UserDefaults.standard.double(forKey: SidebarResizePolicy.persistenceKey)
     )
@@ -41,6 +51,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     var devToolsHeightConstraint: NSLayoutConstraint?
     var webContainerBottomConstraint: NSLayoutConstraint?
     var isDevToolsOpen = false
+    var isElementFullscreenActive: Bool { fullscreenState.isElementFullscreenActive }
     var devToolsHeight: CGFloat = 272
     var attachedConsoleTabID: UUID?
     var sourceWindow: NSWindow?
@@ -71,6 +82,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
         win.minSize = NSSize(width: 820, height: 540)
         win.backgroundColor = KestrelTheme.ground
+        win.collectionBehavior = [.fullScreenPrimary]
         if store.isPrivate {
             win.cascadeTopLeft(from: NSPoint(x: 120, y: 860))
         } else {
@@ -136,8 +148,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     private func refreshAppearance() {
+        guard !fullscreenState.isElementFullscreenActive else { return }
         window?.backgroundColor = KestrelTheme.ground
         window?.contentView?.layer?.backgroundColor = KestrelTheme.ground.cgColor
+        webContainer.layer?.backgroundColor = KestrelTheme.ground.cgColor
         toolbar.layer?.backgroundColor = KestrelTheme.ground.cgColor
     }
 
@@ -150,7 +164,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         toolbar.layer?.backgroundColor = KestrelTheme.ground.cgColor
         toolbar.translatesAutoresizingMaskIntoConstraints = false
 
-        let topRule = NSBox()
         topRule.boxType = .separator
         topRule.translatesAutoresizingMaskIntoConstraints = false
 
@@ -204,6 +217,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         toolbar.addSubview(rightStack)
 
         sidebar.translatesAutoresizingMaskIntoConstraints = false
+        webContainer.wantsLayer = true
+        webContainer.layer?.backgroundColor = KestrelTheme.ground.cgColor
         webContainer.translatesAutoresizingMaskIntoConstraints = false
         agentDrawer.translatesAutoresizingMaskIntoConstraints = false
         agentDrawer.isHidden = true
@@ -250,8 +265,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebar.updateLayoutDensity(width: expandedSidebarWidth)
         leftStackLeadingConstraint = leftStack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: Self.trafficLightSafeInset(sidebarOpen: true))
         drawerWidthConstraint = agentDrawer.widthAnchor.constraint(equalToConstant: 0)
+        let webTop = webContainer.topAnchor.constraint(equalTo: topRule.bottomAnchor)
+        let webLeading = webContainer.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor)
+        let webTrailing = webContainer.trailingAnchor.constraint(equalTo: agentDrawer.leadingAnchor)
         let webBottom = webContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        webContainerTopConstraint = webTop
+        webContainerLeadingConstraint = webLeading
+        webContainerTrailingConstraint = webTrailing
         webContainerBottomConstraint = webBottom
+        fsEdgeConstraints = [
+            webContainer.topAnchor.constraint(equalTo: root.topAnchor),
+            webContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            webContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ]
 
         NSLayoutConstraint.activate([
             sidebar.topAnchor.constraint(equalTo: root.topAnchor),
@@ -284,9 +311,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             topRule.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
             topRule.heightAnchor.constraint(equalToConstant: 1),
 
-            webContainer.topAnchor.constraint(equalTo: topRule.bottomAnchor),
-            webContainer.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            webContainer.trailingAnchor.constraint(equalTo: agentDrawer.leadingAnchor),
+            webTop,
+            webLeading,
+            webTrailing,
             webBottom,
 
             findBar.topAnchor.constraint(equalTo: webContainer.topAnchor, constant: 10),
@@ -321,6 +348,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         store.onDirty = { [weak self] flags in self?.handleStoreDirty(flags) }
         store.onCloseTab = { [weak self] tabID in
             guard let self else { return }
+            if self.fullscreenState.owningTabID == tabID {
+                self.requestExitElementFullscreen(tabID: tabID)
+            }
             if let removed = self.hosts.removeValue(forKey: tabID) {
                 removed.teardown()
             }
@@ -400,6 +430,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     private func evictHostForHibernation(tabID: UUID) {
+        if fullscreenState.owningTabID == tabID {
+            requestExitElementFullscreen(tabID: tabID)
+        }
         guard let existing = hosts.removeValue(forKey: tabID) else { return }
         if lastRenderedTabIDs.contains(tabID) {
             lastRenderedTabIDs = []
@@ -453,8 +486,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     func refreshAll() {
+        if let ownerID = fullscreenState.owningTabID, store.activeTabID != ownerID {
+            requestExitElementFullscreen(tabID: ownerID)
+        }
         sidebar.reload()
-        if isDrawerOpen {
+        if isDrawerOpen && !fullscreenState.isElementFullscreenActive {
             agentDrawer.reload()
         }
         renderActiveWebViews()
@@ -487,7 +523,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         let desiredLayout: SplitLayout
         let desiredIDs: [UUID]
 
-        if store.splitLayout == .quad && store.splitTabIDs.count >= 4 {
+        if let ownerID = fullscreenState.owningTabID,
+           store.tabs.contains(where: { $0.id == ownerID }) {
+            desiredLayout = .single
+            desiredIDs = [ownerID]
+        } else if store.splitLayout == .quad && store.splitTabIDs.count >= 4 {
             let valid = store.splitTabIDs.prefix(4).compactMap { id in store.tabs.first(where: { $0.id == id })?.id }
             if valid.count == 4 {
                 desiredLayout = .quad
@@ -708,6 +748,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     @objc private func cycleSplitView() { store.cycleSplitLayout() }
 
     func windowDidResize(_ notification: Notification) {
+        guard !fullscreenState.isElementFullscreenActive else { return }
         guard isSidebarOpen, let winW = window?.contentView?.bounds.width else { return }
         let reserved: CGFloat = isDrawerOpen ? drawerWidthConstraint.constant : 0
         let maxW = SidebarResizePolicy.effectiveMaxWidth(windowWidth: winW, reservedTrailingWidth: reserved)
@@ -764,6 +805,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     @objc func toggleSidebar() {
+        guard !fullscreenState.isElementFullscreenActive else { return }
         isSidebarOpen.toggle()
         if isSidebarOpen {
             let winW = window?.contentView?.bounds.width ?? 1320
@@ -774,7 +816,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
         sidebarResizeHandle.isHidden = !isSidebarOpen
         sidebarWidthConstraint.constant = isSidebarOpen ? expandedSidebarWidth : 0
-        leftStackLeadingConstraint.constant = Self.trafficLightSafeInset(sidebarOpen: isSidebarOpen)
+        leftStackLeadingConstraint.constant = Self.toolbarLeadingInset(
+            sidebarOpen: isSidebarOpen,
+            isWindowFullScreen: fullscreenState.isWindowFullScreen
+        )
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             window?.contentView?.layoutSubtreeIfNeeded()
@@ -782,6 +827,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     @objc func toggleAgentDrawer() {
+        guard !fullscreenState.isElementFullscreenActive else { return }
         isDrawerOpen.toggle()
         if isDrawerOpen { agentDrawer.isHidden = false }
         drawerWidthConstraint.constant = isDrawerOpen ? 316 : 0
@@ -914,4 +960,208 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
     func activeAgentCount() -> Int { agentEngine.activeTaskCount }
     func triggerKillSwitch() { agentEngine.killAll(); refreshAll() }
+
+    // MARK: - Chrome/Brave-style Single-Window Element Fullscreen
+
+    private func applyElementFullscreenChromeHidden(_ hidden: Bool, restore snapshot: ElementFullscreenSnapshot? = nil) {
+        guard let root = window?.contentView else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if hidden {
+            window?.backgroundColor = .black
+            root.layer?.backgroundColor = NSColor.black.cgColor
+            webContainer.layer?.backgroundColor = NSColor.black.cgColor
+            if let ownerID = fullscreenState.owningTabID, let wv = hosts[ownerID]?.webView {
+                wv.underPageBackgroundColor = .black
+                wv.layer?.backgroundColor = NSColor.black.cgColor
+            }
+            sidebar.isHidden = true
+            sidebarResizeHandle.isHidden = true
+            toolbar.isHidden = true
+            topRule.isHidden = true
+            findBar.isHidden = true
+            agentDrawer.isHidden = true
+            devToolsView?.isHidden = true
+
+            webContainerTopConstraint.isActive = false
+            webContainerLeadingConstraint.isActive = false
+            webContainerTrailingConstraint.isActive = false
+            webContainerBottomConstraint?.isActive = false
+            NSLayoutConstraint.activate(fsEdgeConstraints)
+        } else {
+            NSLayoutConstraint.deactivate(fsEdgeConstraints)
+            webContainerTopConstraint.isActive = true
+            webContainerLeadingConstraint.isActive = true
+            webContainerTrailingConstraint.isActive = true
+            webContainerBottomConstraint?.isActive = true
+
+            let sidebarOpen = snapshot?.wasSidebarOpen ?? isSidebarOpen
+            let drawerOpen = snapshot?.wasDrawerOpen ?? isDrawerOpen
+            let devToolsOpen = snapshot?.wasDevToolsOpen ?? isDevToolsOpen
+            let findBarVisible = snapshot?.wasFindBarVisible ?? false
+
+            sidebar.isHidden = false
+            sidebarResizeHandle.isHidden = !sidebarOpen
+            toolbar.isHidden = false
+            topRule.isHidden = false
+            findBar.isHidden = !findBarVisible
+            agentDrawer.isHidden = !drawerOpen
+            devToolsView?.isHidden = !devToolsOpen
+
+            window?.backgroundColor = KestrelTheme.ground
+            root.layer?.backgroundColor = KestrelTheme.ground.cgColor
+            webContainer.layer?.backgroundColor = KestrelTheme.ground.cgColor
+            toolbar.layer?.backgroundColor = KestrelTheme.ground.cgColor
+            leftStackLeadingConstraint.constant = Self.toolbarLeadingInset(
+                sidebarOpen: sidebarOpen,
+                isWindowFullScreen: fullscreenState.isWindowFullScreen
+            )
+            if let tabID = snapshot?.tabID ?? store.activeTabID, let wv = hosts[tabID]?.webView {
+                wv.underPageBackgroundColor = KestrelTheme.ground
+                wv.layer?.backgroundColor = nil
+            }
+        }
+
+        root.layoutSubtreeIfNeeded()
+        CATransaction.commit()
+    }
+
+    private func executeWindowFullScreenAction(_ action: WindowFullScreenAction) {
+        guard let window else { return }
+        switch action {
+        case .none:
+            break
+        case .enter:
+            if !window.styleMask.contains(.fullScreen) {
+                window.toggleFullScreen(nil)
+            }
+        case .exit:
+            if window.styleMask.contains(.fullScreen) {
+                window.toggleFullScreen(nil)
+            }
+        }
+    }
+
+    func requestEnterElementFullscreen(tabID: UUID) -> Bool {
+        guard let window, store.activeTabID == tabID else { return false }
+        let currentlyWindowFS = window.styleMask.contains(.fullScreen)
+        fullscreenState.syncWindowFullScreen(currentlyWindowFS)
+
+        let snapshot = ElementFullscreenSnapshot(
+            tabID: tabID,
+            wasWindowFullScreen: currentlyWindowFS,
+            wasSidebarOpen: isSidebarOpen,
+            wasDrawerOpen: isDrawerOpen,
+            wasDevToolsOpen: isDevToolsOpen,
+            wasFindBarVisible: !findBar.isHidden
+        )
+        let result = fullscreenState.beginElementFullscreen(snapshot)
+        guard result.accepted else { return false }
+
+        applyElementFullscreenChromeHidden(true)
+        renderActiveWebViews()
+        executeWindowFullScreenAction(result.windowAction)
+        hosts[tabID]?.notifyFullscreenResizeInJS()
+        return true
+    }
+
+    func requestExitElementFullscreen(tabID: UUID) {
+        let result = fullscreenState.requestExitElementFullscreen(for: tabID)
+        guard let snap = result.snapshot else {
+            hosts[tabID]?.exitElementFullscreenInJS()
+            return
+        }
+        if result.shouldApplyDOMAndChromeNow {
+            applyElementFullscreenChromeHidden(false, restore: snap)
+            renderActiveWebViews()
+            hosts[snap.tabID]?.exitElementFullscreenInJS()
+        } else {
+            executeWindowFullScreenAction(result.windowAction)
+        }
+    }
+
+    func tabDidCommitMainFrameNavigation(tabID: UUID) {
+        if fullscreenState.owningTabID == tabID {
+            requestExitElementFullscreen(tabID: tabID)
+        }
+    }
+
+    func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState) {
+        guard tabID == store.activeTabID, let wv = hosts[tabID]?.webView else { return }
+        switch state {
+        case .enteringFullscreen, .inFullscreen:
+            wv.underPageBackgroundColor = .black
+            webContainer.layer?.backgroundColor = NSColor.black.cgColor
+        case .exitingFullscreen, .notInFullscreen:
+            if !fullscreenState.isElementFullscreenActive {
+                wv.underPageBackgroundColor = KestrelTheme.ground
+                webContainer.layer?.backgroundColor = KestrelTheme.ground.cgColor
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        fullscreenState.windowWillEnterFullScreen()
+        leftStackLeadingConstraint.constant = Self.toolbarLeadingInset(
+            sidebarOpen: isSidebarOpen,
+            isWindowFullScreen: true
+        )
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        let action = fullscreenState.windowDidEnterFullScreen()
+        if let ownerID = fullscreenState.owningTabID {
+            hosts[ownerID]?.notifyFullscreenResizeInJS()
+        }
+        executeWindowFullScreenAction(action)
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        fullscreenState.windowWillExitFullScreen()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        let result = fullscreenState.windowDidExitFullScreen()
+        if let snap = result.restoreSnapshot {
+            applyElementFullscreenChromeHidden(false, restore: snap)
+            renderActiveWebViews()
+            if result.shouldNotifyJSExit {
+                hosts[snap.tabID]?.exitElementFullscreenInJS()
+            }
+        } else {
+            leftStackLeadingConstraint.constant = Self.toolbarLeadingInset(
+                sidebarOpen: isSidebarOpen,
+                isWindowFullScreen: false
+            )
+            if result.shouldNotifyJSExit, let activeID = store.activeTabID {
+                hosts[activeID]?.exitElementFullscreenInJS()
+            }
+        }
+        executeWindowFullScreenAction(result.windowAction)
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        let result = fullscreenState.windowDidFailToEnterFullScreen()
+        if let snap = result.restoreSnapshot {
+            applyElementFullscreenChromeHidden(false, restore: snap)
+            renderActiveWebViews()
+            if result.shouldNotifyJSExit {
+                hosts[snap.tabID]?.exitElementFullscreenInJS()
+            }
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        let result = fullscreenState.windowDidFailToExitFullScreen()
+        if let snap = result.restoreSnapshot {
+            applyElementFullscreenChromeHidden(false, restore: snap)
+            renderActiveWebViews()
+            if result.shouldNotifyJSExit {
+                hosts[snap.tabID]?.exitElementFullscreenInJS()
+            }
+        }
+    }
 }

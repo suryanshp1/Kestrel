@@ -99,6 +99,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private let shieldWorld = WKContentWorld.world(name: "kestrel-shield")
     private let devtoolsWorld = WKContentWorld.world(name: "kestrel-devtools")
     private var progressObservation: NSKeyValueObservation?
+    private var fullscreenObservation: NSKeyValueObservation?
     private var isCurrentlyLoading = false
     private var hasCompletedAnyLoad = false
     private var lastLoadSucceeded = false
@@ -107,6 +108,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     func teardown() {
         progressObservation?.invalidate()
         progressObservation = nil
+        fullscreenObservation?.invalidate()
+        fullscreenObservation = nil
         cancelPendingLoadWaiters()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -207,6 +210,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        webView.wantsLayer = true
+        webView.underPageBackgroundColor = KestrelTheme.ground
         webView.setValue(false, forKey: "drawsBackground")
         if let ua = space.userAgentOverride, !ua.isEmpty {
             webView.customUserAgent = ua
@@ -216,6 +221,13 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             let id = self.tabID
             Task { @MainActor in
                 self.actionHandler?.tabProgressChanged(tabID: id, progress: wv.estimatedProgress)
+            }
+        }
+        fullscreenObservation = webView.observe(\.fullscreenState, options: [.new]) { [weak self] wv, _ in
+            guard let self else { return }
+            let id = self.tabID
+            Task { @MainActor in
+                self.actionHandler?.tabNativeFullscreenStateChanged(tabID: id, state: wv.fullscreenState)
             }
         }
     }
@@ -250,6 +262,15 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.webMCPBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.consoleCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.networkCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        controller.addUserScript(WKUserScript(source: KestrelWebScripts.elementFullscreenBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+    }
+
+    func exitElementFullscreenInJS() {
+        webView.evaluateJavaScript("window.__kestrelApplyFullscreenExit && window.__kestrelApplyFullscreenExit();")
+    }
+
+    func notifyFullscreenResizeInJS() {
+        webView.evaluateJavaScript("window.__kestrelNotifyFullscreenResize && window.__kestrelNotifyFullscreenResize();")
     }
 
     func load(urlString: String) {
@@ -378,6 +399,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
         guard let currentURL = webView.url?.absoluteString,
               !currentURL.hasPrefix("kestrel://"),
               store?.isShieldEnabled(for: webView.url?.host) == true else { return }
@@ -718,4 +740,8 @@ protocol TabHostActionDelegate: AnyObject {
     func requestInspectElement(tabID: UUID, x: Int, y: Int)
     func devtoolsPickerCancelled(tabID: UUID)
     func requestViewPageSource(tabID: UUID)
+    func requestEnterElementFullscreen(tabID: UUID) -> Bool
+    func requestExitElementFullscreen(tabID: UUID)
+    func tabDidCommitMainFrameNavigation(tabID: UUID)
+    func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState)
 }

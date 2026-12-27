@@ -38,7 +38,10 @@ extension TabWebViewHost {
         guard let type = body["type"] as? String else { return }
 
         // Gate privileged native RPC handlers strictly to kestrel:// main frames (blocks website/iframe escalation).
-        let webPageAllowedTypes: Set<String> = ["consoleLog", "networkEvent", "devtoolsPickCoords", "devtoolsPickerCancelled", "zapRule"]
+        let webPageAllowedTypes: Set<String> = [
+            "consoleLog", "networkEvent", "devtoolsPickCoords", "devtoolsPickerCancelled",
+            "zapRule", "enterElementFullscreen", "exitElementFullscreen"
+        ]
         if !webPageAllowedTypes.contains(type) && !Self.isTrustedInternalMessage(message) {
             store?.recordEvent(
                 actor: "security",
@@ -242,6 +245,14 @@ extension TabWebViewHost {
             }
         case "devtoolsPickerCancelled":
             actionHandler?.devtoolsPickerCancelled(tabID: tabID)
+        case "enterElementFullscreen":
+            guard message.frameInfo.isMainFrame else { return }
+            if actionHandler?.requestEnterElementFullscreen(tabID: tabID) != true {
+                exitElementFullscreenInJS()
+            }
+        case "exitElementFullscreen":
+            guard message.frameInfo.isMainFrame else { return }
+            actionHandler?.requestExitElementFullscreen(tabID: tabID)
         case "networkEvent":
             guard message.frameInfo.isMainFrame,
                   let normalized = Self.normalizeNetworkEvent(body) else { return }

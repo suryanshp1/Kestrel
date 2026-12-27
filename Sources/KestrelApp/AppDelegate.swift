@@ -173,6 +173,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(NSMenuItem(title: "Zoom Out", action: #selector(zoomOut), keyEquivalent: "-"))
         viewMenu.addItem(NSMenuItem(title: "Actual Size", action: #selector(zoomReset), keyEquivalent: "0"))
         viewMenu.addItem(NSMenuItem.separator())
+        let fullScreenItem = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(fullScreenItem)
+        viewMenu.addItem(NSMenuItem.separator())
         let devToolsItem = NSMenuItem(title: "Toggle Developer Tools", action: #selector(toggleDevTools), keyEquivalent: "i")
         devToolsItem.keyEquivalentModifierMask = [.command, .option]
         viewMenu.addItem(devToolsItem)
