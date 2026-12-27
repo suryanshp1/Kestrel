@@ -159,4 +159,18 @@ mod tests {
         assert!(!spoof.curated_verified, "Substring match must not grant curated_verified");
         assert!(spoof.warnings.len() >= 2);
     }
+
+    #[test]
+    fn bundled_coep_shim_passes_wk_manifest_audit() {
+        let raw = include_str!("../../../Resources/extensions/coep-shim/manifest.json");
+        let res = audit_manifest(raw);
+        assert!(res.compatible, "COEP shim must pass WKWebExtension audit: {:?}", res.unsupported_apis);
+        assert_eq!(res.manifest_version, 3);
+        assert!(res.permissions.contains(&"declarativeNetRequest".to_string()));
+        assert!(res.permissions.contains(&"declarativeNetRequestWithHostAccess".to_string()));
+        assert!(
+            res.permissions.iter().all(|p| p != "<all_urls>" && p != "*://*/*"),
+            "COEP shim must stay host-scoped, never wildcard"
+        );
+    }
 }

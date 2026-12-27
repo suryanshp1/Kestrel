@@ -13,7 +13,10 @@ authors = ["Kestrel Engineering"]
 repository = "https://github.com/kestrel-browser/kestrel"
 homepage = "https://github.com/kestrel-browser/kestrel"
 
+# Unwinding is required so `std::panic::catch_unwind` at `kestrel-core::ffi`
+# boundaries degrades panics into structured JSON errors instead of aborting Swift.
 [profile.release]
+panic = "unwind"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

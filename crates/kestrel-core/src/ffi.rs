@@ -50,6 +50,20 @@ where
     }
 }
 
+fn ffi_guard_u32<F>(f: F, fallback: u32) -> u32
+where
+    F: FnOnce() -> u32 + std::panic::UnwindSafe,
+{
+    std::panic::catch_unwind(f).unwrap_or(fallback)
+}
+
+fn ffi_guard_void<F>(f: F)
+where
+    F: FnOnce() + std::panic::UnwindSafe,
+{
+    let _ = std::panic::catch_unwind(f);
+}
+
 #[no_mangle]
 pub extern "C" fn kestrel_shield_init(rules_text: *const c_char, use_defaults: bool) -> *mut c_char {
     let rules = from_c_str(rules_text);
@@ -61,24 +75,25 @@ pub extern "C" fn kestrel_shield_init(rules_text: *const c_char, use_defaults: b
 
 #[no_mangle]
 pub extern "C" fn kestrel_shield_content_rule_slots() -> *mut c_char {
-    let slots = shield::get_content_rule_slots();
-    to_c_string(serde_json::to_string(&slots).unwrap_or_else(|_| "[\"[]\"]".into()))
+    ffi_guard_string(|| {
+        let slots = shield::get_content_rule_slots();
+        serde_json::to_string(&slots).unwrap_or_else(|_| "[\"[]\"]".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_shield_slot_count() -> u32 {
-    shield::get_slot_count() as u32
+    ffi_guard_u32(|| shield::get_slot_count() as u32, 0)
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_shield_content_rule_slot(index: u32) -> *mut c_char {
-    let slot = shield::get_content_rule_slot(index as usize).unwrap_or_else(|| "[]".to_string());
-    to_c_string(slot)
+    ffi_guard_string(move || shield::get_content_rule_slot(index as usize).unwrap_or_else(|| "[]".to_string()))
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_shield_release_slots() {
-    shield::release_content_rule_slots();
+    ffi_guard_void(shield::release_content_rule_slots);
 }
 
 #[no_mangle]
@@ -98,14 +113,19 @@ pub extern "C" fn kestrel_shield_check_url(
 
 #[no_mangle]
 pub extern "C" fn kestrel_shield_cosmetic_resources(page_url: *const c_char) -> *mut c_char {
-    let res = shield::get_cosmetic_resources(&from_c_str(page_url));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let u = from_c_str(page_url);
+    ffi_guard_string(move || {
+        let res = shield::get_cosmetic_resources(&u);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_shield_stats() -> *mut c_char {
-    let stats = shield::get_stats();
-    to_c_string(serde_json::to_string(&stats).unwrap_or_else(|_| "{}".into()))
+    ffi_guard_string(|| {
+        let stats = shield::get_stats();
+        serde_json::to_string(&stats).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -113,13 +133,18 @@ pub extern "C" fn kestrel_url_validate(
     raw_url: *const c_char,
     policy_profile: *const c_char,
 ) -> *mut c_char {
-    let res = url_guard::validate_url(&from_c_str(raw_url), &from_c_str(policy_profile));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let u = from_c_str(raw_url);
+    let p = from_c_str(policy_profile);
+    ffi_guard_string(move || {
+        let res = url_guard::validate_url(&u, &p);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_url_clean_tracking(raw_url: *const c_char) -> *mut c_char {
-    to_c_string(url_guard::clean_tracking_url(&from_c_str(raw_url)))
+    let u = from_c_str(raw_url);
+    ffi_guard_string(move || url_guard::clean_tracking_url(&u))
 }
 
 fn ffi_json_call<F, T>(f: F) -> *mut c_char
@@ -149,8 +174,10 @@ pub extern "C" fn kestrel_proxy_start(
 
 #[no_mangle]
 pub extern "C" fn kestrel_proxy_stop() -> *mut c_char {
-    let stopped = proxy::stop_proxy();
-    to_c_string(json!({ "stopped": stopped }).to_string())
+    ffi_guard_string(|| {
+        let stopped = proxy::stop_proxy();
+        json!({ "stopped": stopped }).to_string()
+    })
 }
 
 #[no_mangle]
@@ -158,14 +185,18 @@ pub extern "C" fn kestrel_proxy_configure(
     allowlist_json: *const c_char,
     profile: *const c_char,
 ) -> *mut c_char {
-    let allowlist: Vec<String> = serde_json::from_str(&from_c_str(allowlist_json)).unwrap_or_default();
-    proxy::configure_proxy(allowlist, &from_c_str(profile));
-    to_c_string(serde_json::to_string(&proxy::proxy_stats()).unwrap_or_else(|_| "{}".into()))
+    let allow_raw = from_c_str(allowlist_json);
+    let prof = from_c_str(profile);
+    ffi_guard_string(move || {
+        let allowlist: Vec<String> = serde_json::from_str(&allow_raw).unwrap_or_default();
+        proxy::configure_proxy(allowlist, &prof);
+        serde_json::to_string(&proxy::proxy_stats()).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_proxy_stats() -> *mut c_char {
-    to_c_string(serde_json::to_string(&proxy::proxy_stats()).unwrap_or_else(|_| "{}".into()))
+    ffi_guard_string(|| serde_json::to_string(&proxy::proxy_stats()).unwrap_or_else(|_| "{}".into()))
 }
 
 #[no_mangle]
@@ -197,9 +228,14 @@ pub extern "C" fn kestrel_camel_quarantine_extract(
     allowed_keys_json: *const c_char,
     source_origin: *const c_char,
 ) -> *mut c_char {
-    let keys: Vec<String> = serde_json::from_str(&from_c_str(allowed_keys_json)).unwrap_or_default();
-    let res = camel::quarantine_extract(&from_c_str(raw_dom_text), &keys, &from_c_str(source_origin));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let raw = from_c_str(raw_dom_text);
+    let keys_raw = from_c_str(allowed_keys_json);
+    let origin = from_c_str(source_origin);
+    ffi_guard_string(move || {
+        let keys: Vec<String> = serde_json::from_str(&keys_raw).unwrap_or_default();
+        let res = camel::quarantine_extract(&raw, &keys, &origin);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -207,13 +243,17 @@ pub extern "C" fn kestrel_camel_scan_text(
     text: *const c_char,
     source_origin: *const c_char,
 ) -> *mut c_char {
-    let res = camel::scan_text(&from_c_str(text), &from_c_str(source_origin));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let t = from_c_str(text);
+    let origin = from_c_str(source_origin);
+    ffi_guard_string(move || {
+        let res = camel::scan_text(&t, &origin);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_audit_log_path() -> *mut c_char {
-    to_c_string(camel::audit_log_path().to_string_lossy().into_owned())
+    ffi_guard_string(|| camel::audit_log_path().to_string_lossy().into_owned())
 }
 
 #[no_mangle]
@@ -225,15 +265,16 @@ pub extern "C" fn kestrel_audit_log_append(
     status: *const c_char,
     detail: *const c_char,
 ) -> *mut c_char {
-    let e = camel::audit_append(
-        &from_c_str(session_id),
-        &from_c_str(actor),
-        &from_c_str(action),
-        &from_c_str(target),
-        &from_c_str(status),
-        &from_c_str(detail),
-    );
-    to_c_string(serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()))
+    let sid = from_c_str(session_id);
+    let act = from_c_str(actor);
+    let acn = from_c_str(action);
+    let tgt = from_c_str(target);
+    let st = from_c_str(status);
+    let det = from_c_str(detail);
+    ffi_guard_string(move || {
+        let e = camel::audit_append(&sid, &act, &acn, &tgt, &st, &det);
+        serde_json::to_string(&e).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -251,8 +292,10 @@ pub extern "C" fn kestrel_audit_log_read(limit: u32) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn kestrel_audit_log_verify() -> *mut c_char {
-    let verify = camel::audit_verify();
-    to_c_string(serde_json::to_string(&verify).unwrap_or_else(|_| "{}".into()))
+    ffi_guard_string(|| {
+        let verify = camel::audit_verify();
+        serde_json::to_string(&verify).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -306,8 +349,12 @@ pub extern "C" fn kestrel_html_to_axtree(
     page_url: *const c_char,
     max_elements: u32,
 ) -> *mut c_char {
-    let res = router::html_to_axtree(&from_c_str(html), &from_c_str(page_url), max_elements as usize);
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let h = from_c_str(html);
+    let u = from_c_str(page_url);
+    ffi_guard_string(move || {
+        let res = router::html_to_axtree(&h, &u, max_elements as usize);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -329,13 +376,16 @@ pub extern "C" fn kestrel_importer_run(browser_id: *const c_char) -> *mut c_char
 
 #[no_mangle]
 pub extern "C" fn kestrel_extension_audit_manifest(manifest_json: *const c_char) -> *mut c_char {
-    let res = extension_audit::audit_manifest(&from_c_str(manifest_json));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let raw = from_c_str(manifest_json);
+    ffi_guard_string(move || {
+        let res = extension_audit::audit_manifest(&raw);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_filters_status() -> *mut c_char {
-    to_c_string(serde_json::to_string(&filters::list_status()).unwrap_or_else(|_| "[]".into()))
+    ffi_guard_string(|| serde_json::to_string(&filters::list_status()).unwrap_or_else(|_| "[]".into()))
 }
 
 #[no_mangle]
@@ -348,10 +398,11 @@ pub extern "C" fn kestrel_filters_update() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn kestrel_filters_append_custom(rule: *const c_char) -> *mut c_char {
-    match filters::append_custom_rule(&from_c_str(rule)) {
-        Ok(summary) => to_c_string(serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into())),
-        Err(e) => to_c_string(json!({ "error": e }).to_string()),
-    }
+    let r = from_c_str(rule);
+    ffi_guard_string(move || match filters::append_custom_rule(&r) {
+        Ok(summary) => serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into()),
+        Err(e) => json!({ "error": e }).to_string(),
+    })
 }
 
 #[no_mangle]
@@ -414,13 +465,18 @@ pub extern "C" fn kestrel_breaker_record_failure(
     session_id: *const c_char,
     signature: *const c_char,
 ) -> *mut c_char {
-    let st = camel::record_agent_failure(&from_c_str(session_id), &from_c_str(signature));
-    to_c_string(serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
+    let sid = from_c_str(session_id);
+    let sig = from_c_str(signature);
+    ffi_guard_string(move || {
+        let st = camel::record_agent_failure(&sid, &sig);
+        serde_json::to_string(&st).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kestrel_breaker_reset(session_id: *const c_char) {
-    camel::reset_agent_breaker(&from_c_str(session_id));
+    let sid = from_c_str(session_id);
+    ffi_guard_void(move || camel::reset_agent_breaker(&sid));
 }
 
 #[no_mangle]
@@ -443,4 +499,21 @@ pub extern "C" fn kestrel_camel_run_pipeline(
         let report = camel_pipeline::execute_pipeline(&sid, &g, &u, &d, &keys, &p);
         serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_guards_trap_panics_cleanly() {
+        let ptr = ffi_guard_string(|| panic!("boom"));
+        assert!(!ptr.is_null());
+        let txt = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { kestrel_free_string(ptr) };
+        assert!(txt.contains("internal_rust_panic"), "unexpected FFI payload: {}", txt);
+
+        assert_eq!(ffi_guard_u32(|| panic!("boom u32"), 42), 42);
+        ffi_guard_void(|| panic!("boom void"));
+    }
 }

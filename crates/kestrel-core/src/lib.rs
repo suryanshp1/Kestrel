@@ -11,5 +11,6 @@ pub mod shield;
 pub mod url_guard;
 pub mod util;
 pub mod vault;
+pub mod watchdog;
 pub mod worker_pool;
 pub mod ws;

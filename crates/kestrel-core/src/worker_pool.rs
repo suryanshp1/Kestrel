@@ -3,11 +3,12 @@ use crate::http_client::{self, HttpFetchOptions};
 use crate::router::{self, RouterDecision};
 use crate::shield;
 use crate::url_guard;
+use crate::watchdog;
 use crate::ws;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -269,6 +270,11 @@ impl LightpandaSession {
     }
 
     fn fetch(&mut self, url: &str) -> Option<String> {
+        let _deadline = self.stream.try_clone().ok().map(|s| {
+            watchdog::global().arm_guard(Duration::from_secs(15), move || {
+                let _ = s.shutdown(Shutdown::Both);
+            })
+        });
         let nav_id = self.next_id;
         let eval_id = nav_id + 1;
         self.next_id += 2;

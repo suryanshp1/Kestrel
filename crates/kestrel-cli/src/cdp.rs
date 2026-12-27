@@ -1477,4 +1477,50 @@ mod tests {
         st.clear_dom_nodes();
         assert!(st.dom_nodes.is_empty());
     }
+
+    #[test]
+    fn live_ws_rejects_disallowed_origin_and_bad_bearer() {
+        use std::io::Read;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opts = Arc::new(CdpServerOptions {
+            port,
+            bearer_token: Some("secret-token".into()),
+            allowed_origins: vec!["http://localhost:3000".into()],
+        });
+
+        let opts_a = Arc::clone(&opts);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((s, _)) = listener.accept() {
+                    handle_client(s, port, &opts_a);
+                }
+            }
+        });
+
+        // 1. Disallowed Origin must get 403 Forbidden.
+        let mut s1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req1 = format!(
+            "GET /devtools/browser HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            port
+        );
+        s1.write_all(req1.as_bytes()).unwrap();
+        let mut buf1 = String::new();
+        s1.read_to_string(&mut buf1).unwrap();
+        assert!(buf1.starts_with("HTTP/1.1 403"), "expected 403, got: {}", buf1);
+
+        // 2. Allowed Origin without bearer token must get 401 Unauthorized.
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req2 = format!(
+            "GET /devtools/browser HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            port
+        );
+        s2.write_all(req2.as_bytes()).unwrap();
+        let mut buf2 = String::new();
+        s2.read_to_string(&mut buf2).unwrap();
+        assert!(buf2.starts_with("HTTP/1.1 401"), "expected 401, got: {}", buf2);
+
+        server.join().unwrap();
+    }
 }

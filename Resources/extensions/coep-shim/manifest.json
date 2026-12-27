@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Kestrel COEP Require-CORP Shim",
+  "version": "1.0.0",
+  "description": "Rewrites COEP credentialless to require-corp for cross-origin-isolated WebAssembly pages (e.g. WASM Arcade Vice City) on macOS WebKit.",
+  "permissions": [
+    "declarativeNetRequest",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "https://wasmarcade.com/*",
+    "https://*.wasmplay.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "coep_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}
