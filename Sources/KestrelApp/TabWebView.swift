@@ -136,6 +136,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var hasCompletedAnyLoad = false
     private var lastLoadSucceeded = false
     private var lastCrashAt: Date?
+    private(set) var lastFailedURL: String?
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
 
     nonisolated static func shouldAutoRetryCrash(
@@ -323,6 +324,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func load(urlString: String) {
+        lastFailedURL = nil
         let validation = KestrelCoreBridge.validateURL(urlString, profile: "human")
         guard validation.allowed, let norm = validation.normalized_url else {
             store?.recordEvent(actor: "url_guard", action: "block_nav", target: urlString, status: "blocked", detail: validation.reason ?? "Unsafe URL", tokens: 0, owasp: validation.owasp_id)
@@ -347,23 +349,34 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     private func renderErrorPage(title: String, detail: String, failedURL: String) {
         resolveAllLoadWaiters(succeeded: false)
+        let safeReloadURL = BookmarksStore.validateHTTPURL(failedURL)?.normalized
+        lastFailedURL = safeReloadURL
+        let trimmedFailed = failedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showFailedURL = !trimmedFailed.isEmpty && trimmedFailed != "about:blank"
         func esc(_ s: String) -> String {
             s.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&#39;")
         }
+        let failedLine = showFailedURL ? "<p class=\"muted\"><code>\(esc(trimmedFailed))</code></p>" : ""
+        let reloadLink = safeReloadURL.map { "<p><a class=\"reload\" href=\"\(esc($0))\">Reload page</a></p>" } ?? ""
         let html = """
         <!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
           body{margin:0;padding:4rem 2rem;font-family:system-ui,-apple-system,sans-serif;background:#f6f5f2;color:#17181a}
-          @media(prefers-color-scheme:dark){body{background:#141517;color:#ecebe7}.muted{color:#9fa3aa}}
           main{max-width:560px;margin:0 auto}h1{font-size:1.5rem;margin:0 0 .5rem;font-weight:560}
           .muted{color:#555961;font-size:.95rem;line-height:1.5;word-break:break-word}
+          a.reload{display:inline-block;margin-top:.75rem;padding:.5rem 1rem;border-radius:6px;background:#1F4B43;color:#f6f5f2;text-decoration:none;font-size:.9rem;font-weight:500}
+          a.reload:hover{opacity:.92}
+          @media(prefers-color-scheme:dark){body{background:#141517;color:#ecebe7}.muted{color:#9fa3aa}a.reload{background:#68B0A1;color:#141517}}
         </style></head><body><main>
         <h1>\(esc(title))</h1>
         <p class="muted">\(esc(detail))</p>
-        <p class="muted"><code>\(esc(failedURL))</code></p>
+        \(failedLine)
+        \(reloadLink)
         </main></body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -547,6 +560,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let currentURL = webView.url?.absoluteString ?? ""
+        if !currentURL.isEmpty && currentURL != "about:blank" {
+            lastFailedURL = nil
+        }
         if !currentURL.isEmpty {
             store?.updateTab(id: tabID, url: currentURL, title: webView.title)
         } else {
@@ -613,6 +629,25 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         resolveAllLoadWaiters(succeeded: false)
     }
 
+    private func validatedExternalURL(for url: URL, sourceURL: String?) -> String? {
+        let s = url.absoluteString
+        if store?.isShieldEnabled(for: url.host) == true, let src = sourceURL, !src.isEmpty {
+            let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document")
+            if check.blocked {
+                store?.updateTab(id: tabID, incrementBlocked: 1)
+                store?.recordShieldBlock(url: s, rule: check.filter ?? "adblock-rust rule", layer: "Layer 1", latencyUs: check.latency_us)
+                store?.recordEvent(actor: "shield", action: "block_nav", target: s, status: "blocked", detail: check.filter ?? "Matched adblock-rust rule", tokens: 0, owasp: nil)
+                return nil
+            }
+        }
+        let v = KestrelCoreBridge.validateURL(s, profile: "human")
+        if !v.allowed {
+            store?.recordEvent(actor: "url_guard", action: "block_nav", target: s, status: "blocked", detail: v.reason ?? "Blocked URL", tokens: 0, owasp: v.owasp_id)
+            return nil
+        }
+        return v.normalized_url ?? s
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         if navigationAction.shouldPerformDownload {
             decisionHandler(.download)
@@ -648,24 +683,12 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
 
-        if store?.isShieldEnabled(for: url.host) == true, let src = webView.url?.absoluteString, !src.isEmpty {
-            let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document")
-            if check.blocked {
-                store?.updateTab(id: tabID, incrementBlocked: 1)
-                store?.recordShieldBlock(url: s, rule: check.filter ?? "adblock-rust rule", layer: "Layer 1", latencyUs: check.latency_us)
-                store?.recordEvent(actor: "shield", action: "block_nav", target: s, status: "blocked", detail: check.filter ?? "Matched adblock-rust rule", tokens: 0, owasp: nil)
-                decisionHandler(.cancel)
-                return
-            }
-        }
-        let v = KestrelCoreBridge.validateURL(s, profile: "human")
-        if !v.allowed {
-            store?.recordEvent(actor: "url_guard", action: "block_nav", target: s, status: "blocked", detail: v.reason ?? "Blocked URL", tokens: 0, owasp: v.owasp_id)
+        guard let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) else {
             decisionHandler(.cancel)
             return
         }
         if isBackgroundTabClick {
-            actionHandler?.requestOpenBackgroundTab(url: v.normalized_url ?? s, parentID: tabID)
+            actionHandler?.requestOpenBackgroundTab(url: allowedURL, parentID: tabID)
             decisionHandler(.cancel)
             return
         }
@@ -708,7 +731,6 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if shouldAutoRetry, let u = webView.url, !u.absoluteString.hasPrefix("about:") {
             webView.reload()
         } else {
-            cancelPendingLoadWaiters()
             renderErrorPage(
                 title: "This tab stopped responding",
                 detail: "The web process exited unexpectedly. Click Reload (⌘R) to try again.",
@@ -726,6 +748,18 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         // so window.open() keeps a valid JS WindowProxy under full Kestrel protection.
         let targetURL = navigationAction.request.url?.absoluteString ?? "about:blank"
         if navigationAction.targetFrame == nil {
+            if navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber == 2 {
+                if let url = navigationAction.request.url, !url.absoluteString.hasPrefix("about:") {
+                    if url.scheme?.lowercased() == "kestrel" {
+                        if webView.url?.scheme?.lowercased() == "kestrel" {
+                            actionHandler?.requestOpenBackgroundTab(url: url.absoluteString, parentID: tabID)
+                        }
+                    } else if let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) {
+                        actionHandler?.requestOpenBackgroundTab(url: allowedURL, parentID: tabID)
+                    }
+                }
+                return nil
+            }
             return actionHandler?.requestCreatePopupWebView(configuration: configuration, url: targetURL, parentID: tabID)
         }
         if let url = navigationAction.request.url {

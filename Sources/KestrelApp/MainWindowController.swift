@@ -879,20 +879,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     @objc func navigateBack() { if let tab = store.activeTab { hosts[tab.id]?.webView.goBack() } }
     @objc func navigateForward() { if let tab = store.activeTab { hosts[tab.id]?.webView.goForward() } }
     @objc func reloadActivePage(force: Bool = false) {
-        if let tab = store.activeTab {
-            if force { hosts[tab.id]?.webView.reloadFromOrigin() }
-            else { hosts[tab.id]?.webView.reload() }
+        guard let tab = store.activeTab, let host = hosts[tab.id] else { return }
+        let currentURL = host.webView.url?.absoluteString
+        if let failed = host.lastFailedURL, currentURL == nil || currentURL == "about:blank" {
+            host.load(urlString: failed)
+            return
         }
+        if force { host.webView.reloadFromOrigin() }
+        else { host.webView.reload() }
     }
     @objc private func goBack() { navigateBack() }
     @objc private func goForward() { navigateForward() }
     @objc private func reloadOrStop() {
-        guard let tab = store.activeTab, let wv = hosts[tab.id]?.webView else { return }
+        guard let tab = store.activeTab, let host = hosts[tab.id] else { return }
         if isActivePageLoading {
-            wv.stopLoading()
+            host.webView.stopLoading()
             updateLoadingIndicator(progress: 1.0)
         } else {
-            wv.reload()
+            let currentURL = host.webView.url?.absoluteString
+            if let failed = host.lastFailedURL, currentURL == nil || currentURL == "about:blank" {
+                host.load(urlString: failed)
+            } else {
+                host.webView.reload()
+            }
         }
     }
 
