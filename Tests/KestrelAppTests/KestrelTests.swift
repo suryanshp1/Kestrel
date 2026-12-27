@@ -684,4 +684,130 @@ struct KestrelCoreTests {
         #expect(countAfter == 1)
         store.shutdown()
     }
+
+    @MainActor
+    @Test func popupConfigReusesRegisteredSchemeHandlerAndIsolatesController() {
+        let store = BrowserStore(isPrivate: true)
+        let space = store.activeSpace
+        let openerTab = store.openTab(urlString: "https://wasmarcade.com/", title: "WASM Arcade", spaceID: space.id)
+        let openerHost = TabWebViewHost(tab: openerTab, space: space, store: store, actionHandler: nil)
+        let openerUCC = openerHost.webView.configuration.userContentController
+        let openerPrefs = openerHost.webView.configuration.preferences
+        let openerStore = openerHost.webView.configuration.websiteDataStore
+        let openerScriptCount = openerUCC.userScripts.count
+        openerPrefs.inactiveSchedulingPolicy = .none
+
+        // Simulate WebKit cloning the opener's WKWebViewConfiguration for window.open() / target="_blank":
+        // scheme handler for `kestrel` is already registered, and userContentController/preferences are shared.
+        let clonedConfig = openerHost.webView.configuration.copy() as! WKWebViewConfiguration
+        #expect(clonedConfig.urlSchemeHandler(forURLScheme: "kestrel") != nil)
+
+        let popupTab = store.openTab(urlString: "about:blank", title: "Popup", spaceID: space.id, parentID: openerTab.id, notify: false)
+        let popupHost = TabWebViewHost(
+            tab: popupTab,
+            space: space,
+            store: store,
+            existingConfig: clonedConfig,
+            actionHandler: nil
+        )
+
+        #expect(popupHost.webView.configuration.userContentController !== openerUCC)
+        #expect(popupHost.webView.configuration.websiteDataStore === openerStore)
+        #expect(openerPrefs.inactiveSchedulingPolicy == .none)
+        #expect(openerUCC.userScripts.count == openerScriptCount)
+
+        // Closing the popup must not strip handlers or scripts from the opener.
+        popupHost.teardown()
+        #expect(openerUCC.userScripts.count == openerScriptCount)
+
+        openerHost.teardown()
+        store.shutdown()
+    }
+
+    @MainActor
+    @Test func openTabWithNotifyFalseDefersOnChange() {
+        let store = BrowserStore(isPrivate: true)
+        var calls = 0
+        store.onChange = { calls += 1 }
+        let tab = store.openTab(urlString: "about:blank", title: "Deferred", notify: false)
+        #expect(calls == 0)
+        #expect(store.tabs.contains(where: { $0.id == tab.id }))
+        #expect(store.activeTabID == tab.id)
+        store.shutdown()
+    }
+
+    @MainActor
+    @Test func resolvePopupTargetURLFiltersUnsafeAndBlockedTargets() {
+        let store = BrowserStore(isPrivate: true)
+        let space = store.activeSpace
+        let tab = store.openTab(urlString: "https://wasmarcade.com/", title: "WASM Arcade", spaceID: space.id)
+        let host = TabWebViewHost(tab: tab, space: space, store: store, actionHandler: nil)
+
+        #expect(host.resolvePopupTargetURL(url: nil, sourceURL: URL(string: "https://wasmarcade.com/")) == "about:blank")
+        #expect(host.resolvePopupTargetURL(url: URL(string: "about:blank"), sourceURL: URL(string: "https://wasmarcade.com/")) == "about:blank")
+        #expect(host.resolvePopupTargetURL(url: URL(string: "https://wasmarcade.com/games"), sourceURL: URL(string: "https://wasmarcade.com/")) == "https://wasmarcade.com/games")
+        #expect(host.resolvePopupTargetURL(url: URL(string: "kestrel://settings"), sourceURL: URL(string: "https://wasmarcade.com/")) == nil)
+        #expect(host.resolvePopupTargetURL(url: URL(string: "kestrel://settings"), sourceURL: URL(string: "kestrel://start")) == "kestrel://settings")
+        #expect(host.resolvePopupTargetURL(url: URL(string: "javascript:alert(1)"), sourceURL: URL(string: "https://wasmarcade.com/")) == nil)
+        #expect(host.resolvePopupTargetURL(url: URL(string: "https://google.com@evil.example/"), sourceURL: URL(string: "https://wasmarcade.com/")) == nil)
+        #expect(host.resolvePopupTargetURL(url: URL(string: "https://popads.net/pop.js"), sourceURL: URL(string: "https://wasmarcade.com/")) == nil)
+
+        host.teardown()
+        store.shutdown()
+    }
+
+    @MainActor
+    @Test func tabWebViewHostSupportsModernWasmAndWebGL2() async throws {
+        let store = BrowserStore(isPrivate: true)
+        let space = store.activeSpace
+        let tab = store.openTab(urlString: "about:blank", title: "WASM Check", spaceID: space.id)
+        let host = TabWebViewHost(tab: tab, space: space, store: store, actionHandler: nil)
+
+        let html = """
+        <!doctype html><html><body><canvas id="c" width="64" height="64"></canvas></body></html>
+        """
+        host.webView.loadHTMLString(html, baseURL: URL(string: "https://wasmarcade.com/"))
+        _ = await host.awaitLoadCompletion(timeoutSeconds: 5.0)
+
+        let js = """
+        const canvas = document.getElementById('c');
+        const gl2 = canvas ? canvas.getContext('webgl2') : null;
+        // Minimal valid WASM module exporting f() -> i32 42
+        const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+        const mod = await WebAssembly.instantiate(bytes);
+        return JSON.stringify({
+          wasmResult: mod.instance.exports.f(),
+          wasmStreaming: typeof WebAssembly.instantiateStreaming === 'function',
+          webgl2: Boolean(gl2),
+          offscreenCanvas: typeof OffscreenCanvas === 'function',
+          audioWorklet: typeof AudioWorkletNode === 'function',
+          worker: typeof Worker === 'function',
+          pointerLock: typeof HTMLElement.prototype.requestPointerLock === 'function',
+          gamepad: typeof navigator.getGamepads === 'function'
+        });
+        """
+        let raw: String? = try await withCheckedThrowingContinuation { cont in
+            host.webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { result in
+                switch result {
+                case .success(let value):
+                    cont.resume(returning: value as? String)
+                case .failure(let error):
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+        let data = try #require(raw?.data(using: .utf8))
+        let obj = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(obj["wasmResult"] as? Int == 42)
+        #expect(obj["wasmStreaming"] as? Bool == true)
+        #expect(obj["webgl2"] as? Bool == true)
+        #expect(obj["offscreenCanvas"] as? Bool == true)
+        #expect(obj["audioWorklet"] as? Bool == true)
+        #expect(obj["worker"] as? Bool == true)
+        #expect(obj["pointerLock"] as? Bool == true)
+        #expect(obj["gamepad"] as? Bool == true)
+
+        host.teardown()
+        store.shutdown()
+    }
 }

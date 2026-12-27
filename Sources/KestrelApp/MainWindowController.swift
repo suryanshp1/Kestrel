@@ -1528,7 +1528,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     func requestOpenChildTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID) }
     func requestOpenBackgroundTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID, activate: false) }
     func requestCreatePopupWebView(configuration: WKWebViewConfiguration, url: String, parentID: UUID) -> WKWebView? {
-        let tab = store.openTab(urlString: url, parentID: parentID)
+        // Defer onChange until popupHost is registered so refreshAll() does not allocate and
+        // load a throwaway TabWebViewHost for the same tab ID.
+        let tab = store.openTab(urlString: url, parentID: parentID, notify: false)
         let space = store.spaces.first(where: { $0.id == tab.spaceID }) ?? store.activeSpace
         let popupHost = TabWebViewHost(
             tab: tab,

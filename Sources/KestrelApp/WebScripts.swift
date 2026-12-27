@@ -655,6 +655,88 @@ enum KestrelWebScripts {
         """
     }
 
+    /// Resolves the best downloadable image URL (`<img>`, SVG `<image>`, `<canvas>`,
+    /// CSS `background-image`, same-origin `<iframe>`, or standalone image document)
+    /// at CSS viewport coordinates `(x, y)`.
+    static func imageURLAtPointJS(x: Int, y: Int) -> String {
+        """
+        (() => {
+          const resolveURL = (raw, base) => {
+            if (!raw) return '';
+            const trimmed = String(raw).trim();
+            if (!trimmed) return '';
+            if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return trimmed;
+            try { return new URL(trimmed, base).href; } catch (_) { return ''; }
+          };
+          const extractFromElement = (el, base) => {
+            if (!el || el.nodeType !== 1) return '';
+            const tag = (el.tagName || '').toUpperCase();
+            if (tag === 'IMG') {
+              return resolveURL(el.currentSrc || el.getAttribute('src') || '', base);
+            }
+            if (tag === 'PICTURE' && typeof el.querySelector === 'function') {
+              const img = el.querySelector('img');
+              if (img) return resolveURL(img.currentSrc || img.getAttribute('src') || '', base);
+            }
+            if (tag === 'IMAGE') {
+              const href = (el.href && typeof el.href.baseVal === 'string' ? el.href.baseVal : '')
+                || el.getAttribute('href')
+                || el.getAttribute('xlink:href')
+                || '';
+              return resolveURL(href, base);
+            }
+            if (tag === 'CANVAS' && typeof el.toDataURL === 'function') {
+              try {
+                const dataUrl = el.toDataURL('image/png');
+                if (dataUrl && dataUrl.startsWith('data:image/')) return dataUrl;
+              } catch (_) {}
+            }
+            if (typeof getComputedStyle === 'function') {
+              try {
+                const bg = (el.ownerDocument?.defaultView || window).getComputedStyle(el).backgroundImage || '';
+                const match = bg.match(/url\\((["']?)([^"')]+)\\1\\)/i);
+                if (match && match[2]) {
+                  return resolveURL(match[2], base);
+                }
+              } catch (_) {}
+            }
+            return '';
+          };
+          const searchDoc = (doc, cx, cy, depth) => {
+            if (!doc || depth > 3) return '';
+            const base = doc.location?.href || location.href;
+            const list = typeof doc.elementsFromPoint === 'function'
+              ? doc.elementsFromPoint(cx, cy)
+              : [doc.elementFromPoint(cx, cy)].filter(Boolean);
+            for (const el of list) {
+              const found = extractFromElement(el, base);
+              if (found) return found;
+              if (el && (el.tagName || '').toUpperCase() === 'IFRAME') {
+                try {
+                  const childDoc = el.contentDocument;
+                  if (childDoc) {
+                    const rect = el.getBoundingClientRect();
+                    const nested = searchDoc(childDoc, cx - rect.left, cy - rect.top, depth + 1);
+                    if (nested) return nested;
+                  }
+                } catch (_) {}
+              }
+            }
+            if ((doc.contentType || '').toLowerCase().startsWith('image/')) {
+              const img = doc.images && doc.images[0];
+              if (img) {
+                const found = resolveURL(img.currentSrc || img.getAttribute('src') || '', base);
+                if (found) return found;
+              }
+              return resolveURL(base, base);
+            }
+            return '';
+          };
+          return searchDoc(document, \(x), \(y), 0);
+        })();
+        """
+    }
+
     /// Chrome/Brave-style single-window HTML5 Fullscreen API bridge.
     /// Keeps the WKWebView mounted in MainWindowController (no detached WKFullScreenWindow or
     /// placeholder-view flash), expands the target element edge-to-edge on pure #000000 black,

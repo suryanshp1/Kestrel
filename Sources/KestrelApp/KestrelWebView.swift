@@ -7,16 +7,47 @@ import WebKit
 @MainActor
 final class KestrelWebView: WKWebView {
     var onCopyCleanLink: ((_ x: Int, _ y: Int) -> Void)?
+    var onDownloadImage: ((_ x: Int, _ y: Int) -> Void)?
     var onInspectElementAtPoint: ((_ x: Int, _ y: Int) -> Void)?
     var onHideElement: (() -> Void)?
     var onViewPageSource: (() -> Void)?
 
     private var lastMenuPoint: NSPoint = .zero
 
+    static func isDownloadImageMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.identifier?.rawValue == "WKMenuItemIdentifierDownloadImage" {
+            return true
+        }
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.caseInsensitiveCompare("Download Image") == .orderedSame
+    }
+
+    static func cssViewportPoint(
+        viewPoint: NSPoint,
+        boundsHeight: CGFloat,
+        isFlipped: Bool,
+        pageZoom: CGFloat
+    ) -> NSPoint {
+        let zoom = max(0.1, pageZoom)
+        let rawY = isFlipped ? viewPoint.y : (boundsHeight - viewPoint.y)
+        return NSPoint(x: max(0, viewPoint.x / zoom), y: max(0, rawY / zoom))
+    }
+
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
-        let cssY = isFlipped ? local.y : (bounds.height - local.y)
-        lastMenuPoint = NSPoint(x: max(0, local.x), y: max(0, cssY))
+        lastMenuPoint = Self.cssViewportPoint(
+            viewPoint: local,
+            boundsHeight: bounds.height,
+            isFlipped: isFlipped,
+            pageZoom: pageZoom
+        )
+
+        if onDownloadImage != nil,
+           let downloadItem = menu.items.first(where: { Self.isDownloadImageMenuItem($0) }) {
+            downloadItem.target = self
+            downloadItem.action = #selector(handleDownloadImage)
+            downloadItem.isEnabled = true
+        }
 
         if let copyLinkIdx = menu.items.firstIndex(where: {
             $0.identifier?.rawValue == "WKMenuItemIdentifierCopyLink" ||
@@ -48,6 +79,10 @@ final class KestrelWebView: WKWebView {
 
     @objc private func handleCopyCleanLink() {
         onCopyCleanLink?(Int(lastMenuPoint.x.rounded()), Int(lastMenuPoint.y.rounded()))
+    }
+
+    @objc private func handleDownloadImage() {
+        onDownloadImage?(Int(lastMenuPoint.x.rounded()), Int(lastMenuPoint.y.rounded()))
     }
 
     @objc private func handleInspectElement() {

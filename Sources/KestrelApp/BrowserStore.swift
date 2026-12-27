@@ -1079,7 +1079,7 @@ final class BrowserStore {
     }
 
     @discardableResult
-    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false, activate: Bool = true) -> BrowserTabModel {
+    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false, activate: Bool = true, notify: Bool = true) -> BrowserTabModel {
         let sid = spaceID ?? activeSpaceID
         let tab = makeTab(spaceID: sid, title: title ?? displayTitle(for: urlString), url: urlString, pinned: pinned, parentID: parentID, agentOwned: agentOwned)
         tabs.append(tab)
@@ -1087,7 +1087,7 @@ final class BrowserStore {
             activeTabID = tab.id
         }
         scheduleSave()
-        onChange?()
+        if notify { onChange?() }
         return tab
     }
 

@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import Testing
+import WebKit
 @testable import KestrelApp
 
 @Suite("Downloads & Theme")
@@ -103,5 +105,162 @@ struct DownloadsAndThemeTests {
         #expect(payload["filename"] as? String == "installer.dmg")
         #expect(payload["status"] as? String == "in_progress")
         #expect(BrowserStore.friendlyDashboardTitle(for: "kestrel://start#downloads") == "Downloads")
+    }
+
+    @Test @MainActor func downloadImageMenuItemMatchingAndZoomCoordinates() {
+        let idItem = NSMenuItem(title: "Save", action: nil, keyEquivalent: "")
+        idItem.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierDownloadImage")
+        #expect(KestrelWebView.isDownloadImageMenuItem(idItem))
+
+        let titleItem = NSMenuItem(title: "Download Image", action: nil, keyEquivalent: "")
+        #expect(KestrelWebView.isDownloadImageMenuItem(titleItem))
+
+        let otherItem = NSMenuItem(title: "Open Image in New Window", action: nil, keyEquivalent: "")
+        #expect(!KestrelWebView.isDownloadImageMenuItem(otherItem))
+
+        let linkedItem = NSMenuItem(title: "Download Linked File", action: nil, keyEquivalent: "")
+        #expect(!KestrelWebView.isDownloadImageMenuItem(linkedItem))
+
+        let zoomed = KestrelWebView.cssViewportPoint(
+            viewPoint: NSPoint(x: 250, y: 125),
+            boundsHeight: 600,
+            isFlipped: true,
+            pageZoom: 1.25
+        )
+        #expect(zoomed.x == 200)
+        #expect(zoomed.y == 100)
+
+        let unflipped = KestrelWebView.cssViewportPoint(
+            viewPoint: NSPoint(x: 100, y: 150),
+            boundsHeight: 500,
+            isFlipped: false,
+            pageZoom: 1.0
+        )
+        #expect(unflipped.x == 100)
+        #expect(unflipped.y == 350)
+    }
+
+    @Test @MainActor func sanitizeSourceURLAndInitialFilenameHandleDataAndBlob() {
+        let pngDataURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        #expect(DownloadManager.sanitizeSourceURL(pngDataURL) == "data:image/png")
+        #expect(DownloadManager.initialFilename(for: pngDataURL) == "download")
+
+        let blobURL = "blob:https://example.com/12345678-1234-1234-1234-1234567890ab"
+        #expect(DownloadManager.sanitizeSourceURL(blobURL) == blobURL)
+        #expect(DownloadManager.initialFilename(for: blobURL) == "download")
+
+        let httpsURL = "https://example.com/assets/admit-card.jpg"
+        #expect(DownloadManager.sanitizeSourceURL(httpsURL) == httpsURL)
+        #expect(DownloadManager.initialFilename(for: httpsURL) == "admit-card.jpg")
+    }
+
+    @Test @MainActor func validateImageDownloadURLGuardsSchemesAndBypasses() {
+        #expect(DownloadManager.validateImageDownloadURL("https://example.com/photo.jpg").allowed)
+        #expect(DownloadManager.validateImageDownloadURL("http://localhost:8080/a.png").allowed)
+        #expect(DownloadManager.validateImageDownloadURL("blob:https://example.com/uuid-1").allowed)
+        #expect(DownloadManager.validateImageDownloadURL("data:image/png;base64,iVBORw0KGgo=").allowed)
+
+        #expect(!DownloadManager.validateImageDownloadURL("").allowed)
+        #expect(!DownloadManager.validateImageDownloadURL("file:///etc/passwd").allowed)
+        #expect(!DownloadManager.validateImageDownloadURL("javascript:alert(1)").allowed)
+        #expect(!DownloadManager.validateImageDownloadURL("data:text/html,<script>alert(1)</script>").allowed)
+        #expect(!DownloadManager.validateImageDownloadURL("https://user:pass@evil.example/img.png").allowed)
+        #expect(!DownloadManager.validateImageDownloadURL("https://example.com/img.png\r\nX-Injected:1").allowed)
+    }
+
+    @Test @MainActor func imageDownloadRequestAddsRefererOnlyForHTTP() {
+        let httpImg = URL(string: "https://cdn.example.com/img.jpg")!
+        let httpPage = URL(string: "https://portal.example.com/admit-card")!
+        let req = TabWebViewHost.makeImageDownloadRequest(for: httpImg, pageURL: httpPage)
+        #expect(req.value(forHTTPHeaderField: "Referer") == httpPage.absoluteString)
+
+        let dataImg = URL(string: "data:image/png;base64,iVBORw0KGgo=")!
+        let dataReq = TabWebViewHost.makeImageDownloadRequest(for: dataImg, pageURL: httpPage)
+        #expect(dataReq.value(forHTTPHeaderField: "Referer") == nil)
+    }
+
+    @Test @MainActor func imageURLAtPointJSResolvesImgOverlayAndBackground() async throws {
+        let wv = KestrelWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let html = #"""
+        <!doctype html>
+        <body style="margin:0">
+          <div style="position:relative;width:100px;height:100px">
+            <img src="https://example.com/under-overlay.png" style="width:100px;height:100px;display:block">
+            <div style="position:absolute;inset:0;background:transparent"></div>
+          </div>
+          <div style="width:100px;height:100px;background-image:url('https://example.com/bg.webp')"></div>
+        </body>
+        """#
+        wv.loadHTMLString(html, baseURL: URL(string: "https://example.com/"))
+        var ready = false
+        for _ in 0..<60 {
+            if let ok = try? await wv.evaluateJavaScript("Boolean(document.body && document.images.length > 0)") as? Bool, ok {
+                ready = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try #require(ready)
+
+        let overlayRes = try await wv.evaluateJavaScript(KestrelWebScripts.imageURLAtPointJS(x: 50, y: 50)) as? String
+        #expect(overlayRes == "https://example.com/under-overlay.png")
+
+        let bgRes = try await wv.evaluateJavaScript(KestrelWebScripts.imageURLAtPointJS(x: 50, y: 150)) as? String
+        #expect(bgRes == "https://example.com/bg.webp")
+    }
+
+    @Test @MainActor func downloadManagerEndToEndSavesDataImageViaWKDownload() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-img-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dm = DownloadManager(isPrivate: true)
+        let prevAsk = dm.askBeforeDownload
+        let prevDir = UserDefaults.standard.string(forKey: DownloadManager.downloadDirKey)
+        dm.askBeforeDownload = false
+        dm.setDownloadDirectory(tmpDir)
+        defer {
+            dm.askBeforeDownload = prevAsk
+            if let prevDir {
+                UserDefaults.standard.set(prevDir, forKey: DownloadManager.downloadDirKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: DownloadManager.downloadDirKey)
+            }
+        }
+
+        let pngDataURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        wv.loadHTMLString("<img src=\"\(pngDataURL)\">", baseURL: nil)
+        var ready = false
+        for _ in 0..<60 {
+            if let ok = try? await wv.evaluateJavaScript("Boolean(document.images.length > 0)") as? Bool, ok {
+                ready = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try #require(ready)
+
+        let req = URLRequest(url: URL(string: pngDataURL)!)
+        wv.startDownload(using: req) { download in
+            dm.attach(download, suggestedSourceURL: DownloadManager.sanitizeSourceURL(pngDataURL))
+        }
+
+        var completed: DownloadItem?
+        for _ in 0..<40 {
+            if let item = dm.items.first, item.status == .completed {
+                completed = item
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        let finished = try #require(completed)
+        #expect(finished.sourceURL == "data:image/png")
+        #expect(finished.fileExists)
+        #expect(finished.receivedBytes == 68)
+        let written = try Data(contentsOf: finished.destinationURL)
+        #expect(written.count == 68)
     }
 }

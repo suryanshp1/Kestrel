@@ -372,20 +372,44 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         self.store = store
         self.actionHandler = actionHandler
 
+        let isPopupConfig = (existingConfig != nil)
         let config = existingConfig ?? WKWebViewConfiguration()
-        config.websiteDataStore = store.dataStore(for: space)
-        config.setURLSchemeHandler(schemeHandler, forURLScheme: "kestrel")
+        if !isPopupConfig {
+            config.websiteDataStore = store.dataStore(for: space)
+        }
+        // WebKit clones the opener's WKWebViewConfiguration for window.open() / target="_blank"
+        // popups with `kestrel` already registered. Re-registering throws an uncatchable Obj-C
+        // NSInvalidArgumentException (SIGABRT).
+        if config.urlSchemeHandler(forURLScheme: "kestrel") == nil {
+            config.setURLSchemeHandler(schemeHandler, forURLScheme: "kestrel")
+        }
+        if isPopupConfig {
+            // Popup configs share WKUserContentController and WKPreferences with their opener.
+            // Give the popup its own controller & webpage prefs so handlers, rules, and teardown
+            // never clobber the opener tab. (WKWebpagePreferences does not conform to NSCopying.)
+            config.userContentController = WKUserContentController()
+            let freshPrefs = WKWebpagePreferences()
+            if let existingPrefs = config.defaultWebpagePreferences {
+                freshPrefs.preferredContentMode = existingPrefs.preferredContentMode
+                freshPrefs.allowsContentJavaScript = existingPrefs.allowsContentJavaScript
+                freshPrefs.isLockdownModeEnabled = existingPrefs.isLockdownModeEnabled
+                freshPrefs.preferredHTTPSNavigationPolicy = existingPrefs.preferredHTTPSNavigationPolicy
+            }
+            config.defaultWebpagePreferences = freshPrefs
+        }
         if (config.applicationNameForUserAgent ?? "").isEmpty {
             config.applicationNameForUserAgent = KestrelUserAgent.applicationNameForUserAgent
         }
-        // Throttle background JS timers/rendering on human tabs to cut idle CPU & battery use;
-        // keep agent-owned tabs unthrottled so automated DOM/network waits don't stall.
-        config.preferences.inactiveSchedulingPolicy = tab.isAgentOwned ? .none : .throttle
-        config.preferences.isElementFullscreenEnabled = true
+        if !isPopupConfig {
+            // Throttle background JS timers/rendering on human tabs to cut idle CPU & battery use;
+            // keep agent-owned tabs unthrottled so automated DOM/network waits don't stall.
+            config.preferences.inactiveSchedulingPolicy = tab.isAgentOwned ? .none : .throttle
+            config.preferences.isElementFullscreenEnabled = true
+        }
         let initialHost = URL(string: tab.urlString)?.host
         let initialCustom = store.siteCustomization(forHost: initialHost)
         config.defaultWebpagePreferences.allowsContentJavaScript = !(tab.isLockdown || initialCustom.blockJS)
-        if !space.isEphemeral, #available(macOS 15.4, *),
+        if !isPopupConfig, !space.isEphemeral, #available(macOS 15.4, *),
            let extCtrl = webExtensionController as? WKWebExtensionController {
             config.webExtensionController = extCtrl
         }
@@ -413,6 +437,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                         tokens: 0,
                         owasp: nil
                     )
+                }
+            }
+        }
+        webView.onDownloadImage = { [weak self] x, y in
+            guard let self else { return }
+            let js = KestrelWebScripts.imageURLAtPointJS(x: x, y: y)
+            self.webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let self else { return }
+                let raw = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                Task { @MainActor [weak self] in
+                    self?.startImageDownload(rawURL: raw)
                 }
             }
         }
@@ -1152,6 +1187,38 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         store?.downloadManager.attach(download, suggestedSourceURL: navigationResponse.response.url?.absoluteString)
     }
 
+    static func makeImageDownloadRequest(for url: URL, pageURL: URL?) -> URLRequest {
+        var request = URLRequest(url: url)
+        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+           let pageURL,
+           let pageScheme = pageURL.scheme?.lowercased(), pageScheme == "http" || pageScheme == "https" {
+            request.setValue(pageURL.absoluteString, forHTTPHeaderField: "Referer")
+        }
+        return request
+    }
+
+    func startImageDownload(rawURL: String) {
+        let validation = DownloadManager.validateImageDownloadURL(rawURL)
+        guard validation.allowed, let url = validation.url else {
+            let reason = validation.reason ?? "Unable to resolve image URL"
+            store?.recordEvent(
+                actor: "download",
+                action: "image_blocked",
+                target: DownloadManager.sanitizeSourceURL(rawURL),
+                status: "warn",
+                detail: reason,
+                tokens: 0,
+                owasp: nil
+            )
+            return
+        }
+        let safeSourceURL = DownloadManager.sanitizeSourceURL(rawURL)
+        let request = Self.makeImageDownloadRequest(for: url, pageURL: webView.url)
+        webView.startDownload(using: request) { [weak self] download in
+            self?.store?.downloadManager.attach(download, suggestedSourceURL: safeSourceURL)
+        }
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         let now = Date()
         let shouldAutoRetry = Self.shouldAutoRetryCrash(lastCrashAt: lastCrashAt, now: now)
@@ -1180,27 +1247,38 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         store?.closeTab(id: tabID)
     }
 
+    func resolvePopupTargetURL(url: URL?, sourceURL: URL?) -> String? {
+        guard let url else { return "about:blank" }
+        let s = url.absoluteString
+        if s.isEmpty || s.hasPrefix("about:") { return s.isEmpty ? "about:blank" : s }
+        if url.scheme?.lowercased() == "kestrel" {
+            return sourceURL?.scheme?.lowercased() == "kestrel" ? s : nil
+        }
+        return validatedExternalURL(for: url, sourceURL: sourceURL?.absoluteString)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        // ADR-01: Re-attach user scripts, handlers, and content rules to Apple's provided config
-        // so window.open() keeps a valid JS WindowProxy under full Kestrel protection.
-        let targetURL = navigationAction.request.url?.absoluteString ?? "about:blank"
+        // ADR-01: Preserve Apple's popup configuration (for WindowProxy / window.opener) while
+        // isolating WKUserContentController and filtering unsafe/blocked popup URLs.
         if navigationAction.targetFrame == nil {
+            guard let resolvedPopupURL = resolvePopupTargetURL(
+                url: navigationAction.request.url,
+                sourceURL: webView.url
+            ) else {
+                return nil
+            }
             if navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber == 2 {
-                if let url = navigationAction.request.url, !url.absoluteString.hasPrefix("about:") {
-                    if url.scheme?.lowercased() == "kestrel" {
-                        if webView.url?.scheme?.lowercased() == "kestrel" {
-                            actionHandler?.requestOpenBackgroundTab(url: url.absoluteString, parentID: tabID)
-                        }
-                    } else if let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) {
-                        actionHandler?.requestOpenBackgroundTab(url: allowedURL, parentID: tabID)
-                    }
+                if !resolvedPopupURL.hasPrefix("about:") {
+                    actionHandler?.requestOpenBackgroundTab(url: resolvedPopupURL, parentID: tabID)
                 }
                 return nil
             }
-            return actionHandler?.requestCreatePopupWebView(configuration: configuration, url: targetURL, parentID: tabID)
+            return actionHandler?.requestCreatePopupWebView(configuration: configuration, url: resolvedPopupURL, parentID: tabID)
         }
-        if let url = navigationAction.request.url {
-            actionHandler?.requestOpenChildTab(url: url.absoluteString, parentID: tabID)
+        if let url = navigationAction.request.url,
+           let resolvedChildURL = resolvePopupTargetURL(url: url, sourceURL: webView.url),
+           !resolvedChildURL.hasPrefix("about:") {
+            actionHandler?.requestOpenChildTab(url: resolvedChildURL, parentID: tabID)
         }
         return nil
     }

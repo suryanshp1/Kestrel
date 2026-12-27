@@ -128,6 +128,56 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         return dest
     }
 
+    static func sanitizeSourceURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("data:") else { return trimmed }
+        let body = trimmed.dropFirst(5)
+        let mediaType = body.split(whereSeparator: { $0 == ";" || $0 == "," }).first.map(String.init) ?? ""
+        let cleanType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanType.isEmpty { return "data:" }
+        return "data:\(String(cleanType.prefix(64)))"
+    }
+
+    static func initialFilename(for rawURL: String) -> String {
+        let lower = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty || lower.hasPrefix("data:") || lower.hasPrefix("blob:") {
+            return "download"
+        }
+        return sanitizeFilename(URL(string: rawURL)?.lastPathComponent ?? "download")
+    }
+
+    static func validateImageDownloadURL(_ raw: String) -> (allowed: Bool, url: URL?, reason: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (false, nil, "No image URL found")
+        }
+        guard !trimmed.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) else {
+            return (false, nil, "Blocked control characters in image URL")
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("data:") {
+            guard lower.hasPrefix("data:image/"), let url = URL(string: trimmed) else {
+                return (false, nil, "Blocked non-image data: URL")
+            }
+            return (true, url, nil)
+        }
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else {
+            return (false, nil, "Invalid image URL")
+        }
+        switch scheme {
+        case "blob":
+            return (true, url, nil)
+        case "http", "https":
+            let validation = KestrelCoreBridge.validateURL(trimmed, profile: "human")
+            guard validation.allowed else {
+                return (false, nil, validation.reason ?? "Blocked image URL")
+            }
+            return (true, url, nil)
+        default:
+            return (false, nil, "Blocked \(scheme): image download")
+        }
+    }
+
     func attach(_ download: WKDownload, suggestedSourceURL: String? = nil) {
         let objKey = ObjectIdentifier(download)
         if downloadToID[objKey] != nil { return }
@@ -138,13 +188,12 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         download.delegate = self
 
         let rawURL = suggestedSourceURL ?? download.originalRequest?.url?.absoluteString ?? ""
-        let initialName = Self.sanitizeFilename(
-            download.originalRequest?.url?.lastPathComponent ?? "download"
-        )
+        let safeSourceURL = Self.sanitizeSourceURL(rawURL)
+        let initialName = Self.initialFilename(for: rawURL)
         let item = DownloadItem(
             id: id,
             filename: initialName,
-            sourceURL: rawURL,
+            sourceURL: safeSourceURL,
             destinationPath: downloadDirectory.appendingPathComponent(initialName).path,
             mimeType: nil,
             receivedBytes: 0,
@@ -203,9 +252,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
             resumeDataByID.removeValue(forKey: id)
             let sourceURL = item.sourceURL
             webView.resumeDownload(fromResumeData: resumeData) { [weak self] resumed in
-                Task { @MainActor [weak self] in
-                    self?.attach(resumed, suggestedSourceURL: sourceURL)
-                }
+                self?.attach(resumed, suggestedSourceURL: sourceURL)
             }
             return
         }
@@ -397,7 +444,9 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         let defaultDir = downloadDirectory
 
         if let idx = items.firstIndex(where: { $0.id == id }) {
-            items[idx].sourceURL = response.url?.absoluteString ?? items[idx].sourceURL
+            if let respURL = response.url?.absoluteString {
+                items[idx].sourceURL = Self.sanitizeSourceURL(respURL)
+            }
             items[idx].mimeType = response.mimeType
             items[idx].totalBytes = expected
             items[idx].filename = safeSuggested
@@ -413,6 +462,10 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
                 completionHandler(nil)
                 return
             }
+            try? FileManager.default.createDirectory(
+                at: dest.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
             if let idx = self.items.firstIndex(where: { $0.id == id }) {
                 self.items[idx].filename = dest.lastPathComponent
                 self.items[idx].destinationPath = dest.path
@@ -434,8 +487,10 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         }
 
         if askBeforeDownload, let presentSavePanel {
+            try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
             presentSavePanel(safeSuggested, defaultDir, finalizeDestination)
         } else {
+            try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
             let dest = Self.uniqueDestinationURL(directory: defaultDir, suggestedFilename: safeSuggested)
             finalizeDestination(dest)
         }
