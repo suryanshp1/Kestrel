@@ -1,0 +1,227 @@
+import AppKit
+
+/// Extracted command palette catalog, export actions, audit export, and space identity presenters
+/// for `MainWindowController`.
+@MainActor
+extension MainWindowController {
+    func showExportMenu(relativeTo view: NSView) {
+        let menu = NSMenu()
+        let items: [(String, Selector)] = [
+            ("Copy Page as Markdown", #selector(exportCopyMarkdown)),
+            ("Copy All Links (JSON)", #selector(exportCopyLinks)),
+            ("Save Screenshot (PNG)…", #selector(exportScreenshotPNG)),
+            ("Export Page as PDF…", #selector(exportPDF)),
+        ]
+        for (title, sel) in items {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
+    }
+
+    @objc func exportCopyMarkdown() {
+        guard let wv = activeWebView() else { return }
+        Task { @MainActor in
+            let md = (try? await wv.evaluateJavaScript(KestrelWebScripts.extractMarkdownJS)) as? String ?? ""
+            copyToPasteboard(md)
+            store.recordEvent(actor: "export", action: "copy_markdown", target: store.activeTab?.urlString ?? "", status: "ok", detail: "Copied \(md.count) chars of structured Markdown", tokens: max(1, md.count / 4), owasp: nil)
+        }
+    }
+
+    @objc func exportCopyLinks() {
+        guard let wv = activeWebView() else { return }
+        Task { @MainActor in
+            let json = (try? await wv.evaluateJavaScript(KestrelWebScripts.extractLinksJS)) as? String ?? "[]"
+            copyToPasteboard(json)
+            store.recordEvent(actor: "export", action: "copy_links", target: store.activeTab?.urlString ?? "", status: "ok", detail: "Copied extracted links JSON", tokens: 0, owasp: nil)
+        }
+    }
+
+    @objc func exportScreenshotPNG() {
+        guard let wv = activeWebView(), let window else { return }
+        wv.takeSnapshot(with: nil) { [weak self] img, _ in
+            guard let img, let tiff = img.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else { return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "kestrel-capture.png"
+            panel.beginSheetModal(for: window) { resp in
+                guard resp == .OK, let dest = panel.url else { return }
+                try? png.write(to: dest)
+                Task { @MainActor in
+                    self?.store.recordEvent(actor: "export", action: "save_png", target: dest.lastPathComponent, status: "ok", detail: "Saved \(png.count) B screenshot", tokens: 0, owasp: nil)
+                }
+            }
+        }
+    }
+
+    @objc func exportPDF() {
+        guard let wv = activeWebView(), let window else { return }
+        wv.createPDF { [weak self] result in
+            guard case .success(let data) = result else { return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "kestrel-page.pdf"
+            panel.beginSheetModal(for: window) { resp in
+                guard resp == .OK, let dest = panel.url else { return }
+                try? data.write(to: dest)
+                Task { @MainActor in
+                    self?.store.recordEvent(actor: "export", action: "save_pdf", target: dest.lastPathComponent, status: "ok", detail: "Saved \(data.count) B PDF", tokens: 0, owasp: nil)
+                }
+            }
+        }
+    }
+
+    func openOrFocusDashboard(url: String) {
+        if let existing = store.tabsInActiveSpace.first(where: { $0.urlString == url }) {
+            store.activeTabID = existing.id
+            refreshAll()
+            return
+        }
+        store.openTab(urlString: url)
+    }
+
+    func promptNewSpace() {
+        IdentityEditorPresenter.present(existing: nil, over: window) { [weak self] res in
+            guard let res else { return }
+            self?.store.createSpace(
+                name: res.name, ephemeral: res.isEphemeral, policy: res.policy,
+                proxyTemplate: res.proxyTemplate, userAgentOverride: res.userAgentOverride,
+                timezone: res.timezone, allowPrivateNetwork: res.allowPrivateNetwork
+            )
+        }
+    }
+
+    func requestEditSpaceIdentity(space: SpaceModel) {
+        IdentityEditorPresenter.present(existing: space, over: window) { [weak self] res in
+            guard let res else { return }
+            self?.store.updateSpaceIdentity(
+                id: space.id, name: res.name, policy: res.policy,
+                proxyTemplate: res.proxyTemplate, userAgentOverride: res.userAgentOverride,
+                timezone: res.timezone, allowPrivateNetwork: res.allowPrivateNetwork
+            )
+        }
+    }
+
+    func extensionCatalogPayload() -> [[String: Any]] {
+        extensionHost.extensions.map { ext in
+            [
+                "name": ext.name,
+                "mv": ext.manifestVersion,
+                "status": ext.compatible ? (ext.isEnabled ? "Loaded" : "Verified") : "Unsupported",
+                "detail": ext.warnings.isEmpty ? "WKWebExtension compatible on macOS 15.4+." : ext.warnings.joined(separator: " ")
+            ]
+        }
+    }
+
+    @objc func showCommandPalette() {
+        let items: [CommandPaletteController.ActionItem] = [
+            .init(title: "New tab", subtitle: "Open clean start page", shortcut: "⌘T", category: "Tab", symbolName: "plus.square", run: { [weak self] in self?.store.openTab(); self?.focusAddressBar() }),
+            .init(title: "Guided Tour", subtitle: "Quick walkthrough of Shields, Profiles & shortcuts", shortcut: "", category: "Help", symbolName: "sparkles", run: { [weak self] in self?.presentGuidedTourIfNeeded(force: true) }),
+            .init(title: "New Private Window", subtitle: "Incognito browsing — nothing saved to disk", shortcut: "⌘⇧N", category: "Privacy", symbolName: "eye.slash", run: { [weak self] in self?.onNewPrivateWindow?() }),
+            .init(title: "New Profile", subtitle: "Separate cookies, proxy & safety rules (Space Identity)", shortcut: "", category: "Profile", symbolName: "person.crop.circle.badge.plus", run: { [weak self] in self?.promptNewSpace() }),
+            .init(title: "Focus address bar", subtitle: "Search or enter website", shortcut: "⌘L", category: "Nav", symbolName: "link", run: { [weak self] in self?.focusAddressBar() }),
+            .init(title: "Find in page", subtitle: "Inline search", shortcut: "⌘F", category: "Page", symbolName: "magnifyingglass", run: { [weak self] in self?.promptFindInPage() }),
+            .init(title: "Copy Page as Markdown", subtitle: "Structured DOM-to-Markdown", shortcut: "", category: "Export", symbolName: "doc.text", run: { [weak self] in self?.exportCopyMarkdown() }),
+            .init(title: "Export Page as PDF", subtitle: "Vector PDF via WKWebView", shortcut: "", category: "Export", symbolName: "doc.richtext", run: { [weak self] in self?.exportPDF() }),
+            .init(title: "Save Screenshot (PNG)", subtitle: "Capture current viewport", shortcut: "", category: "Export", symbolName: "camera", run: { [weak self] in self?.exportScreenshotPNG() }),
+            .init(title: "Toggle sidebar", subtitle: "Show or hide vertical tab bar", shortcut: "⌘⇧S", category: "View", symbolName: "sidebar.left", run: { [weak self] in self?.toggleSidebar() }),
+            .init(title: "Reset sidebar width", subtitle: "Restore default \(Int(SidebarResizePolicy.defaultWidth))pt rail width", shortcut: "", category: "View", symbolName: "arrow.left.and.right", run: { [weak self] in self?.resetSidebarWidth() }),
+            .init(title: "Privacy & Shields", subtitle: "Filter lists, exceptions & adblock", shortcut: "", category: "Shield", symbolName: "shield.lefthalf.filled", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#shields") }),
+            .init(title: "Profiles & Settings", subtitle: "Manage Profiles & memory saving (Spaces)", shortcut: "", category: "Settings", symbolName: "gearshape", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#profiles") }),
+            .init(title: "Automation & Safety", subtitle: "Agents, CaMeL, MCP, AI & encrypted backup", shortcut: "", category: "Automation", symbolName: "slider.horizontal.3", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#automation") }),
+            .init(title: "Open WebMCP Demo", subtitle: "Test registerTool & live invoke", shortcut: "", category: "Developer", symbolName: "wrench.and.screwdriver", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://webmcp-demo") }),
+            .init(title: "Extensions", subtitle: "Audit & load WKWebExtension", shortcut: "", category: "Ext", symbolName: "puzzlepiece.extension", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#extensions") }),
+            .init(title: "Import bookmarks", subtitle: "Offline Arc, Chrome, Brave, Safari & Zen", shortcut: "", category: "Import", symbolName: "tray.and.arrow.down", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#import") }),
+            .init(title: "Split view (1 / 2 / 4 panes)", subtitle: "Resizable side-by-side tabs", shortcut: "⌘D", category: "View", symbolName: "square.split.2x1", run: { [weak self] in self?.store.cycleSplitLayout() }),
+            .init(title: "Hide page element", subtitle: "Element Zapper — click to hide and save rule", shortcut: "", category: "Shield", symbolName: "wand.and.rays", run: { [weak self] in self?.toggleZapper() }),
+            .init(title: "Pause idle tabs", subtitle: "Reclaim memory from unused tabs", shortcut: "", category: "Perf", symbolName: "moon.zzz", run: { [weak self] in self?.store.hibernateIdleTabs(olderThan: 0) }),
+            .init(title: "Toggle Agent Activity Drawer", subtitle: "Live preview, Network & Workers", shortcut: "⌘⇧A", category: "Automation", symbolName: "sidebar.right", run: { [weak self] in self?.toggleAgentDrawer() }),
+            .init(title: "Toggle Developer Tools", subtitle: "Elements, Console, Network & Storage", shortcut: "⌘⌥I", category: "Developer", symbolName: "hammer", run: { [weak self] in self?.toggleDevTools() }),
+            .init(title: "Inspect Element", subtitle: "Pick any element to inspect box model & styles", shortcut: "⌘⌥C", category: "Developer", symbolName: "scope", run: { [weak self] in self?.toggleElementPicker() }),
+            .init(title: "JavaScript Console", subtitle: "Live logs & REPL evaluator", shortcut: "⌘⌥J", category: "Developer", symbolName: "terminal", run: { [weak self] in self?.openDevTools(tab: .console) }),
+            .init(title: "View Page Source", subtitle: "Read raw HTML source (lightweight viewer)", shortcut: "⌘⌥U", category: "Developer", symbolName: "chevron.left.forwardslash.chevron.right", run: { [weak self] in self?.viewActivePageSource() }),
+            .init(title: "Pause JavaScript on this tab", subtitle: "Strict Lockdown Mode (disable JS & JIT)", shortcut: "", category: "Security", symbolName: "lock.shield", run: { [weak self] in self?.toggleLockdown() }),
+            .init(title: "Stop all agents", subtitle: "Global Kill Switch", shortcut: "⌘⇧⎋", category: "Security", symbolName: "stop.circle", run: { [weak self] in self?.triggerKillSwitch() }),
+        ]
+        var allItems = items
+        for sp in store.spaces {
+            allItems.append(.init(title: "Switch to \(sp.name)", subtitle: "Profile (\(sp.policy.displayName))", shortcut: "", category: "Profile", symbolName: "person.crop.circle", run: { [weak self] in self?.store.switchSpace(id: sp.id) }))
+        }
+        for tab in store.tabs {
+            allItems.append(.init(title: tab.title, subtitle: tab.urlString, shortcut: "", category: "Tab", symbolName: "globe", run: { [weak self] in
+                self?.store.activeSpaceID = tab.spaceID
+                self?.store.activeTabID = tab.id
+                self?.refreshAll()
+            }))
+        }
+        palette = CommandPaletteController(items: allItems) { [weak self] query in
+            self?.store.openTab(urlString: query)
+        }
+        palette?.showCentered(over: window)
+    }
+
+    func presentGuidedTourIfNeeded(force: Bool = false) {
+        if !force {
+            guard store.shouldShowOnboardingOnLaunch else { return }
+        }
+        guard !GuidedTourSheetPresenter.isPresented else { return }
+        if !store.isPrivate {
+            store.ensureEmptyActiveTab()
+            refreshAll()
+        }
+        GuidedTourSheetPresenter.present(over: window) { [weak self] _ in
+            guard let self else { return }
+            self.store.markOnboardingCompleted()
+            if !self.store.isPrivate {
+                self.store.ensureEmptyActiveTab()
+            }
+            self.refreshAll()
+            self.focusAddressBar()
+        }
+    }
+
+    func verifyAuditChain() {
+        let v = KestrelCoreBridge.auditVerify()
+        store.recordEvent(
+            actor: "audit", action: "verify_chain", target: "\(v.entry_count) entries",
+            status: v.valid ? "ok" : "blocked",
+            detail: v.valid ? "SHA-256 chain valid" : "Chain broken at \(v.broken_at_id ?? "unknown")",
+            tokens: 0, owasp: "ASI10"
+        )
+    }
+
+    func exportAuditLog() {
+        guard let window else { return }
+        let src = URL(fileURLWithPath: KestrelCoreBridge.auditLogPath())
+        guard FileManager.default.fileExists(atPath: src.path) else {
+            let alert = NSAlert()
+            alert.messageText = "No audit log found"
+            alert.informativeText = "No session audit entries have been written yet."
+            alert.beginSheetModal(for: window)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "kestrel-audit.jsonl"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let dest = panel.url else { return }
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: src, to: dest)
+                Task { @MainActor in
+                    self?.store.recordEvent(actor: "audit", action: "export_log", target: dest.lastPathComponent, status: "ok", detail: "Exported audit JSONL", tokens: 0, owasp: nil)
+                }
+            } catch {
+                Task { @MainActor in
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Export failed"
+                    alert.informativeText = error.localizedDescription
+                    alert.beginSheetModal(for: window)
+                }
+            }
+        }
+    }
+}

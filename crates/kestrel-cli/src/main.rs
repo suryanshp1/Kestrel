@@ -1,8 +1,9 @@
 mod bidi;
 mod mcp;
+mod mcp_tools;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kestrel_core::{camel, camel_pipeline, extension_audit, filters, importer, router, shield, url_guard, vault, worker_pool};
+use kestrel_core::{camel, camel_pipeline, extension_audit, filters, http_client, importer, router, shield, url_guard, vault, worker_pool};
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -64,20 +65,19 @@ fn main() {
                 eprintln!("Blocked by adblock-rust Shield: {}", target);
                 std::process::exit(1);
             }
-            let out = std::process::Command::new("/usr/bin/curl")
-                .args(["-sSL", "--compressed", "--max-time", "15", "--max-filesize", "2097152", &target])
-                .output();
-            match out {
-                Ok(o) if o.status.success() => {
-                    let html = String::from_utf8_lossy(&o.stdout);
+            let mut opts = http_client::HttpFetchOptions::zero_paint("agent_readonly");
+            opts.allow_private_network = allow_private;
+            opts.max_time_secs = 15;
+            match http_client::fetch_checked(&target, &opts) {
+                Ok((code, final_url, html)) if code >= 200 && code < 400 => {
                     match dump {
                         "markdown" | "md" => println!("{}", router::html_to_markdown(&html, 16000)),
                         "ax" => {
-                            let snap = router::html_to_axtree(&html, &target, 64);
+                            let snap = router::html_to_axtree(&html, &final_url, 64);
                             println!("{}", snap.ax_text);
                         }
                         "links" => {
-                            let snap = router::html_to_axtree(&html, &target, 128);
+                            let snap = router::html_to_axtree(&html, &final_url, 128);
                             let links: Vec<_> = snap.elements.into_iter().filter(|e| e.role == "link").collect();
                             println!("{}", serde_json::to_string_pretty(&links).unwrap());
                         }
@@ -88,8 +88,8 @@ fn main() {
                         }
                     }
                 }
-                Ok(o) => {
-                    eprintln!("Fetch failed (curl exit {:?})", o.status.code());
+                Ok((code, _, _)) => {
+                    eprintln!("Fetch failed (HTTP {})", code);
                     std::process::exit(1);
                 }
                 Err(e) => {

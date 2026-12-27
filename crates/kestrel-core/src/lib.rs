@@ -3,6 +3,7 @@ pub mod camel_pipeline;
 pub mod extension_audit;
 pub mod ffi;
 pub mod filters;
+pub mod http_client;
 pub mod importer;
 pub mod proxy;
 pub mod router;

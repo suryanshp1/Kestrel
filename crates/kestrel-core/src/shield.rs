@@ -270,7 +270,7 @@ pub struct ShieldStats {
 }
 
 static SHIELD: LazyLock<RwLock<ShieldState>> = LazyLock::new(|| {
-    let (state, _) = build_state(DEFAULT_FILTER_RULES, true);
+    let (state, _) = build_state("", true);
     RwLock::new(state)
 });
 
@@ -315,9 +315,8 @@ fn store_cached_engine(rules_hash: &str, engine: &Engine) {
     }
 }
 
-fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldInitSummary) {
-    let t0 = Instant::now();
-    let mut lines: Vec<&str> = Vec::new();
+fn collect_rule_lines<'a>(extra_rules: &'a str, use_defaults: bool) -> Vec<&'a str> {
+    let mut lines: Vec<&'a str> = Vec::new();
     if use_defaults {
         for line in DEFAULT_FILTER_RULES.lines() {
             let t = line.trim();
@@ -332,9 +331,19 @@ fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldIni
             lines.push(t);
         }
     }
-    let raw_rule_count = lines.len();
+    lines
+}
+
+fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldInitSummary) {
+    let lines = collect_rule_lines(extra_rules, use_defaults);
     let joined = lines.join("\n");
     let rules_hash = compute_rules_hash(&joined);
+    build_state_from_joined(&joined, rules_hash)
+}
+
+fn build_state_from_joined(joined: &str, rules_hash: String) -> (ShieldState, ShieldInitSummary) {
+    let t0 = Instant::now();
+    let raw_rule_count = joined.lines().filter(|l| !l.is_empty()).count();
 
     // 1. Load cached FlatBuffers engine when available to skip re-parsing on cold starts.
     #[cfg(not(test))]
@@ -346,7 +355,7 @@ fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldIni
         eng
     } else {
         let mut engine_set = FilterSet::new(true);
-        engine_set.add_filter_list(joined.clone(), ParseOptions::default());
+        engine_set.add_filter_list(joined.to_string(), ParseOptions::default());
         let eng = Engine::new_with_filter_set(engine_set);
         #[cfg(not(test))]
         store_cached_engine(&rules_hash, &eng);
@@ -356,7 +365,7 @@ fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldIni
     // 2. Compile to Apple WKContentRuleList JSON packed across up to 5 slots (150k rules each).
     // Note: adblock-rust requires debug=true on FilterSet for into_content_blocking().
     let mut cb_set = FilterSet::new(true);
-    cb_set.add_filter_list(joined, ParseOptions::default());
+    cb_set.add_filter_list(joined.to_string(), ParseOptions::default());
     let (cb_rules_json_chunks, compiled_rule_count, skipped_rule_count) = match cb_set.into_content_blocking() {
         Ok((cb_rules, _)) => {
             let total = cb_rules.len();
@@ -406,7 +415,28 @@ fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldIni
 }
 
 pub fn init_shield(extra_rules: &str, use_defaults: bool) -> ShieldInitSummary {
-    let (new_state, summary) = build_state(extra_rules, use_defaults);
+    let t0 = Instant::now();
+    // Fast path: compute rules hash before re-parsing FilterSet twice on identical rule sets.
+    let joined = collect_rule_lines(extra_rules, use_defaults).join("\n");
+    let rules_hash = compute_rules_hash(&joined);
+    {
+        let guard = read_or_recover(&SHIELD);
+        if guard.rules_hash == rules_hash && guard.slot_count > 0 {
+            let slot_sizes: Vec<usize> = guard.content_rule_slots.iter().map(|s| s.len()).collect();
+            return ShieldInitSummary {
+                raw_rule_count: guard.raw_rule_count,
+                compiled_rule_count: guard.compiled_rule_count,
+                skipped_rule_count: guard.skipped_rule_count,
+                slot_count: guard.slot_count,
+                slot_sizes,
+                rules_hash,
+                compile_ms: t0.elapsed().as_millis(),
+                engine_backend: "brave/adblock-rust 0.13 (cached hash hit)".into(),
+            };
+        }
+    }
+
+    let (new_state, summary) = build_state_from_joined(&joined, rules_hash);
     let mut guard = write_or_recover(&SHIELD);
     *guard = new_state;
     BLOCKED_REQUESTS.store(0, Ordering::Relaxed);
@@ -571,5 +601,11 @@ mod tests {
             h.join().unwrap();
         }
         assert!(get_stats().total_checks >= 400);
+    }
+
+    #[test]
+    fn init_shield_short_circuits_on_matching_hash() {
+        let summary = init_shield("", true);
+        assert!(summary.engine_backend.contains("cached hash hit"));
     }
 }

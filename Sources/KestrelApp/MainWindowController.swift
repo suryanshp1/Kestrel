@@ -14,10 +14,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let agentEngine: AgentEngine
     var onWindowClosed: ((MainWindowController) -> Void)?
     var onNewPrivateWindow: (() -> Void)?
-    private let extensionHost = ExtensionHost()
-    private let sidebar: SidebarView
+    let extensionHost = ExtensionHost()
+    let sidebar: SidebarView
     private let sidebarResizeHandle = SidebarResizeHandleView()
-    private let agentDrawer: AgentDrawerView
+    let agentDrawer: AgentDrawerView
     private let toolbar = NSView()
     private var sidebarWidthConstraint: NSLayoutConstraint!
     private var leftStackLeadingConstraint: NSLayoutConstraint!
@@ -30,24 +30,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     private let omnibox = OmniboxView()
     private let findBar = FindBarView()
-    private let webContainer = NSView()
+    let webContainer = NSView()
     private let backBtn = HoverPillButton()
     private let fwdBtn = HoverPillButton()
     private let reloadBtn = HoverPillButton()
     private let moreBtn = HoverPillButton()
     private let drawerBtn = NSButton()
     private var isActivePageLoading = false
-    private var devToolsView: DevToolsView?
-    private var devToolsHeightConstraint: NSLayoutConstraint?
-    private var webContainerBottomConstraint: NSLayoutConstraint?
-    private var isDevToolsOpen = false
-    private var devToolsHeight: CGFloat = 272
-    private var attachedConsoleTabID: UUID?
-    private var sourceWindow: NSWindow?
-    private var hosts: [UUID: TabWebViewHost] = [:]
+    var devToolsView: DevToolsView?
+    var devToolsHeightConstraint: NSLayoutConstraint?
+    var webContainerBottomConstraint: NSLayoutConstraint?
+    var isDevToolsOpen = false
+    var devToolsHeight: CGFloat = 272
+    var attachedConsoleTabID: UUID?
+    var sourceWindow: NSWindow?
+    var hosts: [UUID: TabWebViewHost] = [:]
     private var lastRenderedLayout: SplitLayout?
     private var lastRenderedTabIDs: [UUID] = []
-    private var palette: CommandPaletteController?
+    var palette: CommandPaletteController?
     private var peekController: PeekOverlayController?
     private var appearanceObservation: NSKeyValueObservation?
 
@@ -437,7 +437,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         existing.webView.removeFromSuperview()
     }
 
-    private func host(for tab: BrowserTabModel) -> TabWebViewHost {
+    func host(for tab: BrowserTabModel) -> TabWebViewHost {
         if let existing = hosts[tab.id] { return existing }
         let space = store.spaces.first(where: { $0.id == tab.spaceID }) ?? store.activeSpace
         let created = TabWebViewHost(
@@ -618,7 +618,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         )
         reloadBtn.toolTip = loading ? "Stop loading (Esc)" : "Reload (⌘R)"
     }
-    @objc private func toggleZapper() { if let tab = store.activeTab { hosts[tab.id]?.webView.evaluateJavaScript(KestrelWebScripts.elementZapperJS) } }
+    @objc func toggleZapper() { if let tab = store.activeTab { hosts[tab.id]?.webView.evaluateJavaScript(KestrelWebScripts.elementZapperJS) } }
 
     @objc private func toggleSiteShield() {
         guard let tab = store.activeTab,
@@ -631,7 +631,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         refreshAll()
     }
 
-    @objc private func toggleLockdown() {
+    @objc func toggleLockdown() {
         store.toggleLockdownOnActiveTab()
         if let tab = store.activeTab {
             if let removed = hosts.removeValue(forKey: tab.id) {
@@ -811,183 +811,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         findBar.focusInput()
     }
 
-    private func showExportMenu(relativeTo view: NSView) {
-        let menu = NSMenu()
-        let items: [(String, Selector)] = [
-            ("Copy Page as Markdown", #selector(exportCopyMarkdown)),
-            ("Copy All Links (JSON)", #selector(exportCopyLinks)),
-            ("Save Screenshot (PNG)…", #selector(exportScreenshotPNG)),
-            ("Export Page as PDF…", #selector(exportPDF)),
-        ]
-        for (title, sel) in items {
-            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
-    }
-
-    @objc private func exportCopyMarkdown() {
-        guard let wv = activeWebView() else { return }
-        Task { @MainActor in
-            let md = (try? await wv.evaluateJavaScript(KestrelWebScripts.extractMarkdownJS)) as? String ?? ""
-            copyToPasteboard(md)
-            store.recordEvent(actor: "export", action: "copy_markdown", target: store.activeTab?.urlString ?? "", status: "ok", detail: "Copied \(md.count) chars of structured Markdown", tokens: max(1, md.count / 4), owasp: nil)
-        }
-    }
-
-    @objc private func exportCopyLinks() {
-        guard let wv = activeWebView() else { return }
-        Task { @MainActor in
-            let json = (try? await wv.evaluateJavaScript(KestrelWebScripts.extractLinksJS)) as? String ?? "[]"
-            copyToPasteboard(json)
-            store.recordEvent(actor: "export", action: "copy_links", target: store.activeTab?.urlString ?? "", status: "ok", detail: "Copied extracted links JSON", tokens: 0, owasp: nil)
-        }
-    }
-
-    @objc private func exportScreenshotPNG() {
-        guard let wv = activeWebView(), let window else { return }
-        wv.takeSnapshot(with: nil) { [weak self] img, _ in
-            guard let img, let tiff = img.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]) else { return }
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "kestrel-capture.png"
-            panel.beginSheetModal(for: window) { resp in
-                guard resp == .OK, let dest = panel.url else { return }
-                try? png.write(to: dest)
-                Task { @MainActor in
-                    self?.store.recordEvent(actor: "export", action: "save_png", target: dest.lastPathComponent, status: "ok", detail: "Saved \(png.count) B screenshot", tokens: 0, owasp: nil)
-                }
-            }
-        }
-    }
-
-    @objc private func exportPDF() {
-        guard let wv = activeWebView(), let window else { return }
-        wv.createPDF { [weak self] result in
-            guard case .success(let data) = result else { return }
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "kestrel-page.pdf"
-            panel.beginSheetModal(for: window) { resp in
-                guard resp == .OK, let dest = panel.url else { return }
-                try? data.write(to: dest)
-                Task { @MainActor in
-                    self?.store.recordEvent(actor: "export", action: "save_pdf", target: dest.lastPathComponent, status: "ok", detail: "Saved \(data.count) B PDF", tokens: 0, owasp: nil)
-                }
-            }
-        }
-    }
-
-    func openOrFocusDashboard(url: String) {
-        if let existing = store.tabsInActiveSpace.first(where: { $0.urlString == url }) {
-            store.activeTabID = existing.id
-            refreshAll()
-            return
-        }
-        store.openTab(urlString: url)
-    }
-
-    private func promptNewSpace() {
-        IdentityEditorPresenter.present(existing: nil, over: window) { [weak self] res in
-            guard let res else { return }
-            self?.store.createSpace(
-                name: res.name, ephemeral: res.isEphemeral, policy: res.policy,
-                proxyTemplate: res.proxyTemplate, userAgentOverride: res.userAgentOverride,
-                timezone: res.timezone, allowPrivateNetwork: res.allowPrivateNetwork
-            )
-        }
-    }
-
-    func requestEditSpaceIdentity(space: SpaceModel) {
-        IdentityEditorPresenter.present(existing: space, over: window) { [weak self] res in
-            guard let res else { return }
-            self?.store.updateSpaceIdentity(
-                id: space.id, name: res.name, policy: res.policy,
-                proxyTemplate: res.proxyTemplate, userAgentOverride: res.userAgentOverride,
-                timezone: res.timezone, allowPrivateNetwork: res.allowPrivateNetwork
-            )
-        }
-    }
-
-    func extensionCatalogPayload() -> [[String: Any]] {
-        extensionHost.extensions.map { ext in
-            [
-                "name": ext.name,
-                "mv": ext.manifestVersion,
-                "status": ext.compatible ? (ext.isEnabled ? "Loaded" : "Verified") : "Unsupported",
-                "detail": ext.warnings.isEmpty ? "WKWebExtension compatible on macOS 15.4+." : ext.warnings.joined(separator: " ")
-            ]
-        }
-    }
-
-    @objc func showCommandPalette() {
-        let items: [CommandPaletteController.ActionItem] = [
-            .init(title: "New tab", subtitle: "Open clean start page", shortcut: "⌘T", category: "Tab", symbolName: "plus.square", run: { [weak self] in self?.store.openTab(); self?.focusAddressBar() }),
-            .init(title: "Guided Tour", subtitle: "Quick walkthrough of Shields, Profiles & shortcuts", shortcut: "", category: "Help", symbolName: "sparkles", run: { [weak self] in self?.presentGuidedTourIfNeeded(force: true) }),
-            .init(title: "New Private Window", subtitle: "Incognito browsing — nothing saved to disk", shortcut: "⌘⇧N", category: "Privacy", symbolName: "eye.slash", run: { [weak self] in self?.onNewPrivateWindow?() }),
-            .init(title: "New Profile", subtitle: "Separate cookies, proxy & safety rules (Space Identity)", shortcut: "", category: "Profile", symbolName: "person.crop.circle.badge.plus", run: { [weak self] in self?.promptNewSpace() }),
-            .init(title: "Focus address bar", subtitle: "Search or enter website", shortcut: "⌘L", category: "Nav", symbolName: "link", run: { [weak self] in self?.focusAddressBar() }),
-            .init(title: "Find in page", subtitle: "Inline search", shortcut: "⌘F", category: "Page", symbolName: "magnifyingglass", run: { [weak self] in self?.promptFindInPage() }),
-            .init(title: "Copy Page as Markdown", subtitle: "Structured DOM-to-Markdown", shortcut: "", category: "Export", symbolName: "doc.text", run: { [weak self] in self?.exportCopyMarkdown() }),
-            .init(title: "Export Page as PDF", subtitle: "Vector PDF via WKWebView", shortcut: "", category: "Export", symbolName: "doc.richtext", run: { [weak self] in self?.exportPDF() }),
-            .init(title: "Save Screenshot (PNG)", subtitle: "Capture current viewport", shortcut: "", category: "Export", symbolName: "camera", run: { [weak self] in self?.exportScreenshotPNG() }),
-            .init(title: "Toggle sidebar", subtitle: "Show or hide vertical tab bar", shortcut: "⌘⇧S", category: "View", symbolName: "sidebar.left", run: { [weak self] in self?.toggleSidebar() }),
-            .init(title: "Reset sidebar width", subtitle: "Restore default \(Int(SidebarResizePolicy.defaultWidth))pt rail width", shortcut: "", category: "View", symbolName: "arrow.left.and.right", run: { [weak self] in self?.resetSidebarWidth() }),
-            .init(title: "Privacy & Shields", subtitle: "Filter lists, exceptions & adblock", shortcut: "", category: "Shield", symbolName: "shield.lefthalf.filled", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#shields") }),
-            .init(title: "Profiles & Settings", subtitle: "Manage Profiles & memory saving (Spaces)", shortcut: "", category: "Settings", symbolName: "gearshape", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#profiles") }),
-            .init(title: "Automation & Safety", subtitle: "Agents, CaMeL, MCP, AI & encrypted backup", shortcut: "", category: "Automation", symbolName: "slider.horizontal.3", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#automation") }),
-            .init(title: "Open WebMCP Demo", subtitle: "Test registerTool & live invoke", shortcut: "", category: "Developer", symbolName: "wrench.and.screwdriver", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://webmcp-demo") }),
-            .init(title: "Extensions", subtitle: "Audit & load WKWebExtension", shortcut: "", category: "Ext", symbolName: "puzzlepiece.extension", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#extensions") }),
-            .init(title: "Import bookmarks", subtitle: "Offline Arc, Chrome, Brave, Safari & Zen", shortcut: "", category: "Import", symbolName: "tray.and.arrow.down", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#import") }),
-            .init(title: "Split view (1 / 2 / 4 panes)", subtitle: "Resizable side-by-side tabs", shortcut: "⌘D", category: "View", symbolName: "square.split.2x1", run: { [weak self] in self?.store.cycleSplitLayout() }),
-            .init(title: "Hide page element", subtitle: "Element Zapper — click to hide and save rule", shortcut: "", category: "Shield", symbolName: "wand.and.rays", run: { [weak self] in self?.toggleZapper() }),
-            .init(title: "Pause idle tabs", subtitle: "Reclaim memory from unused tabs", shortcut: "", category: "Perf", symbolName: "moon.zzz", run: { [weak self] in self?.store.hibernateIdleTabs(olderThan: 0) }),
-            .init(title: "Toggle Agent Activity Drawer", subtitle: "Live preview, Network & Workers", shortcut: "⌘⇧A", category: "Automation", symbolName: "sidebar.right", run: { [weak self] in self?.toggleAgentDrawer() }),
-            .init(title: "Toggle Developer Tools", subtitle: "Elements, Console, Network & Storage", shortcut: "⌘⌥I", category: "Developer", symbolName: "hammer", run: { [weak self] in self?.toggleDevTools() }),
-            .init(title: "Inspect Element", subtitle: "Pick any element to inspect box model & styles", shortcut: "⌘⌥C", category: "Developer", symbolName: "scope", run: { [weak self] in self?.toggleElementPicker() }),
-            .init(title: "JavaScript Console", subtitle: "Live logs & REPL evaluator", shortcut: "⌘⌥J", category: "Developer", symbolName: "terminal", run: { [weak self] in self?.openDevTools(tab: .console) }),
-            .init(title: "View Page Source", subtitle: "Read raw HTML source (lightweight viewer)", shortcut: "⌘⌥U", category: "Developer", symbolName: "chevron.left.forwardslash.chevron.right", run: { [weak self] in self?.viewActivePageSource() }),
-            .init(title: "Pause JavaScript on this tab", subtitle: "Strict Lockdown Mode (disable JS & JIT)", shortcut: "", category: "Security", symbolName: "lock.shield", run: { [weak self] in self?.toggleLockdown() }),
-            .init(title: "Stop all agents", subtitle: "Global Kill Switch", shortcut: "⌘⇧⎋", category: "Security", symbolName: "stop.circle", run: { [weak self] in self?.triggerKillSwitch() }),
-        ]
-        var allItems = items
-        for sp in store.spaces {
-            allItems.append(.init(title: "Switch to \(sp.name)", subtitle: "Profile (\(sp.policy.displayName))", shortcut: "", category: "Profile", symbolName: "person.crop.circle", run: { [weak self] in self?.store.switchSpace(id: sp.id) }))
-        }
-        for tab in store.tabs {
-            allItems.append(.init(title: tab.title, subtitle: tab.urlString, shortcut: "", category: "Tab", symbolName: "globe", run: { [weak self] in
-                self?.store.activeSpaceID = tab.spaceID
-                self?.store.activeTabID = tab.id
-                self?.refreshAll()
-            }))
-        }
-        palette = CommandPaletteController(items: allItems) { [weak self] query in
-            self?.store.openTab(urlString: query)
-        }
-        palette?.showCentered(over: window)
-    }
-
-    func presentGuidedTourIfNeeded(force: Bool = false) {
-        if !force {
-            guard store.shouldShowOnboardingOnLaunch else { return }
-        }
-        guard !GuidedTourSheetPresenter.isPresented else { return }
-        if !store.isPrivate {
-            store.ensureEmptyActiveTab()
-            refreshAll()
-        }
-        GuidedTourSheetPresenter.present(over: window) { [weak self] _ in
-            guard let self else { return }
-            self.store.markOnboardingCompleted()
-            if !self.store.isPrivate {
-                self.store.ensureEmptyActiveTab()
-            }
-            self.refreshAll()
-            self.focusAddressBar()
-        }
-    }
-
     func focusAddressBar() {
         omnibox.focusAndSelectAll()
     }
@@ -995,50 +818,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     func closeActiveTab() {
         if let id = store.activeTabID {
             store.closeTab(id: id)
-        }
-    }
-
-    private func verifyAuditChain() {
-        let v = KestrelCoreBridge.auditVerify()
-        store.recordEvent(
-            actor: "audit", action: "verify_chain", target: "\(v.entry_count) entries",
-            status: v.valid ? "ok" : "blocked",
-            detail: v.valid ? "SHA-256 chain valid" : "Chain broken at \(v.broken_at_id ?? "unknown")",
-            tokens: 0, owasp: "ASI10"
-        )
-    }
-
-    private func exportAuditLog() {
-        guard let window else { return }
-        let src = URL(fileURLWithPath: KestrelCoreBridge.auditLogPath())
-        guard FileManager.default.fileExists(atPath: src.path) else {
-            let alert = NSAlert()
-            alert.messageText = "No audit log found"
-            alert.informativeText = "No session audit entries have been written yet."
-            alert.beginSheetModal(for: window)
-            return
-        }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "kestrel-audit.jsonl"
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let dest = panel.url else { return }
-            do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.copyItem(at: src, to: dest)
-                Task { @MainActor in
-                    self?.store.recordEvent(actor: "audit", action: "export_log", target: dest.lastPathComponent, status: "ok", detail: "Exported audit JSONL", tokens: 0, owasp: nil)
-                }
-            } catch {
-                Task { @MainActor in
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "Export failed"
-                    alert.informativeText = error.localizedDescription
-                    alert.beginSheetModal(for: window)
-                }
-            }
         }
     }
 
@@ -1134,303 +913,4 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
     func activeAgentCount() -> Int { agentEngine.activeTaskCount }
     func triggerKillSwitch() { agentEngine.killAll(); refreshAll() }
-
-    // MARK: - Lightweight Native DevTools (Lazy, zero-cost when closed)
-
-    private func ensureDevToolsView() -> DevToolsView {
-        if let existing = devToolsView { return existing }
-        guard let root = window?.contentView else {
-            return DevToolsView()
-        }
-        let dt = DevToolsView()
-        dt.translatesAutoresizingMaskIntoConstraints = false
-        dt.isHidden = true
-        root.addSubview(dt)
-
-        webContainerBottomConstraint?.isActive = false
-        let newWebBottom = webContainer.bottomAnchor.constraint(equalTo: dt.topAnchor)
-        webContainerBottomConstraint = newWebBottom
-        let hConstraint = dt.heightAnchor.constraint(equalToConstant: 0)
-        devToolsHeightConstraint = hConstraint
-
-        NSLayoutConstraint.activate([
-            newWebBottom,
-            dt.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            dt.trailingAnchor.constraint(equalTo: agentDrawer.leadingAnchor),
-            dt.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            hConstraint,
-        ])
-
-        dt.onClose = { [weak self] in self?.closeDevTools() }
-        dt.onResizeDelta = { [weak self] dy in self?.resizeDevTools(by: dy) }
-        dt.onTabChanged = { [weak self] tab in
-            guard let self, self.isDevToolsOpen else { return }
-            self.refreshDevToolsPanel(for: tab)
-        }
-        dt.onTogglePicker = { [weak self] in self?.toggleElementPicker() }
-        dt.onSelectNodeID = { [weak self] nodeId, allStyles in
-            guard let self, let tab = self.store.activeTab else { return }
-            let h = self.host(for: tab)
-            h.highlightNode(nodeId)
-            Task { @MainActor in
-                if let el = await h.inspectElement(nodeId: nodeId, includeAllStyles: allStyles) {
-                    self.devToolsView?.updateInspectedElement(el)
-                }
-            }
-        }
-        dt.onScrollNodeIntoView = { [weak self] nodeId in
-            guard let self, let tab = self.store.activeTab else { return }
-            self.host(for: tab).scrollNodeIntoView(nodeId)
-        }
-        dt.onHideNode = { [weak self] nodeId in
-            guard let self, let tab = self.store.activeTab else { return }
-            let h = self.host(for: tab)
-            Task { @MainActor in
-                _ = await h.hideNode(nodeId)
-                if let el = await h.inspectElement(includeAllStyles: self.devToolsView?.wantsAllComputedStyles ?? false) {
-                    self.devToolsView?.updateInspectedElement(el)
-                }
-            }
-        }
-        dt.onEvalConsole = { [weak self] expr in
-            guard let self, let tab = self.store.activeTab else { return }
-            let h = self.host(for: tab)
-            Task { @MainActor in
-                let res = await h.evalConsoleExpression(expr)
-                self.devToolsView?.appendReplEntry(
-                    level: res.isError ? "error" : "result",
-                    message: res.value,
-                    source: "eval"
-                )
-            }
-        }
-        dt.onClearConsole = { [weak self] in
-            guard let self else { return }
-            self.store.clearConsoleLogs(for: self.store.activeTabID)
-        }
-        dt.onRefreshNetwork = { [weak self] in self?.refreshDevToolsNetwork() }
-        dt.onRefreshPage = { [weak self] in self?.refreshDevToolsPage() }
-        dt.onViewSource = { [weak self] in self?.viewActivePageSource() }
-        dt.onCopyText = { [weak self] txt in self?.copyToPasteboard(txt) }
-
-        devToolsView = dt
-        return dt
-    }
-
-    func toggleDevTools(tab: DevToolsTab? = nil) {
-        if isDevToolsOpen {
-            if let tab, devToolsView?.activeTab != tab {
-                openDevTools(tab: tab)
-            } else {
-                closeDevTools()
-            }
-        } else {
-            openDevTools(tab: tab ?? devToolsView?.activeTab ?? .elements)
-        }
-    }
-
-    func openDevTools(tab: DevToolsTab = .elements, inspectPoint: (Int, Int)? = nil) {
-        let dt = ensureDevToolsView()
-        let wasClosed = !isDevToolsOpen
-        isDevToolsOpen = true
-        dt.isHidden = false
-        let maxH = max(220, (window?.contentView?.bounds.height ?? 800) * 0.65)
-        devToolsHeight = min(max(160, devToolsHeight), maxH)
-        devToolsHeightConstraint?.constant = devToolsHeight
-
-        if tab == .console {
-            dt.focusConsoleInput()
-        } else {
-            dt.selectTab(tab)
-        }
-        syncDevToolsForActiveTab()
-
-        if wasClosed {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                window?.contentView?.layoutSubtreeIfNeeded()
-            }
-        }
-
-        if let pt = inspectPoint, let active = store.activeTab {
-            let h = host(for: active)
-            h.stopElementPicker()
-            dt.setPickerActive(false)
-            Task { @MainActor in
-                if let el = await h.inspectElement(x: pt.0, y: pt.1, includeAllStyles: dt.wantsAllComputedStyles) {
-                    dt.updateInspectedElement(el)
-                    if let nid = el.nodeId { h.highlightNode(nid) }
-                }
-            }
-        } else {
-            refreshDevToolsPanel(for: tab)
-        }
-    }
-
-    func closeDevTools() {
-        guard isDevToolsOpen else { return }
-        isDevToolsOpen = false
-        if let prevID = attachedConsoleTabID {
-            hosts[prevID]?.detachVerboseConsoleHook()
-            hosts[prevID]?.stopElementPicker()
-            attachedConsoleTabID = nil
-        }
-        devToolsView?.setPickerActive(false)
-        devToolsHeightConstraint?.constant = 0
-        devToolsView?.isHidden = true
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.12
-            window?.contentView?.layoutSubtreeIfNeeded()
-        }
-        if let tab = store.activeTab {
-            window?.makeFirstResponder(host(for: tab).webView)
-        }
-    }
-
-    func toggleElementPicker() {
-        guard let tab = store.activeTab else { return }
-        if !isDevToolsOpen {
-            openDevTools(tab: .elements)
-        } else {
-            devToolsView?.selectTab(.elements)
-        }
-        let h = host(for: tab)
-        let shouldStart = !(devToolsView?.isPicking ?? false)
-        if shouldStart {
-            h.startElementPicker()
-            devToolsView?.setPickerActive(true)
-        } else {
-            h.stopElementPicker()
-            devToolsView?.setPickerActive(false)
-        }
-    }
-
-    private func resizeDevTools(by deltaY: CGFloat) {
-        guard isDevToolsOpen else { return }
-        let maxH = max(220, (window?.contentView?.bounds.height ?? 800) * 0.65)
-        devToolsHeight = min(maxH, max(160, devToolsHeight + deltaY))
-        devToolsHeightConstraint?.constant = devToolsHeight
-    }
-
-    private func syncDevToolsForActiveTab() {
-        guard isDevToolsOpen, let dt = devToolsView else { return }
-        guard let tab = store.activeTab else { return }
-
-        if attachedConsoleTabID != tab.id {
-            if let old = attachedConsoleTabID {
-                hosts[old]?.detachVerboseConsoleHook()
-                hosts[old]?.stopElementPicker()
-            }
-            if !tab.isLockdown && !tab.urlString.hasPrefix("kestrel://") {
-                host(for: tab).attachVerboseConsoleHook()
-            }
-            attachedConsoleTabID = tab.id
-            dt.setPickerActive(false)
-        }
-
-        dt.updateLockdownState(tab.isLockdown)
-        let scopedLogs = store.consoleLog.filter { $0.tabID == nil || $0.tabID == tab.id }
-        dt.updateConsoleLogs(scopedLogs)
-    }
-
-    private func refreshDevToolsPanel(for tab: DevToolsTab) {
-        guard let active = store.activeTab, let dt = devToolsView else { return }
-        switch tab {
-        case .elements:
-            let h = host(for: active)
-            Task { @MainActor in
-                if let el = await h.inspectElement(includeAllStyles: dt.wantsAllComputedStyles) {
-                    dt.updateInspectedElement(el)
-                }
-            }
-        case .console:
-            let scoped = store.consoleLog.filter { $0.tabID == nil || $0.tabID == active.id }
-            dt.updateConsoleLogs(scoped)
-        case .network:
-            refreshDevToolsNetwork()
-        case .page:
-            refreshDevToolsPage()
-        }
-    }
-
-    private func refreshDevToolsNetwork() {
-        guard let active = store.activeTab, let dt = devToolsView else { return }
-        let h = host(for: active)
-        Task { @MainActor in
-            let resources = await h.fetchResourceSnapshot()
-            let merged = DevToolsFormat.mergeNetworkEntries(
-                resources: resources,
-                shieldBlocks: self.store.shieldBlockLog,
-                liveEvents: self.store.networkLog
-            )
-            dt.updateNetworkEntries(merged)
-        }
-    }
-
-    private func refreshDevToolsPage() {
-        guard let active = store.activeTab, let dt = devToolsView else { return }
-        let h = host(for: active)
-        let hostName = URL(string: active.urlString)?.host
-        let shieldDisabled = !store.isShieldEnabled(for: hostName)
-        let blockedTotal = store.latestShieldStats.blocked_requests
-        let tools = active.webMCPTools
-        Task { @MainActor in
-            let snap = await h.fetchPageSnapshot()
-            dt.updatePageSnapshot(snap, webMCPTools: tools, shieldDisabled: shieldDisabled, blockedCount: blockedTotal)
-        }
-    }
-
-    func viewActivePageSource() {
-        guard let active = store.activeTab else { return }
-        requestViewPageSource(tabID: active.id)
-    }
-
-    func requestInspectElement(tabID: UUID, x: Int, y: Int) {
-        if store.activeTabID != tabID {
-            store.activeTabID = tabID
-        }
-        openDevTools(tab: .elements, inspectPoint: (x, y))
-    }
-
-    func devtoolsPickerCancelled(tabID: UUID) {
-        devToolsView?.setPickerActive(false)
-    }
-
-    func requestViewPageSource(tabID: UUID) {
-        guard let tab = store.tabs.first(where: { $0.id == tabID }) else { return }
-        let h = host(for: tab)
-        Task { @MainActor in
-            let html = await h.fetchViewSourceHTML()
-            let tv = NSTextView()
-            tv.isEditable = false
-            tv.isSelectable = true
-            tv.usesFindBar = true
-            tv.font = KestrelTheme.monoFont(size: 11.2)
-            tv.backgroundColor = KestrelTheme.surface
-            tv.textColor = KestrelTheme.ink
-            tv.textContainerInset = NSSize(width: 12, height: 10)
-            tv.string = html.isEmpty ? "<!-- Empty document -->" : html
-            tv.isVerticallyResizable = true
-            tv.isHorizontallyResizable = true
-            tv.autoresizingMask = [.width]
-
-            let scroll = NSScrollView()
-            scroll.documentView = tv
-            scroll.hasVerticalScroller = true
-            scroll.hasHorizontalScroller = true
-
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 880, height: 620),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            win.title = "Source — \(tab.title)"
-            win.contentView = scroll
-            win.center()
-            win.isReleasedWhenClosed = false
-            win.makeKeyAndOrderFront(nil)
-            self.sourceWindow = win
-        }
-    }
 }

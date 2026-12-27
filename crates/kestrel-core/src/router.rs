@@ -67,122 +67,308 @@ pub struct RouterDecision {
     pub snapshot: AxTreeSnapshot,
 }
 
-static HTML_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
-static PRE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<pre\b[^>]*>(.*?)</pre>").unwrap());
-static CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<code\b[^>]*>(.*?)</code>").unwrap());
-static LINK_MD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap());
-static IMG_MD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<img\b([^>]*)/?>").unwrap());
-static HEADING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<h([1-6])\b[^>]*>(.*?)</h[1-6]>").unwrap());
-static LI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<li\b[^>]*>(.*?)</li>").unwrap());
-static BLOCKQUOTE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<blockquote\b[^>]*>(.*?)</blockquote>").unwrap());
-static TR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").unwrap());
-static TH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<th\b").unwrap());
-static CELL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>").unwrap());
-static BLOCK_BREAK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)</?(?:p|div|section|article|header|footer|main|ul|ol|table|thead|tbody|br\s*/?|hr\s*/?)[^>]*>").unwrap());
-static ATTR_ALT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)alt=["']([^"']*)["']"#).unwrap());
-static ATTR_SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)src=["']([^"']+)["']"#).unwrap());
-
-/// Iterative HTML-to-Markdown converter stripping scripts, styles, SVGs, comments, and ARIA noise.
-/// Preserves headings, links, images, lists, blockquotes, code blocks, inline code, and tables.
+/// Linear-time single-pass HTML-to-Markdown converter stripping scripts, styles, SVGs, comments,
+/// and ARIA noise. Preserves headings, links, images, lists, blockquotes, fenced code, inline code,
+/// and GFM tables without multi-pass regex allocations or backtracking risk.
 pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
-    let mut s = SCRIPT_STYLE_RE.replace_all(html, " ").into_owned();
-    s = HTML_COMMENT_RE.replace_all(&s, " ").into_owned();
+    let mut out = String::with_capacity(html.len().min(max_chars.max(64)));
+    let mut skip_tag: Option<&'static str> = None;
+    let mut in_pre = false;
+    let mut in_code = false;
+    let mut link_href: Option<String> = None;
+    let mut link_text = String::new();
+    let mut table_row_cells: Vec<String> = Vec::new();
+    let mut table_row_is_header = false;
+    let mut cell_buf: Option<String> = None;
 
-    // Protect fenced code blocks using placeholders so inner tags/whitespace stay intact.
-    let mut code_blocks: Vec<String> = Vec::new();
-    s = PRE_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let inner_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let code_text = decode_entities(&TAG_RE.replace_all(inner_raw, ""));
-            let trimmed = code_text.trim();
-            let idx = code_blocks.len();
-            code_blocks.push(format!("\n```\n{}\n```\n", trimmed));
-            format!("\n__KESTREL_CODE_{}__\n", idx)
-        })
-        .into_owned();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
 
-    s = CODE_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let inner = decode_entities(&TAG_RE.replace_all(caps.get(1).map(|m| m.as_str()).unwrap_or(""), ""));
-            let t = inner.trim();
-            if t.is_empty() { String::new() } else { format!("`{}`", t) }
-        })
-        .into_owned();
-
-    s = IMG_MD_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let alt = ATTR_ALT_RE.captures(attrs).and_then(|c| c.get(1)).map(|m| m.as_str()).unwrap_or("");
-            let src = ATTR_SRC_RE.captures(attrs).and_then(|c| c.get(1)).map(|m| m.as_str()).unwrap_or("");
-            if src.is_empty() { String::new() } else { format!("![{}]({})", alt.trim(), src.trim()) }
-        })
-        .into_owned();
-
-    s = LINK_MD_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let href = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let text = normalize_ws(&decode_entities(&TAG_RE.replace_all(caps.get(2).map(|m| m.as_str()).unwrap_or(""), "")));
-            if text.is_empty() || href.starts_with("javascript:") {
-                text
-            } else {
-                format!("[{}]({})", text, href)
+    let push_text = |chunk: &str,
+                     in_pre: bool,
+                     out: &mut String,
+                     link_href: &Option<String>,
+                     link_text: &mut String,
+                     cell_buf: &mut Option<String>| {
+        if chunk.is_empty() {
+            return;
+        }
+        let decoded = decode_entities(chunk);
+        if let Some(cb) = cell_buf.as_mut() {
+            cb.push_str(&decoded);
+        } else if link_href.is_some() {
+            link_text.push_str(&decoded);
+        } else if in_pre {
+            out.push_str(&decoded);
+        } else {
+            let mut last_space = out.ends_with([' ', '\n', '\t']) || out.is_empty();
+            for ch in decoded.chars() {
+                if ch.is_whitespace() {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    last_space = false;
+                }
             }
-        })
-        .into_owned();
+        }
+    };
 
-    s = HEADING_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let level: usize = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(2).clamp(1, 6);
-            let text = normalize_ws(&decode_entities(&TAG_RE.replace_all(caps.get(2).map(|m| m.as_str()).unwrap_or(""), "")));
-            if text.is_empty() { String::new() } else { format!("\n{} {}\n", "#".repeat(level), text) }
-        })
-        .into_owned();
-
-    s = TR_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let row = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let is_header = TH_RE.is_match(row);
-            let cells: Vec<String> = CELL_RE
-                .captures_iter(row)
-                .map(|c| normalize_ws(&decode_entities(&TAG_RE.replace_all(c.get(1).map(|m| m.as_str()).unwrap_or(""), ""))))
-                .collect();
-            if cells.is_empty() {
-                String::new()
-            } else if is_header {
-                let sep = vec!["---"; cells.len()].join(" | ");
-                format!("\n| {} |\n| {} |\n", cells.join(" | "), sep)
-            } else {
-                format!("\n| {} |\n", cells.join(" | "))
+    while i < len {
+        if out.len() > max_chars.saturating_mul(2).max(4096) {
+            break;
+        }
+        if bytes[i] != b'<' {
+            let start = i;
+            while i < len && bytes[i] != b'<' {
+                i += 1;
             }
-        })
-        .into_owned();
+            if skip_tag.is_none() {
+                push_text(&html[start..i], in_pre, &mut out, &link_href, &mut link_text, &mut cell_buf);
+            }
+            continue;
+        }
 
-    s = LI_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let text = normalize_ws(&decode_entities(&TAG_RE.replace_all(caps.get(1).map(|m| m.as_str()).unwrap_or(""), "")));
-            if text.is_empty() { String::new() } else { format!("\n- {}\n", text) }
-        })
-        .into_owned();
+        // HTML comment <!-- ... -->
+        if html[i..].starts_with("<!--") {
+            if let Some(end_rel) = html[i + 4..].find("-->") {
+                i += 4 + end_rel + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
 
-    s = BLOCKQUOTE_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let text = normalize_ws(&decode_entities(&TAG_RE.replace_all(caps.get(1).map(|m| m.as_str()).unwrap_or(""), "")));
-            if text.is_empty() { String::new() } else { format!("\n> {}\n", text) }
-        })
-        .into_owned();
+        // Locate closing '>' respecting quoted attribute values.
+        let tag_start = i + 1;
+        let mut j = tag_start;
+        let mut quote: Option<u8> = None;
+        while j < len {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= len {
+            break;
+        }
+        let raw_tag = html[tag_start..j].trim();
+        i = j + 1;
 
-    s = BLOCK_BREAK_RE.replace_all(&s, "\n").into_owned();
-    s = TAG_RE.replace_all(&s, " ").into_owned();
-    s = decode_entities(&s);
+        if raw_tag.is_empty() || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+            continue;
+        }
 
+        let is_close = raw_tag.starts_with('/');
+        let inner_tag = if is_close { raw_tag[1..].trim_start() } else { raw_tag };
+        let name_end = inner_tag
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(inner_tag.len());
+        let tag_name = inner_tag[..name_end].to_ascii_lowercase();
+        let attrs = if !is_close && name_end < inner_tag.len() {
+            &inner_tag[name_end..]
+        } else {
+            ""
+        };
+
+        // Inside skipped container (<script>, <style>, <noscript>, <svg>): ignore until matching close.
+        if let Some(active_skip) = skip_tag {
+            if is_close && tag_name == active_skip {
+                skip_tag = None;
+            }
+            continue;
+        }
+        if !is_close {
+            match tag_name.as_str() {
+                "script" => { skip_tag = Some("script"); continue; }
+                "style" => { skip_tag = Some("style"); continue; }
+                "noscript" => { skip_tag = Some("noscript"); continue; }
+                "svg" => { skip_tag = Some("svg"); continue; }
+                _ => {}
+            }
+        }
+
+        match (is_close, tag_name.as_str()) {
+            (false, "pre") => {
+                in_pre = true;
+                ensure_newline(&mut out);
+                out.push_str("```\n");
+            }
+            (true, "pre") => {
+                in_pre = false;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("```\n");
+            }
+            (false, "code") if !in_pre => {
+                in_code = true;
+                if let Some(cb) = cell_buf.as_mut() {
+                    cb.push('`');
+                } else if link_href.is_some() {
+                    link_text.push('`');
+                } else {
+                    out.push('`');
+                }
+            }
+            (true, "code") if in_code => {
+                in_code = false;
+                if let Some(cb) = cell_buf.as_mut() {
+                    cb.push('`');
+                } else if link_href.is_some() {
+                    link_text.push('`');
+                } else {
+                    out.push('`');
+                }
+            }
+            (false, "img") => {
+                let alt = extract_html_attr(attrs, "alt").unwrap_or_default();
+                if let Some(src) = extract_html_attr(attrs, "src").filter(|s| !s.is_empty()) {
+                    let md = format!("![{}]({})", alt.trim(), src.trim());
+                    if let Some(cb) = cell_buf.as_mut() {
+                        cb.push_str(&md);
+                    } else if link_href.is_some() {
+                        link_text.push_str(&md);
+                    } else {
+                        out.push_str(&md);
+                    }
+                }
+            }
+            (false, "a") => {
+                if let Some(href) = extract_html_attr(attrs, "href") {
+                    let trimmed = href.trim().to_string();
+                    if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("javascript:") {
+                        link_href = Some(trimmed);
+                        link_text.clear();
+                    }
+                }
+            }
+            (true, "a") => {
+                if let Some(href) = link_href.take() {
+                    let clean_text = normalize_ws(&link_text);
+                    link_text.clear();
+                    let rendered = if clean_text.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[{}]({})", clean_text, href)
+                    };
+                    if let Some(cb) = cell_buf.as_mut() {
+                        cb.push_str(&rendered);
+                    } else {
+                        out.push_str(&rendered);
+                    }
+                }
+            }
+            (false, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+                let level = tag_name.as_bytes()[1].saturating_sub(b'0').clamp(1, 6) as usize;
+                ensure_newline(&mut out);
+                for _ in 0..level {
+                    out.push('#');
+                }
+                out.push(' ');
+            }
+            (true, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+                ensure_newline(&mut out);
+            }
+            (false, "li") => {
+                ensure_newline(&mut out);
+                out.push_str("- ");
+            }
+            (true, "li") => {
+                ensure_newline(&mut out);
+            }
+            (false, "blockquote") => {
+                ensure_newline(&mut out);
+                out.push_str("> ");
+            }
+            (true, "blockquote") => {
+                ensure_newline(&mut out);
+            }
+            (false, "tr") => {
+                table_row_cells.clear();
+                table_row_is_header = false;
+            }
+            (false, "th") => {
+                table_row_is_header = true;
+                cell_buf = Some(String::new());
+            }
+            (false, "td") => {
+                cell_buf = Some(String::new());
+            }
+            (true, "th" | "td") => {
+                if let Some(cb) = cell_buf.take() {
+                    table_row_cells.push(normalize_ws(&cb));
+                }
+            }
+            (true, "tr") => {
+                if let Some(cb) = cell_buf.take() {
+                    table_row_cells.push(normalize_ws(&cb));
+                }
+                if !table_row_cells.is_empty() {
+                    ensure_newline(&mut out);
+                    out.push_str("| ");
+                    out.push_str(&table_row_cells.join(" | "));
+                    out.push_str(" |\n");
+                    if table_row_is_header {
+                        let sep = vec!["---"; table_row_cells.len()].join(" | ");
+                        out.push_str("| ");
+                        out.push_str(&sep);
+                        out.push_str(" |\n");
+                    }
+                    table_row_cells.clear();
+                }
+            }
+            (false, "br") => {
+                if let Some(cb) = cell_buf.as_mut() {
+                    cb.push(' ');
+                } else {
+                    out.push('\n');
+                }
+            }
+            (false, "hr") => {
+                ensure_newline(&mut out);
+                out.push_str("---\n");
+            }
+            (_, "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "ul" | "ol" | "table" | "thead" | "tbody") => {
+                ensure_newline(&mut out);
+            }
+            _ => {}
+        }
+    }
+
+    // Flush any dangling link buffer gracefully.
+    if let Some(href) = link_href.take() {
+        let clean_text = normalize_ws(&link_text);
+        if !clean_text.is_empty() {
+            out.push_str(&format!("[{}]({})", clean_text, href));
+        }
+    }
+
+    // Final normalization: collapse blank runs and tighten list/table rows.
     let mut lines: Vec<String> = Vec::new();
+    let mut in_fenced = false;
     let mut blank_run = 0usize;
-    for raw_line in s.lines() {
+    for raw_line in out.lines() {
+        if raw_line.trim() == "```" {
+            in_fenced = !in_fenced;
+            blank_run = 0;
+            lines.push("```".to_string());
+            continue;
+        }
+        if in_fenced {
+            lines.push(raw_line.to_string());
+            continue;
+        }
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             blank_run += 1;
@@ -192,47 +378,118 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
             continue;
         }
         blank_run = 0;
-        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        if let Some(rest) = collapsed.strip_prefix("__KESTREL_CODE_") {
-            if let Some(idx_str) = rest.strip_suffix("__") {
-                if let Ok(idx) = idx_str.parse::<usize>() {
-                    if let Some(block) = code_blocks.get(idx) {
-                        lines.push(block.trim_matches('\n').to_string());
-                        continue;
-                    }
-                }
-            }
-        }
-        lines.push(collapsed);
+        lines.push(trimmed.to_string());
     }
 
-    // Tighten blank lines between consecutive Markdown list items or table rows.
     let mut tightened: Vec<String> = Vec::with_capacity(lines.len());
-    for i in 0..lines.len() {
-        if lines[i].is_empty() && !tightened.is_empty() && i + 1 < lines.len() {
+    for idx in 0..lines.len() {
+        if lines[idx].is_empty() && !tightened.is_empty() && idx + 1 < lines.len() {
             let prev = tightened.last().unwrap();
-            let next = &lines[i + 1];
+            let next = &lines[idx + 1];
             let both_list = prev.starts_with("- ") && next.starts_with("- ");
             let both_table = prev.starts_with("| ") && next.starts_with("| ");
             if both_list || both_table {
                 continue;
             }
         }
-        tightened.push(lines[i].clone());
+        tightened.push(lines[idx].clone());
     }
 
     tightened.join("\n").trim().chars().take(max_chars.max(1)).collect()
 }
 
+fn ensure_newline(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+/// Extracts a quoted or unquoted HTML attribute value case-insensitively without regex allocations.
+fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let key = &bytes[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let q = bytes[i];
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let slice = &attrs[v_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &attrs[v_start..i]
+        };
+        if key.len() == name_bytes.len() && key.iter().zip(name_bytes.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            return Some(decode_entities(val));
+        }
+    }
+    None
+}
+
+/// Single-pass HTML entity decoder avoiding 7 intermediate String allocations.
 fn decode_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';').filter(|&p| p <= 10) {
+            let ent = &after[1..semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "#39" | "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Converts raw HTML into an ad-stripped semantic Accessibility Tree with integer `@eN` refs
@@ -395,5 +652,16 @@ mod tests {
         assert!(md.contains("| Name | Role |\n| --- | --- |\n| Alice | Admin |"), "table should have GFM separator, got: {}", md);
         assert!(md.contains("```"), "got: {}", md);
         assert!(!md.contains("evil()"), "got: {}", md);
+    }
+
+    #[test]
+    fn tokenizer_handles_comments_entities_and_nested_code() {
+        let html = r#"<!-- hidden --><style>.x{color:red}</style><p>AT&amp;T &mdash; &#65; &lt;ok&gt; <code>fn f()</code></p><img alt="Logo" src="https://x.test/logo.png"><a href="javascript:alert(1)">Skip</a>"#;
+        let md = html_to_markdown(html, 1000);
+        assert!(md.contains("AT&T"), "got: {}", md);
+        assert!(md.contains("A <ok>"), "got: {}", md);
+        assert!(md.contains("`fn f()`"), "got: {}", md);
+        assert!(md.contains("![Logo](https://x.test/logo.png)"), "got: {}", md);
+        assert!(!md.contains("hidden") && !md.contains("color:red") && !md.contains("javascript:"));
     }
 }

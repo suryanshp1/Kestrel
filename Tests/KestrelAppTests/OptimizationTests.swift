@@ -98,4 +98,39 @@ struct OptimizationTests {
         #expect((proxy?.port ?? 0) > 0)
         KestrelCoreBridge.stopProxy()
     }
+
+    @Test func legacySpaceModelDecodesWithoutIdentityFields() {
+        let legacyJSON = #"{"id":"11111111-1111-4111-8111-111111111111","name":"Work","dataStoreID":"11111111-1111-4111-8111-111111111111","policy":"trusted","isEphemeral":false,"shieldEnabled":true}"#
+        let decoded = KestrelCoreBridge.decodeJSON(SpaceModel.self, data: Data(legacyJSON.utf8))
+        #expect(decoded != nil)
+        #expect(decoded?.name == "Work")
+        #expect(decoded?.policy == .trusted)
+        #expect(decoded?.allowPrivateNetwork == false)
+        #expect(decoded?.proxyTemplate == nil)
+    }
+
+    @Test @MainActor func storeCoalescesDirtyFlagsOnMainActor() async {
+        let store = BrowserStore(isPrivate: true)
+        var batches: [StoreDirtyFlags] = []
+        store.onDirty = { flags in batches.append(flags) }
+
+        store.recordConsoleEvent(level: "warn", message: "one", source: "example.com")
+        store.recordNetworkEvent(url: "https://example.com/a", method: "GET", status: "200", source: "fetch", detail: "")
+        store.recordShieldBlock(url: "https://doubleclick.net/ad.js", rule: "||doubleclick.net^", layer: "L1", latencyUs: 4.1)
+
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(batches.count == 1)
+        #expect(batches[0].contains(.logs))
+        #expect(batches[0].contains(.shield))
+        #expect(!batches[0].contains(.tabs))
+        #expect(!batches[0].contains(.space))
+        store.shutdown()
+    }
+
+    @Test func devToolsEvalScriptReusesSharedJSONLiteral() {
+        let js = DevToolsScripts.evalConsoleExpressionJS("1 + \"a\\nb\"")
+        #expect(js.contains(#"1 + \"a\\nb\""#))
+    }
 }
