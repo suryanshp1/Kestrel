@@ -14,7 +14,7 @@ repository = "https://github.com/kestrel-browser/kestrel"
 homepage = "https://github.com/kestrel-browser/kestrel"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
-opt-level = "s"
+opt-level = "z"

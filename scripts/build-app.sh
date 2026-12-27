@@ -27,6 +27,7 @@ cp "$CLI_BIN" "$APP_DIR/Contents/MacOS/kestrel"
 cp "$ROOT/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp -R "$ROOT/Resources/web/"* "$APP_DIR/Contents/Resources/web/"
 chmod +x "$APP_DIR/Contents/MacOS/KestrelApp" "$APP_DIR/Contents/MacOS/kestrel"
+strip -x "$APP_DIR/Contents/MacOS/KestrelApp"
 
 echo "4/4 Ad-hoc signing with Hardened Runtime & minimal entitlements..."
 codesign --force --options runtime --entitlements "$ROOT/Resources/Kestrel.entitlements" --sign - "$APP_DIR/Contents/MacOS/kestrel"

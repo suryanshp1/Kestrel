@@ -172,38 +172,69 @@ extension AgentEngine {
             }
             let awaitPromise = (args["await_promise"] as? Bool) ?? false
             let returnByValue = (args["return_by_value"] as? Bool) ?? true
+            let callThisObjectID = (args["object_id"] as? String) ?? ""
+            let helperJS = """
+            window.__kestrelCdpObjs = window.__kestrelCdpObjs || Object.create(null);
+            window.__kestrelCdpSeq = window.__kestrelCdpSeq || 1;
+            const __pack = (__val, __rbv) => {
+                if (__val === undefined) return JSON.stringify({ ok: true, type: 'undefined', isUndefined: true });
+                if (__val === null) return JSON.stringify({ ok: true, type: 'object', subtype: 'null', value: null });
+                const __t = typeof __val;
+                if (__t === 'boolean' || __t === 'number' || __t === 'string') {
+                    return JSON.stringify({ ok: true, type: __t, value: __val });
+                }
+                if (__rbv) {
+                    try {
+                        const __json = JSON.stringify(__val);
+                        if (__json !== undefined) {
+                            return JSON.stringify({ ok: true, type: __t, value: JSON.parse(__json) });
+                        }
+                    } catch (_) {}
+                }
+                const __oid = 'kestrel-obj-' + (window.__kestrelCdpSeq++);
+                window.__kestrelCdpObjs[__oid] = __val;
+                let __desc = '';
+                try { __desc = String(__val); } catch (_) { __desc = __t; }
+                const __sub = Array.isArray(__val) ? 'array' : (typeof Node !== 'undefined' && __val instanceof Node ? 'node' : undefined);
+                return JSON.stringify({ ok: true, type: __t, subtype: __sub, objectId: __oid, description: __desc });
+            };
+            const __thisObj = (__thisId && window.__kestrelCdpObjs[__thisId]) ? window.__kestrelCdpObjs[__thisId] : globalThis;
+            """
             let wrapper: String
             if awaitPromise {
                 wrapper = """
-                const __fn = async () => { return (\(expression)); };
+                \(helperJS)
                 try {
-                    const __val = await __fn();
-                    return JSON.stringify({ ok: true, type: typeof __val, value: __val === undefined ? null : __val, isUndefined: __val === undefined });
+                    const __val = await (async function() { return (\(expression)); }).call(__thisObj);
+                    return __pack(__val, __rbv);
                 } catch (__err) {
                     return JSON.stringify({ ok: false, error: String(__err), stack: (__err && __err.stack) ? String(__err.stack) : '' });
                 }
                 """
             } else {
                 wrapper = """
+                \(helperJS)
                 try {
-                    const __val = (() => { return (\(expression)); })();
-                    return JSON.stringify({ ok: true, type: typeof __val, value: __val === undefined ? null : __val, isUndefined: __val === undefined });
+                    const __val = (function() { return (\(expression)); }).call(__thisObj);
+                    return __pack(__val, __rbv);
                 } catch (__err) {
                     return JSON.stringify({ ok: false, error: String(__err), stack: (__err && __err.stack) ? String(__err.stack) : '' });
                 }
                 """
             }
             let fallbackStmtWrapper = """
+            \(helperJS)
             try {
-                const __val = \(awaitPromise ? "await (async () => { \(expression) })()" : "eval(__expr)");
-                return JSON.stringify({ ok: true, type: typeof __val, value: __val === undefined ? null : __val, isUndefined: __val === undefined });
+                const __val = \(awaitPromise ? "await (async function() { \\(expression) }).call(__thisObj)" : "eval(__expr)");
+                return __pack(__val, __rbv);
             } catch (__err) {
                 return JSON.stringify({ ok: false, error: String(__err), stack: (__err && __err.stack) ? String(__err.stack) : '' });
             }
             """
+            let jsArgs: [String: Any] = ["__rbv": returnByValue, "__thisId": callThisObjectID]
             Task { @MainActor in
                 do {
-                    let raw = try await wv.callAsyncJavaScript(wrapper, arguments: [:], in: nil, contentWorld: .page)
+                    let raw = try await wv.callAsyncJavaScript(wrapper, arguments: jsArgs, in: nil, contentWorld: .page)
                     if let s = raw as? String, let data = s.data(using: .utf8),
                        var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                         obj["returnByValue"] = returnByValue
@@ -212,11 +243,12 @@ extension AgentEngine {
                     }
                     finish(["ok": true, "type": "undefined", "isUndefined": true, "value": NSNull()])
                 } catch {
-                    // Retry as statement block for expressions with declarations/multiple statements.
+                    var fbArgs = jsArgs
+                    fbArgs["__expr"] = expression
                     do {
                         let raw = try await wv.callAsyncJavaScript(
                             fallbackStmtWrapper,
-                            arguments: ["__expr": expression],
+                            arguments: fbArgs,
                             in: nil,
                             contentWorld: .page
                         )
@@ -240,9 +272,17 @@ extension AgentEngine {
             }
             let fmt = ((args["format"] as? String) ?? "png").lowercased()
             wv.takeSnapshot(with: nil) { image, err in
-                guard let image, let tiff = image.tiffRepresentation,
-                      let rep = NSBitmapImageRep(data: tiff) else {
+                guard let image else {
                     finish(["ok": false, "error": err?.localizedDescription ?? "Snapshot failed"])
+                    return
+                }
+                let rep: NSBitmapImageRep
+                if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    rep = NSBitmapImageRep(cgImage: cg)
+                } else if let tiff = image.tiffRepresentation, let fallback = NSBitmapImageRep(data: tiff) {
+                    rep = fallback
+                } else {
+                    finish(["ok": false, "error": "Failed to materialize bitmap representation"])
                     return
                 }
                 let encoded: Data?

@@ -7,9 +7,9 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const MAX_HTTP_CONNS: usize = 32;
 
@@ -43,14 +43,46 @@ pub fn socket_path() -> PathBuf {
     base.join("mcp.sock")
 }
 
+struct CachedToken {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+    token: String,
+}
+
+fn token_cache() -> &'static Mutex<Option<CachedToken>> {
+    static CACHE: OnceLock<Mutex<Option<CachedToken>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 fn read_mcp_socket_token(sock: &std::path::Path) -> Option<String> {
     let tok_path = sock.with_file_name("mcp.token");
     let meta = std::fs::symlink_metadata(&tok_path).ok()?;
     if !meta.file_type().is_file() || meta.uid() != unsafe { geteuid() } || (meta.permissions().mode() & 0o077) != 0 {
         return None;
     }
-    let tok = std::fs::read_to_string(tok_path).ok()?.trim().to_string();
-    if tok.is_empty() { None } else { Some(tok) }
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    if let Ok(guard) = token_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == tok_path && cached.mtime == mtime && cached.len == len {
+                return Some(cached.token.clone());
+            }
+        }
+    }
+    let tok = std::fs::read_to_string(&tok_path).ok()?.trim().to_string();
+    if tok.is_empty() {
+        return None;
+    }
+    if let Ok(mut guard) = token_cache().lock() {
+        *guard = Some(CachedToken {
+            path: tok_path,
+            mtime,
+            len,
+            token: tok.clone(),
+        });
+    }
+    Some(tok)
 }
 
 fn socket_timeout_for(tool: &str) -> Duration {
@@ -89,14 +121,17 @@ fn protocol_error_response(message: &str) -> Value {
 /// Forward a tool invocation to the live Kestrel GUI app over the 0600 Unix domain socket if running.
 /// Returns `TimedOut` instead of falling back to the headless CLI when the GUI accepted the request
 /// but did not respond before the per-tool deadline.
-pub(crate) fn try_forward_to_app(req: &Value) -> ForwardResult {
-    let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
-    try_forward_to_socket(&socket_path(), req, socket_timeout_for(tool))
+pub(crate) fn try_forward_to_app(mut req: Value) -> ForwardResult {
+    let timeout = {
+        let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
+        socket_timeout_for(tool)
+    };
+    try_forward_to_socket(&socket_path(), &mut req, timeout)
 }
 
 fn try_forward_to_socket(
     sock: &std::path::Path,
-    req: &Value,
+    req: &mut Value,
     timeout: Duration,
 ) -> ForwardResult {
     let Ok(meta) = std::fs::symlink_metadata(sock) else {
@@ -114,47 +149,46 @@ fn try_forward_to_socket(
         Ok(s) => s,
         Err(_) => return ForwardResult::NotRunning,
     };
-    let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
+    let tool_name = req.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut req_with_token = req.clone();
-    if let (Some(obj), Some(tok)) = (req_with_token.as_object_mut(), read_mcp_socket_token(sock)) {
+    if let (Some(obj), Some(tok)) = (req.as_object_mut(), read_mcp_socket_token(sock)) {
         obj.insert("token".into(), Value::String(tok));
     }
 
-    let Ok(mut payload) = serde_json::to_string(&req_with_token) else {
+    let Ok(mut payload) = serde_json::to_vec(req) else {
         return ForwardResult::NotRunning;
     };
-    payload.push('\n');
-    if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+    payload.push(b'\n');
+    if stream.write_all(&payload).is_err() || stream.flush().is_err() {
         return ForwardResult::NotRunning;
     }
-    let mut resp = String::new();
-    match stream.read_to_string(&mut resp) {
+    let mut resp = Vec::new();
+    match stream.read_to_end(&mut resp) {
         Ok(_) => {
-            let trimmed = resp.trim();
+            let trimmed = resp.trim_ascii();
             if trimmed.is_empty() {
                 return ForwardResult::Failed(format!(
-                    "Live Kestrel tool '{tool}' closed socket without a response"
+                    "Live Kestrel tool '{tool_name}' closed socket without a response"
                 ));
             }
-            serde_json::from_str(trimmed)
+            serde_json::from_slice(trimmed)
                 .map(ForwardResult::Response)
                 .unwrap_or_else(|_| {
                     ForwardResult::Failed(format!(
-                        "Live Kestrel tool '{tool}' returned malformed JSON"
+                        "Live Kestrel tool '{tool_name}' returned malformed JSON"
                     ))
                 })
         }
         Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
             ForwardResult::TimedOut(format!(
-                "Live Kestrel tool '{tool}' timed out after {}s",
+                "Live Kestrel tool '{tool_name}' timed out after {}s",
                 timeout.as_secs()
             ))
         }
         Err(e) => ForwardResult::Failed(format!(
-            "Live Kestrel tool '{tool}' read failed: {e}"
+            "Live Kestrel tool '{tool_name}' read failed: {e}"
         )),
     }
 }
@@ -428,7 +462,7 @@ fn extract_markdown_quarantined(html: &str, url: &str) -> Value {
 
 fn handle_tool_call(name: &str, args: &Value) -> Value {
     // Prefer live Kestrel GUI app over 0600 Unix socket if running.
-    match try_forward_to_app(&json!({ "tool": name, "arguments": args })) {
+    match try_forward_to_app(json!({ "tool": name, "arguments": args })) {
         ForwardResult::Response(live) => {
             return format_live_tool_response(name, live);
         }
@@ -683,9 +717,9 @@ mod tests {
 
         // 1. Missing socket -> NotRunning
         let missing = base.join("missing.sock");
-        let req = json!({ "tool": "click_ref", "arguments": {} });
+        let mut req = json!({ "tool": "click_ref", "arguments": {} });
         assert!(matches!(
-            try_forward_to_socket(&missing, &req, Duration::from_millis(100)),
+            try_forward_to_socket(&missing, &mut req, Duration::from_millis(100)),
             ForwardResult::NotRunning
         ));
 
@@ -702,7 +736,7 @@ mod tests {
             }
         });
         assert!(matches!(
-            try_forward_to_socket(&empty_sock, &req, Duration::from_millis(200)),
+            try_forward_to_socket(&empty_sock, &mut req, Duration::from_millis(200)),
             ForwardResult::Failed(msg) if msg.contains("closed socket without a response")
         ));
         let _ = h.join();
@@ -721,7 +755,7 @@ mod tests {
             }
         });
         assert!(matches!(
-            try_forward_to_socket(&bad_sock, &req, Duration::from_millis(200)),
+            try_forward_to_socket(&bad_sock, &mut req, Duration::from_millis(200)),
             ForwardResult::Failed(msg) if msg.contains("malformed JSON")
         ));
         let _ = h.join();
@@ -740,7 +774,7 @@ mod tests {
             }
         });
         assert!(matches!(
-            try_forward_to_socket(&slow_sock, &req, Duration::from_millis(50)),
+            try_forward_to_socket(&slow_sock, &mut req, Duration::from_millis(50)),
             ForwardResult::TimedOut(msg) if msg.contains("timed out")
         ));
         let _ = h.join();
@@ -758,7 +792,7 @@ mod tests {
                 let _ = stream.write_all(br#"{"ok":true,"clicked":"@e1"}"#);
             }
         });
-        match try_forward_to_socket(&ok_sock, &req, Duration::from_millis(200)) {
+        match try_forward_to_socket(&ok_sock, &mut req, Duration::from_millis(200)) {
             ForwardResult::Response(val) => assert_eq!(val["ok"], json!(true)),
             other => panic!("expected Response, got {:?}", std::mem::discriminant(&other)),
         }

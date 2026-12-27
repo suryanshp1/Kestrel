@@ -18,6 +18,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_CDP_CONNS: usize = 16;
+const MAX_DOM_NODES: usize = 512;
+const CDP_THREAD_STACK_BYTES: usize = 256 * 1024;
 const DEFAULT_CONTEXT_ID: &str = "kestrel-default-context";
 
 #[derive(Clone)]
@@ -41,6 +43,7 @@ struct CdpConnState {
     dom_nodes: HashMap<u64, String>, // nodeId -> CSS selector expression in page
     next_loader_id: u64,
     preload_scripts: Vec<(String, String)>, // (identifier, source)
+    next_ctx_id: u64,
     out_events: Vec<Value>,
 }
 
@@ -59,6 +62,7 @@ impl CdpConnState {
             dom_nodes: HashMap::new(),
             next_loader_id: 1,
             preload_scripts: Vec::new(),
+            next_ctx_id: 2,
             out_events: Vec::new(),
         }
     }
@@ -67,6 +71,20 @@ impl CdpConnState {
         let id = format!("kestrel-loader-{}", self.next_loader_id);
         self.next_loader_id += 1;
         id
+    }
+
+    fn clear_dom_nodes(&mut self) {
+        self.dom_nodes.clear();
+    }
+
+    fn insert_dom_node(&mut self, expr: String) -> u64 {
+        if self.dom_nodes.len() >= MAX_DOM_NODES {
+            self.dom_nodes.clear();
+        }
+        let nid = self.next_node_id;
+        self.next_node_id += 1;
+        self.dom_nodes.insert(nid, expr);
+        nid
     }
 
     fn resolve_target(&self, session_id: Option<&str>, params: &Value) -> Option<String> {
@@ -249,7 +267,7 @@ fn call_gui(tool: &str, arguments: Value) -> Result<Value, String> {
         "tool": tool,
         "arguments": arguments
     });
-    match mcp::try_forward_to_app(&req) {
+    match mcp::try_forward_to_app(req) {
         ForwardResult::Response(val) => {
             if val.get("ok").and_then(Value::as_bool) == Some(false) {
                 let err = val
@@ -378,10 +396,20 @@ pub fn run_cdp_serve(opts: CdpServerOptions) -> io::Result<()> {
         }
         let o = Arc::clone(&shared_opts);
         let counter = Arc::clone(&active_conns);
-        thread::spawn(move || {
-            handle_client(stream, bound_port, &o);
-            counter.fetch_sub(1, Ordering::AcqRel);
-        });
+        let mut s_fallback = stream.try_clone().ok();
+        let spawned = thread::Builder::new()
+            .name("kestrel-cdp".into())
+            .stack_size(CDP_THREAD_STACK_BYTES)
+            .spawn(move || {
+                handle_client(stream, bound_port, &o);
+                counter.fetch_sub(1, Ordering::AcqRel);
+            });
+        if spawned.is_err() {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            if let Some(ref mut s) = s_fallback {
+                write_empty(s, "503 Service Unavailable");
+            }
+        }
     }
     Ok(())
 }
@@ -444,13 +472,17 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
                     let reply = dispatch_cdp_message(&txt, &mut state);
                     // Flush CDP events BEFORE the command reply (matches Chromium: Target.attachedToTarget
                     // and Runtime.executionContextCreated register before the caller's promise resolves).
-                    let events: Vec<Value> = state.out_events.drain(..).collect();
-                    for ev in events {
-                        if ws::write_text(&mut stream, &ev.to_string(), false).is_err() {
+                    // Reuse the Vec backing buffer and flush once per command.
+                    let mut events = std::mem::take(&mut state.out_events);
+                    for ev in events.drain(..) {
+                        if ws::write_text_unflushed(&mut stream, &ev.to_string(), false).is_err() {
                             return;
                         }
                     }
-                    if ws::write_text(&mut stream, &reply, false).is_err() {
+                    state.out_events = events;
+                    if ws::write_text_unflushed(&mut stream, &reply, false).is_err()
+                        || stream.flush().is_err()
+                    {
                         break;
                     }
                 }
@@ -532,43 +564,94 @@ fn cdp_err(id: Value, session_id: Option<&str>, code: i64, message: &str) -> Str
     obj.to_string()
 }
 
-fn to_remote_object(eval_res: &Value) -> Value {
+fn to_remote_object(mut eval_res: Value) -> Value {
     if eval_res.get("isUndefined").and_then(Value::as_bool) == Some(true) {
         return json!({ "type": "undefined" });
     }
-    let val = eval_res.get("value").cloned().unwrap_or(Value::Null);
-    match &val {
+    if let Some(oid) = eval_res.get("objectId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let mut obj = json!({
+            "type": eval_res.get("type").and_then(Value::as_str).unwrap_or("object"),
+            "objectId": oid,
+            "description": eval_res.get("description").and_then(Value::as_str).unwrap_or("Object")
+        });
+        if let Some(sub) = eval_res.get("subtype").and_then(Value::as_str) {
+            obj.as_object_mut().unwrap().insert("subtype".into(), json!(sub));
+        }
+        return obj;
+    }
+    let val = eval_res
+        .as_object_mut()
+        .and_then(|m| m.remove("value"))
+        .unwrap_or(Value::Null);
+    match val {
         Value::Null => json!({ "type": "object", "subtype": "null", "value": null }),
         Value::Bool(b) => json!({ "type": "boolean", "value": b }),
-        Value::Number(n) => json!({ "type": "number", "value": n, "description": n.to_string() }),
+        Value::Number(n) => {
+            let desc = n.to_string();
+            json!({ "type": "number", "value": n, "description": desc })
+        }
         Value::String(s) => json!({ "type": "string", "value": s }),
         Value::Array(_) => json!({ "type": "object", "subtype": "array", "value": val }),
         Value::Object(_) => json!({ "type": "object", "value": val }),
     }
 }
 
+fn inject_preload_scripts(state: &CdpConnState, frame_id: &str) {
+    if state.preload_scripts.is_empty() {
+        return;
+    }
+    let combined = state
+        .preload_scripts
+        .iter()
+        .map(|(_, s)| format!("(()=>{{{}}})();", s))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = eval_on_gui(Some(frame_id), &combined, false);
+}
+
 fn eval_on_gui(target_id: Option<&str>, expr: &str, await_promise: bool) -> Result<Value, String> {
+    eval_on_gui_opts(target_id, expr, await_promise, true, None)
+}
+
+fn eval_on_gui_opts(
+    target_id: Option<&str>,
+    expr: &str,
+    await_promise: bool,
+    return_by_value: bool,
+    object_id: Option<&str>,
+) -> Result<Value, String> {
     call_gui(
         "cdp_eval",
         json!({
             "target_id": target_id,
             "expression": expr,
             "await_promise": await_promise,
-            "return_by_value": true
+            "return_by_value": return_by_value,
+            "object_id": object_id.unwrap_or("")
         }),
     )
 }
 
 fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
-    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+    let Ok(Value::Object(mut msg)) = serde_json::from_str::<Value>(raw) else {
         return cdp_err(Value::Null, None, -32700, "Parse error");
     };
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let session_id = msg.get("sessionId").and_then(Value::as_str);
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    let id = msg.remove("id").unwrap_or(Value::Null);
+    let session_id_owned = msg.remove("sessionId").and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    });
+    let session_id = session_id_owned.as_deref();
+    let method = msg
+        .remove("method")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let params = msg.remove("params").unwrap_or_else(|| json!({}));
 
-    let result: Result<Value, (i64, String)> = match method {
+    let result: Result<Value, (i64, String)> = match method.as_str() {
         // --- Browser domain ---
         "Browser.getVersion" => {
             let v = browser_version_json(state.bound_port);
@@ -730,7 +813,22 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let tid = params.get("targetId").and_then(Value::as_str).unwrap_or("");
             match call_gui("cdp_close_target", json!({ "target_id": tid })) {
                 Ok(_) => {
+                    let detached: Vec<String> = state
+                        .sessions
+                        .iter()
+                        .filter(|(_, v)| v.as_str() == tid)
+                        .map(|(sid, _)| sid.clone())
+                        .collect();
                     state.sessions.retain(|_, v| v != tid);
+                    state.target_urls.remove(tid);
+                    state.clear_dom_nodes();
+                    for sid in detached {
+                        state.emit(
+                            "Target.detachedFromTarget",
+                            json!({ "sessionId": sid, "targetId": tid }),
+                            None,
+                        );
+                    }
                     state.emit("Target.targetDestroyed", json!({ "targetId": tid }), None);
                     Ok(json!({ "success": true }))
                 }
@@ -770,6 +868,40 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                 state.preload_scripts.retain(|(i, _)| i != ident);
             }
             Ok(json!({}))
+        }
+        "Page.createIsolatedWorld" => {
+            let frame_id = params
+                .get("frameId")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| state.resolve_target(session_id, &params))
+                .unwrap_or_else(|| "main".into());
+            let world_name = params
+                .get("worldName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let url = state
+                .target_urls
+                .get(&frame_id)
+                .cloned()
+                .unwrap_or_else(|| "about:blank".into());
+            let ctx_id = state.next_ctx_id;
+            state.next_ctx_id += 1;
+            state.emit(
+                "Runtime.executionContextCreated",
+                json!({
+                    "context": {
+                        "id": ctx_id,
+                        "origin": origin_of(&url),
+                        "name": world_name,
+                        "uniqueId": format!("kestrel-iso-{}-{}", frame_id, ctx_id),
+                        "auxData": { "isDefault": false, "type": "isolated", "frameId": frame_id }
+                    }
+                }),
+                session_id,
+            );
+            Ok(json!({ "executionContextId": ctx_id }))
         }
         "Page.getFrameTree" => {
             let tid = state.resolve_target(session_id, &params).unwrap_or_else(|| "main".into());
@@ -820,13 +952,24 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                         .unwrap_or_else(|| "main".into());
                     let live_url = res.get("url").and_then(Value::as_str).unwrap_or(url).to_string();
                     let loader_id = state.alloc_loader_id();
+                    state.clear_dom_nodes();
                     state.target_urls.insert(frame_id.clone(), live_url.clone());
-                    // Re-inject any registered preload scripts best-effort on new document.
-                    let scripts: Vec<String> = state.preload_scripts.iter().map(|(_, s)| s.clone()).collect();
-                    for script in scripts {
-                        let _ = eval_on_gui(Some(&frame_id), &script, false);
-                    }
+                    // Batch all registered preload scripts into a single IPC call on new document.
+                    inject_preload_scripts(state, &frame_id);
                     state.emit_lifecycle_with_loader(&frame_id, &live_url, session_id, &loader_id);
+                    state.emit(
+                        "Runtime.executionContextCreated",
+                        json!({
+                            "context": {
+                                "id": 1,
+                                "origin": origin_of(&live_url),
+                                "name": "",
+                                "uniqueId": format!("kestrel-ctx-{}-{}", frame_id, loader_id),
+                                "auxData": { "isDefault": true, "type": "default", "frameId": frame_id }
+                            }
+                        }),
+                        session_id,
+                    );
                     Ok(json!({ "frameId": frame_id, "loaderId": loader_id }))
                 }
                 Err(e) => Err((-32000, e)),
@@ -838,6 +981,8 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                 Ok(res) => {
                     let frame_id = tid.unwrap_or_else(|| "main".into());
                     let live_url = res.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
+                    state.clear_dom_nodes();
+                    inject_preload_scripts(state, &frame_id);
                     state.emit_lifecycle(&frame_id, &live_url, session_id);
                     Ok(json!({}))
                 }
@@ -866,6 +1011,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let html = params.get("html").and_then(Value::as_str).unwrap_or("");
             let encoded = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".into());
             let expr = format!("(() => {{ document.open(); document.write({}); document.close(); return true; }})()", encoded);
+            state.clear_dom_nodes();
             eval_on_gui(tid.as_deref(), &expr, false)
                 .map(|_| json!({}))
                 .map_err(|e| (-32000, e))
@@ -879,8 +1025,11 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             }))
         }
         "Page.getLayoutMetrics" => Ok(json!({
+            "layoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800 },
+            "visualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800, "scale": 1, "zoom": 1 },
+            "contentSize": { "x": 0, "y": 0, "width": 1280, "height": 800 },
             "cssLayoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800 },
-            "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800, "scale": 1 },
+            "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800, "scale": 1, "zoom": 1 },
             "cssContentSize": { "x": 0, "y": 0, "width": 1280, "height": 800 }
         })),
 
@@ -913,8 +1062,9 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let tid = state.resolve_target(session_id, &params);
             let expr = params.get("expression").and_then(Value::as_str).unwrap_or("undefined");
             let await_promise = params.get("awaitPromise").and_then(Value::as_bool).unwrap_or(false);
-            match eval_on_gui(tid.as_deref(), expr, await_promise) {
-                Ok(res) => Ok(json!({ "result": to_remote_object(&res) })),
+            let return_by_value = params.get("returnByValue").and_then(Value::as_bool).unwrap_or(false);
+            match eval_on_gui_opts(tid.as_deref(), expr, await_promise, return_by_value, None) {
+                Ok(res) => Ok(json!({ "result": to_remote_object(res) })),
                 Err(err) => Ok(json!({
                     "result": { "type": "object", "subtype": "error", "description": err },
                     "exceptionDetails": {
@@ -932,21 +1082,39 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                 .get("functionDeclaration")
                 .and_then(Value::as_str)
                 .unwrap_or("function() { return undefined; }");
-            let args_json = params
+            let obj_id = params.get("objectId").and_then(Value::as_str);
+            let return_by_value = params.get("returnByValue").and_then(Value::as_bool).unwrap_or(false);
+            let arg_exprs: Vec<String> = params
                 .get("arguments")
                 .and_then(Value::as_array)
                 .map(|arr| {
-                    let vals: Vec<Value> = arr
-                        .iter()
-                        .map(|a| a.get("value").cloned().unwrap_or(Value::Null))
-                        .collect();
-                    serde_json::to_string(&vals).unwrap_or_else(|_| "[]".into())
+                    arr.iter()
+                        .map(|a| {
+                            if let Some(oid) = a.get("objectId").and_then(Value::as_str) {
+                                let oid_json = serde_json::to_string(oid).unwrap_or_else(|_| "\"\"".into());
+                                format!("(window.__kestrelCdpObjs && window.__kestrelCdpObjs[{}])", oid_json)
+                            } else if let Some(unser) = a.get("unserializableValue").and_then(Value::as_str) {
+                                match unser {
+                                    "undefined" => "undefined".to_string(),
+                                    "NaN" => "NaN".to_string(),
+                                    "Infinity" => "Infinity".to_string(),
+                                    "-Infinity" => "-Infinity".to_string(),
+                                    "-0" => "-0".to_string(),
+                                    _ => "undefined".to_string(),
+                                }
+                            } else if let Some(val) = a.get("value") {
+                                serde_json::to_string(val).unwrap_or_else(|_| "undefined".into())
+                            } else {
+                                "undefined".to_string()
+                            }
+                        })
+                        .collect()
                 })
-                .unwrap_or_else(|| "[]".into());
+                .unwrap_or_default();
             let await_promise = params.get("awaitPromise").and_then(Value::as_bool).unwrap_or(false);
-            let expr = format!("(({}).apply(globalThis, {}))", decl, args_json);
-            match eval_on_gui(tid.as_deref(), &expr, await_promise) {
-                Ok(res) => Ok(json!({ "result": to_remote_object(&res) })),
+            let expr = format!("(({}).apply(this, [{}]))", decl, arg_exprs.join(","));
+            match eval_on_gui_opts(tid.as_deref(), &expr, await_promise, return_by_value, obj_id) {
+                Ok(res) => Ok(json!({ "result": to_remote_object(res) })),
                 Err(err) => Err((-32000, err)),
             }
         }
@@ -979,9 +1147,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let expr = format!("Boolean(document.querySelector({}))", sel_json);
             match eval_on_gui(tid.as_deref(), &expr, false) {
                 Ok(res) if res.get("value").and_then(Value::as_bool) == Some(true) => {
-                    let nid = state.next_node_id;
-                    state.next_node_id += 1;
-                    state.dom_nodes.insert(nid, format!("document.querySelector({})", sel_json));
+                    let nid = state.insert_dom_node(format!("document.querySelector({})", sel_json));
                     Ok(json!({ "nodeId": nid }))
                 }
                 Ok(_) => Ok(json!({ "nodeId": 0 })),
@@ -998,11 +1164,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                     let count = res.get("value").and_then(Value::as_u64).unwrap_or(0).min(200);
                     let mut ids = Vec::with_capacity(count as usize);
                     for i in 0..count {
-                        let nid = state.next_node_id;
-                        state.next_node_id += 1;
-                        state
-                            .dom_nodes
-                            .insert(nid, format!("document.querySelectorAll({})[{}]", sel_json, i));
+                        let nid = state.insert_dom_node(format!("document.querySelectorAll({})[{}]", sel_json, i));
                         ids.push(nid);
                     }
                     Ok(json!({ "nodeIds": ids }))
@@ -1285,5 +1447,16 @@ mod tests {
         assert!(t2.contains("\"id\":1"), "expected reply second, got: {}", t2);
         let _ = ws::write_frame(&mut client, 0x8, &[], true);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dom_node_cache_is_bounded_and_cleared_on_reset() {
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()));
+        for i in 0..(MAX_DOM_NODES + 5) {
+            st.insert_dom_node(format!("document.querySelector('#el-{}')", i));
+        }
+        assert!(st.dom_nodes.len() <= MAX_DOM_NODES);
+        st.clear_dom_nodes();
+        assert!(st.dom_nodes.is_empty());
     }
 }

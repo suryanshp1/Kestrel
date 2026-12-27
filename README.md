@@ -6,7 +6,7 @@
 
 **Lightweight, adblock-native, agentic-first macOS browser.**
 
-System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking + MCP / WebDriver BiDi for AI agents.  
+System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking + MCP / Native CDP / WebDriver BiDi for AI agents.  
 **Zero Chromium fork · Zero Electron · Zero telemetry.**
 
 <p>
@@ -31,7 +31,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 
 | Footprint | Memory (idle) | Shield Lookup | CLI Startup | OWASP ASI01–ASI10 | Telemetry |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`11 MB` `.app` · `5 MB` `.dmg`** | **`~43–53 MB` RSS** | **`4.54 µs` / lookup** | **`18 ms`** | **`17/17` (`0%` exploit)** | **`0 B`** |
+| **`8.2 MB` `.app` · `4.2 MB` `.dmg`** | **`~43–53 MB` RSS** | **`5.84 µs` / lookup** | **`19 ms`** | **`17/17` (`0%` exploit)** | **`0 B`** |
 
 </div>
 
@@ -69,7 +69,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
                            │
 ┌──────────────────────────▼───────────────────────────────────────────┐
 │  CLI & Agent Transports · crates/kestrel-cli                         │
-│  kestrel mcp (stdio / --slim / --http) · kestrel bidi · fetch · cli  │
+│  kestrel mcp (stdio / --slim / --http) · cdp · bidi · fetch · cli    │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -84,7 +84,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 ## Quick Start
 
 ```bash
-# 1. Run Rust (56/56), Swift Testing (45/45), and isolated OWASP red-team tests
+# 1. Run Rust (67/67), Swift Testing (77/77), and isolated OWASP red-team tests
 make test
 
 # 2. Build signed app bundle (dist/Kestrel.app) and DMG (dist/Kestrel-0.1.0-arm64.dmg)
@@ -134,9 +134,15 @@ Attach Claude Code, Cursor, or Codex to Kestrel's `0600` Unix socket (`~/Library
 `navigate` awaits page load completion before returning (`loaded: true`), and blocked/failed tool responses propagate `isError: true`.
 
 <details>
-<summary><b>Optional loopback HTTP MCP & WebDriver BiDi</b></summary>
+<summary><b>Native CDP, loopback HTTP MCP & WebDriver BiDi</b></summary>
 
 ```bash
+# Native Kestrel CDP server backed by WKWebView + mcp.sock (loopback + origin-guard, zero Chromium install)
+kestrel cdp status
+kestrel cdp serve --port 9222 [--require-token]
+# Playwright: chromium.connectOverCDP('ws://127.0.0.1:9222/devtools/browser')
+# Puppeteer:  puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:9222/devtools/browser' })
+
 # Authenticated loopback-only HTTP MCP (requires >= 32-char token + Origin allowlist)
 export KESTREL_MCP_TOKEN="$(openssl rand -hex 32)"
 kestrel mcp --http --port 3000 --slim
@@ -153,6 +159,8 @@ kestrel bidi 9222
 
 ```bash
 kestrel status                                                           # Live rule count, audit chain, telemetry_bytes
+kestrel cdp serve --port 9222                                            # Native WKWebView CDP server for Playwright/Puppeteer
+kestrel cdp status                                                       # Check live GUI socket & open CDP targets
 kestrel fetch https://example.com --dump markdown                        # Structured GFM Markdown
 kestrel fetch https://example.com --dump links                           # Extracted links JSON
 kestrel fetch http://127.0.0.1:8080 --allow-private-network --dump ax    # Local dev opt-in (SSRF blocked by default)
@@ -190,9 +198,9 @@ kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| `cargo test --workspace` | **`56/56`** | `42` `kestrel-core` + `14` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
-| `make test-swift` | **`45/45`** | Swift Testing on both Xcode and CLT-only macOS: DevTools formatters, sidebar resize clamping/collapse, Network status enrichment, safe cURL stub, `toolbarTrafficLightSafeInset`, `OmniboxView`, `FuzzyMatcher`, `${ENV_VAR}` fail-closed template resolution, network/shield/console ring buffers, tab isolation, JS escaping, Rust bridge. |
-| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint, Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA, OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~18 ms`), and `telemetry_bytes: 0`. |
+| `cargo test --workspace` | **`67/67`** | `46` `kestrel-core` + `21` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, native CDP loopback/origin/SSRF/event-ordering/DOM-cache bounds, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
+| `make test-swift` | **`77/77`** | Swift Testing (`7` suites) on both Xcode and CLT-only macOS: native CDP bridge, fullscreen coordinator, data retention/downloads/theme, DevTools formatters, sidebar resize clamping/collapse, Network status enrichment, safe cURL stub, `toolbarTrafficLightSafeInset`, `OmniboxView`, `FuzzyMatcher`, `${ENV_VAR}` fail-closed template resolution, network/shield/console ring buffers, tab isolation, JS escaping, Rust bridge. |
+| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint (`8.2 MB` / `4.2 MB`), Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA (`5.84 µs`), OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~19 ms`), and `telemetry_bytes: 0`. |
 | `make verify-web` | **Pass** | Confirms `Resources/web/` renders cleanly across `1440`, `1024`, `768`, `390`, and `320px`. |
 
 > [!NOTE]

@@ -3,7 +3,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rand_core::{OsRng, RngCore};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::net::TcpStream;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -90,37 +90,77 @@ pub enum WsMessage {
     Close,
 }
 
-pub fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8], mask: bool) -> io::Result<()> {
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0F));
+fn write_all_vectored(stream: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
+    while !a.is_empty() || !b.is_empty() {
+        let written = if a.is_empty() {
+            stream.write(b)?
+        } else if b.is_empty() {
+            stream.write(a)?
+        } else {
+            stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?
+        };
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write WebSocket frame"));
+        }
+        if written < a.len() {
+            a = &a[written..];
+        } else {
+            let rem = written - a.len();
+            a = &[];
+            b = &b[rem..];
+        }
+    }
+    Ok(())
+}
+
+pub fn write_frame_unflushed(stream: &mut TcpStream, opcode: u8, payload: &[u8], mask: bool) -> io::Result<()> {
+    let mut header = [0u8; 14];
+    let mut hlen = 2;
+    header[0] = 0x80 | (opcode & 0x0F);
     let mask_bit = if mask { 0x80 } else { 0x00 };
     let len = payload.len();
     if len <= 125 {
-        header.push(mask_bit | len as u8);
+        header[1] = mask_bit | len as u8;
     } else if len <= 65535 {
-        header.push(mask_bit | 126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        header[1] = mask_bit | 126;
+        header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        hlen = 4;
     } else {
-        header.push(mask_bit | 127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
+        header[1] = mask_bit | 127;
+        header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+        hlen = 10;
     }
 
     if mask {
         let mut mask_key = [0u8; 4];
         OsRng.fill_bytes(&mut mask_key);
-        header.extend_from_slice(&mask_key);
-        stream.write_all(&header)?;
-        let masked: Vec<u8> = payload
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ mask_key[i % 4])
-            .collect();
-        stream.write_all(&masked)?;
+        header[hlen..hlen + 4].copy_from_slice(&mask_key);
+        hlen += 4;
+        stream.write_all(&header[..hlen])?;
+        // Mask in fixed stack chunks to avoid duplicating the entire payload on the heap.
+        let mut buf = [0u8; 8192];
+        let mut offset = 0;
+        while offset < payload.len() {
+            let take = (payload.len() - offset).min(buf.len());
+            for i in 0..take {
+                buf[i] = payload[offset + i] ^ mask_key[(offset + i) & 3];
+            }
+            stream.write_all(&buf[..take])?;
+            offset += take;
+        }
     } else {
-        stream.write_all(&header)?;
-        stream.write_all(payload)?;
+        write_all_vectored(stream, &header[..hlen], payload)?;
     }
+    Ok(())
+}
+
+pub fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8], mask: bool) -> io::Result<()> {
+    write_frame_unflushed(stream, opcode, payload, mask)?;
     stream.flush()
+}
+
+pub fn write_text_unflushed(stream: &mut TcpStream, text: &str, mask: bool) -> io::Result<()> {
+    write_frame_unflushed(stream, 0x1, text.as_bytes(), mask)
 }
 
 pub fn write_text(stream: &mut TcpStream, text: &str, mask: bool) -> io::Result<()> {
@@ -165,21 +205,21 @@ fn read_single_frame(stream: &mut impl Read, max_payload: usize, require_masked:
     } else {
         None
     };
-    let mut payload = Vec::with_capacity(len.min(64 * 1024));
-    let mut remaining = len;
-    let mut chunk = [0u8; 8192];
-    while remaining > 0 {
-        let to_read = remaining.min(chunk.len());
-        stream.read_exact(&mut chunk[..to_read])?;
-        payload.extend_from_slice(&chunk[..to_read]);
-        remaining -= to_read;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload)?;
     }
     if let Some(mk) = mask_key {
         for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mk[i % 4];
+            *b ^= mk[i & 3];
         }
     }
     Ok((fin, opcode, payload))
+}
+
+fn bytes_into_string_lossy(buf: Vec<u8>) -> String {
+    String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: bool) -> io::Result<WsMessage> {
@@ -207,7 +247,7 @@ fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: 
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected data frame during fragmentation"));
                 }
                 if fin {
-                    return Ok(WsMessage::Text(String::from_utf8_lossy(&payload).into_owned()));
+                    return Ok(WsMessage::Text(bytes_into_string_lossy(payload)));
                 }
                 frag_opcode = Some(opcode);
                 frag_buf = payload;
@@ -221,7 +261,7 @@ fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: 
                 }
                 frag_buf.extend_from_slice(&payload);
                 if fin {
-                    return Ok(WsMessage::Text(String::from_utf8_lossy(&frag_buf).into_owned()));
+                    return Ok(WsMessage::Text(bytes_into_string_lossy(frag_buf)));
                 }
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported WebSocket opcode")),
