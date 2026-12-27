@@ -37,7 +37,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
     var onSubmit: ((String) -> Void)?
     var onCancel: (() -> Void)?
     var onQueryChanged: ((String) -> Void)?
-    var onMoveSelection: ((Int) -> Void)?
+    var onMoveSelection: ((Int) -> Bool)?
     var onAcceptSelection: (() -> Bool)?
     var onEndEditing: (() -> Void)?
     var onBookmarkClicked: ((NSView) -> Void)?
@@ -272,12 +272,10 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
-            onMoveSelection?(1)
-            return true
+            return onMoveSelection?(1) == true
         }
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            onMoveSelection?(-1)
-            return true
+            return onMoveSelection?(-1) == true
         }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             if onAcceptSelection?() == true {

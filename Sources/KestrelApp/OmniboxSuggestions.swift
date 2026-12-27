@@ -277,8 +277,9 @@ final class OmniboxSuggestionsController: NSObject, NSTableViewDataSource, NSTab
         panel.orderFront(nil)
     }
 
-    func moveSelection(_ delta: Int) {
-        guard !suggestions.isEmpty, isVisible else { return }
+    @discardableResult
+    func moveSelection(_ delta: Int) -> Bool {
+        guard !suggestions.isEmpty, isVisible else { return false }
         let count = suggestions.count
         let next: Int
         if selectedIndex < 0 {
@@ -298,6 +299,7 @@ final class OmniboxSuggestionsController: NSObject, NSTableViewDataSource, NSTab
         } else {
             tableView.deselectAll(nil)
         }
+        return true
     }
 
     func acceptSelection() -> OmniboxSuggestion? {

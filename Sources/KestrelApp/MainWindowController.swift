@@ -223,7 +223,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             self?.updateOmniboxSuggestions(query: query)
         }
         omnibox.onMoveSelection = { [weak self] delta in
-            self?.suggestionsController.moveSelection(delta)
+            self?.suggestionsController.moveSelection(delta) ?? false
         }
         omnibox.onAcceptSelection = { [weak self] in
             guard let self, let picked = self.suggestionsController.acceptSelection() else { return false }
