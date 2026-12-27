@@ -1,5 +1,6 @@
 import AppKit
 import Network
+import Security
 import WebKit
 
 /// Breaks the WebKit-to-host IPC cost for internal `kestrel://` dashboards by caching
@@ -178,6 +179,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var lastLoadSucceeded = false
     private var lastCrashAt: Date?
     private(set) var lastFailedURL: String?
+    private static let maxTrackedTLSHosts = 16
+    private var tlsCertificatesByHost: [String: SiteCertificateSummary] = [:]
+    private var tlsCertificateOrder: [String] = []
+    private var pendingMainFrameHost: String?
+    private var lastTLSInterstitialHost: String?
     static let mediaStateMinInterval: TimeInterval = 0.15
     private var mediaFrameTracker = MediaFrameTracker()
     private var lastMediaStateEmitAt: Date = .distantPast
@@ -467,6 +473,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let h = url.host?.lowercased(), let appName = KestrelTheme.widevineAppHints[h] {
             actionHandler?.suggestNativeApp(appName: appName, url: url)
         }
+        pendingMainFrameHost = url.host?.lowercased()
+        lastTLSInterstitialHost = nil
         isCurrentlyLoading = true
         hasCompletedAnyLoad = false
         if !url.absoluteString.hasPrefix("kestrel://") {
@@ -672,7 +680,27 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
     }
 
+    func certificateSummary(forHost host: String?) -> SiteCertificateSummary? {
+        guard let key = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !key.isEmpty else { return nil }
+        return tlsCertificatesByHost[key]
+    }
+
+    private func recordCertificateSummary(_ summary: SiteCertificateSummary, forHost host: String) {
+        let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        tlsCertificatesByHost[key] = summary
+        tlsCertificateOrder.removeAll { $0 == key }
+        tlsCertificateOrder.append(key)
+        while tlsCertificatesByHost.count > Self.maxTrackedTLSHosts, let oldest = tlsCertificateOrder.first {
+            tlsCertificateOrder.removeFirst()
+            tlsCertificatesByHost.removeValue(forKey: oldest)
+        }
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        lastTLSInterstitialHost = nil
+        pendingMainFrameHost = webView.url?.host?.lowercased()
         actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
         guard let currentURL = webView.url?.absoluteString else { return }
         if currentURL.hasPrefix("kestrel://") {
@@ -754,6 +782,22 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
+        if let tlsHost = lastTLSInterstitialHost {
+            let isExpectedTLSCancel = nsErr.code == NSURLErrorCancelled
+                || nsErr.code == NSURLErrorServerCertificateUntrusted
+                || nsErr.code == NSURLErrorServerCertificateHasBadDate
+                || nsErr.code == NSURLErrorServerCertificateHasUnknownRoot
+                || nsErr.code == NSURLErrorServerCertificateNotYetValid
+                || nsErr.code == NSURLErrorSecureConnectionFailed
+            if isExpectedTLSCancel {
+                lastTLSInterstitialHost = nil
+                pendingMainFrameHost = nil
+                resolveAllLoadWaiters(succeeded: false)
+                store?.recordEvent(actor: "tls", action: "interstitial_kept", target: tlsHost, status: "blocked", detail: "Preserved TLS diagnostic interstitial", tokens: 0, owasp: nil)
+                return
+            }
+            lastTLSInterstitialHost = nil
+        }
         if nsErr.code == NSURLErrorCancelled {
             if !webView.isLoading { store?.setTabLoading(id: tabID, isLoading: false) }
             return
@@ -761,6 +805,55 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let failed = (nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? webView.url?.absoluteString ?? ""
         renderErrorPage(title: "Could not load page", detail: error.localizedDescription, failedURL: failed)
         resolveAllLoadWaiters(succeeded: false)
+    }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        let host = challenge.protectionSpace.host.lowercased()
+        guard let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        var cfError: CFError?
+        let isValid = SecTrustEvaluateWithError(trust, &cfError)
+        if isValid {
+            if let summary = SiteCertificateSummary.extract(from: trust, isTrusted: true, errorReason: nil) {
+                recordCertificateSummary(summary, forHost: host)
+            }
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        // Fail closed: NEVER silently bypass invalid TLS certificates.
+        let reason = SiteInfoSnapshot.classifyTLSError(cfError)
+        let summary = SiteCertificateSummary.extract(from: trust, isTrusted: false, errorReason: reason)
+            ?? SiteCertificateSummary(subject: host, issuer: nil, isTrusted: false, errorReason: reason)
+        recordCertificateSummary(summary, forHost: host)
+        store?.recordEvent(
+            actor: "tls",
+            action: "reject_cert",
+            target: host,
+            status: "blocked",
+            detail: reason,
+            tokens: 0,
+            owasp: nil
+        )
+        completionHandler(.cancelAuthenticationChallenge, nil)
+
+        let targetHost = pendingMainFrameHost ?? webView.url?.host?.lowercased()
+        if targetHost == host {
+            lastTLSInterstitialHost = host
+            let failedURL = "https://\(host)/"
+            renderErrorPage(
+                title: "Your connection is not private",
+                detail: "\(reason) Kestrel cancelled this connection to keep your data safe.",
+                failedURL: failedURL
+            )
+            actionHandler?.tabDidUpdate(tabID: tabID)
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -836,6 +929,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             actionHandler?.requestOpenBackgroundTab(url: allowedURL, parentID: tabID)
             decisionHandler(.cancel)
             return
+        }
+        if navigationAction.targetFrame?.isMainFrame == true {
+            pendingMainFrameHost = URL(string: allowedURL)?.host?.lowercased() ?? url.host?.lowercased()
         }
         decisionHandler(.allow)
     }
@@ -975,19 +1071,61 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+        let requiredKinds: [SitePermissionKind]
+        let mediaLabel: String
+        switch type {
+        case .camera:
+            requiredKinds = [.camera]
+            mediaLabel = "your camera"
+        case .microphone:
+            requiredKinds = [.microphone]
+            mediaLabel = "your microphone"
+        case .cameraAndMicrophone:
+            requiredKinds = [.camera, .microphone]
+            mediaLabel = "your camera and microphone"
+        @unknown default:
+            requiredKinds = [.camera, .microphone]
+            mediaLabel = "your camera or microphone"
+        }
+
+        let host = origin.host
+        if let store {
+            let decisions = requiredKinds.map { store.sitePermission(forHost: host, kind: $0) }
+            if decisions.contains(.deny) {
+                decisionHandler(.deny)
+                return
+            }
+            if decisions.allSatisfy({ $0 == .allow }) {
+                decisionHandler(.grant)
+                return
+            }
+        }
+
+        guard let win = webView.window else {
+            decisionHandler(.deny)
+            return
+        }
         let alert = NSAlert()
-        alert.messageText = "Allow media access for \(origin.host)?"
-        alert.informativeText = "This site is requesting access to your camera or microphone."
+        alert.messageText = "Allow media access for \(host)?"
+        alert.informativeText = "This site is requesting access to \(mediaLabel). You can reset this permission anytime from the lock icon."
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
-        if let win = webView.window {
-            alert.beginSheetModal(for: win) { resp in
-                decisionHandler(resp == .alertSecondButtonReturn ? .grant : .deny)
+        alert.beginSheetModal(for: win) { [weak self] resp in
+            let granted = resp == .alertSecondButtonReturn
+            let decision: SitePermissionDecision = granted ? .allow : .deny
+            for kind in requiredKinds {
+                self?.store?.setSitePermission(decision, forHost: host, kind: kind)
             }
-        } else {
-            decisionHandler(.deny)
+            decisionHandler(granted ? .grant : .deny)
         }
     }
+
+    // Note on macOS public WKUIDelegate API boundaries:
+    // - `webView(_:requestDeviceOrientationAndMotionPermissionFor:initiatedByFrame:decisionHandler:)`
+    //   is marked `API_UNAVAILABLE(macos)` in the macOS 15.4 SDK.
+    // - Geolocation authorization has no public `WKUIDelegate` method on macOS (private selectors
+    //   are prohibited); WebKit delegates it to CoreLocation using NSLocationWhenInUseUsageDescription
+    //   in Resources/Info.plist.
 
     // MARK: - Lightweight DevTools Bridge (isolated `kestrel-devtools` content world)
 

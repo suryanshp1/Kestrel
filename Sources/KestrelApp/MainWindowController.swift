@@ -59,6 +59,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let drawerBtn = NSButton()
     private var downloadsPopover: DownloadsPopoverController?
     private var bookmarkPopover: BookmarkPopoverController?
+    private var siteInfoPopover: SiteInfoPopoverController?
     private var themeObserver: NSObjectProtocol?
     private var isActivePageLoading = false
     var devToolsView: DevToolsView?
@@ -253,6 +254,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             self.suggestionsController.dismiss()
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
+        omnibox.onSecurityIconClicked = { [weak self] anchor in self?.toggleSiteInfoPopover(relativeTo: anchor) }
         omnibox.onZoomResetClicked = { [weak self] in self?.resetZoom() }
         omnibox.onBookmarkClicked = { [weak self] anchor in self?.toggleBookmarkPopover(relativeTo: anchor) }
         omnibox.onShieldClicked = { [weak self] in self?.toggleSiteShield() }
@@ -583,7 +585,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebarResizeHandle.refreshTheme()
         findBar.refreshTheme()
         suggestionsController.refreshTheme()
-        omnibox.setURL(store.activeTab?.urlString ?? "kestrel://start", isInternal: store.activeTab?.urlString.hasPrefix("kestrel://") ?? true)
+        omnibox.setURL(
+            store.activeTab?.urlString ?? "kestrel://start",
+            isInternal: store.activeTab?.urlString.hasPrefix("kestrel://") ?? true,
+            isTLSError: isActiveTabTLSError()
+        )
         updateToolbarBadges()
         updateDownloadsIndicator()
         downloadsPopover?.refreshTheme()
@@ -765,7 +771,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if let tab = store.activeTab {
             let isInternal = tab.urlString.hasPrefix("kestrel://")
             if !omnibox.isFocused {
-                omnibox.setURL(tab.urlString, isInternal: isInternal)
+                omnibox.setURL(tab.urlString, isInternal: isInternal, isTLSError: isActiveTabTLSError())
             }
             let zoomHost = hosts[tab.id]?.webView.url?.host ?? URL(string: tab.urlString)?.host
             let zoom = isInternal ? 1.0 : store.zoomLevel(forHost: zoomHost)
@@ -941,6 +947,103 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         reloadBtn.toolTip = loading ? "Stop loading (Esc)" : "Reload (⌘R)"
     }
     @objc func toggleZapper() { if let tab = store.activeTab { hosts[tab.id]?.webView.evaluateJavaScript(KestrelWebScripts.elementZapperJS) } }
+
+    private func isActiveTabTLSError() -> Bool {
+        guard let tab = store.activeTab,
+              let url = URL(string: tab.urlString),
+              url.scheme?.lowercased() == "https",
+              let cert = hosts[tab.id]?.certificateSummary(forHost: url.host) else {
+            return false
+        }
+        return !cert.isTrusted
+    }
+
+    private func buildActiveSiteInfoSnapshot() -> SiteInfoSnapshot {
+        guard let tab = store.activeTab else {
+            return SiteInfoSnapshot.build(
+                urlString: "",
+                isShieldEnabled: true,
+                isLockdown: false,
+                certificateSummary: nil,
+                permissions: [:]
+            )
+        }
+        let hostName = hosts[tab.id]?.webView.url?.host ?? URL(string: tab.urlString)?.host
+        return SiteInfoSnapshot.build(
+            urlString: tab.urlString,
+            isShieldEnabled: store.isShieldEnabled(for: hostName),
+            isLockdown: tab.isLockdown,
+            certificateSummary: hosts[tab.id]?.certificateSummary(forHost: hostName),
+            permissions: store.sitePermissions(forHost: hostName)
+        )
+    }
+
+    private func toggleSiteInfoPopover(relativeTo anchor: NSView) {
+        if let existing = siteInfoPopover, existing.isShown {
+            existing.close()
+            return
+        }
+        if siteInfoPopover == nil {
+            let pop = SiteInfoPopoverController()
+            pop.onToggleShield = { [weak self] in
+                guard let self else { return }
+                self.toggleSiteShield()
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+            }
+            pop.onToggleLockdown = { [weak self] in
+                guard let self else { return }
+                self.toggleLockdown()
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+            }
+            pop.onResetPermissions = { [weak self] host in
+                guard let self else { return }
+                self.store.resetSitePermissions(forHost: host)
+                self.store.recordEvent(actor: "privacy", action: "reset_permissions", target: host, status: "ok", detail: "Cleared saved site permissions", tokens: 0, owasp: nil)
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                self.siteInfoPopover?.setFeedback("Permissions reset for \(host).")
+            }
+            pop.onClearSiteData = { [weak self] host in
+                self?.clearCookiesAndSiteData(forHost: host)
+            }
+            siteInfoPopover = pop
+        }
+        siteInfoPopover?.show(snapshot: buildActiveSiteInfoSnapshot(), relativeTo: anchor)
+    }
+
+    private func clearCookiesAndSiteData(forHost host: String) {
+        let dataStore = store.dataStore(for: store.activeSpace)
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        dataStore.fetchDataRecords(ofTypes: types) { [weak self] records in
+            let matching = records.filter {
+                SiteInfoSnapshot.matchesHost(recordDisplayName: $0.displayName, targetHost: host)
+            }
+            guard !matching.isEmpty else {
+                Task { @MainActor in
+                    self?.siteInfoPopover?.update(snapshot: self?.buildActiveSiteInfoSnapshot() ?? SiteInfoSnapshot.build(urlString: "", isShieldEnabled: true, isLockdown: false, certificateSummary: nil, permissions: [:]))
+                    self?.siteInfoPopover?.setFeedback("No saved data found for \(host).")
+                }
+                return
+            }
+            dataStore.removeData(ofTypes: types, for: matching) { [weak self] in
+                let count = matching.count
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.store.recordEvent(
+                        actor: "privacy",
+                        action: "clear_site_data",
+                        target: host,
+                        status: "ok",
+                        detail: "Removed \(count) website data record(s)",
+                        tokens: 0,
+                        owasp: nil
+                    )
+                    self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                    let noun = count == 1 ? "record" : "records"
+                    self.siteInfoPopover?.setFeedback("Cleared \(count) data \(noun) for \(host).")
+                }
+            }
+        }
+    }
 
     @objc private func toggleSiteShield() {
         guard let tab = store.activeTab,

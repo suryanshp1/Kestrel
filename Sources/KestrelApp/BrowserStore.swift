@@ -41,10 +41,13 @@ final class BrowserStore {
     nonisolated static let minSiteZoom: Double = 0.5
     nonisolated static let maxSiteZoom: Double = 3.0
     nonisolated static let maxSiteZoomHosts: Int = 500
+    nonisolated static let maxSitePermissionHosts: Int = 500
 
     var disabledShieldHosts: Set<String> = []
     private(set) var siteZoomLevels: [String: Double] = [:]
     private var siteZoomOrder: [String] = []
+    private(set) var sitePermissions: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
+    private var sitePermissionOrder: [String] = []
     var importedBookmarks: [ImportBookmarkDTO] = []
     var hibernationMinutes: Int
     var hasCompletedOnboarding: Bool
@@ -108,6 +111,7 @@ final class BrowserStore {
         let themeAccentHex: String?
         let themeAppearance: String?
         let siteZoomLevels: [String: Double]?
+        let sitePermissions: [String: [String: String]]?
     }
     private static var stateURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -190,6 +194,11 @@ final class BrowserStore {
                 let sanitized = Self.sanitizeZoomLevels(savedZooms)
                 self.siteZoomLevels = sanitized
                 self.siteZoomOrder = sanitized.keys.sorted()
+            }
+            if let savedPerms = saved.sitePermissions {
+                let sanitized = Self.sanitizeSitePermissions(savedPerms)
+                self.sitePermissions = sanitized
+                self.sitePermissionOrder = sanitized.keys.sorted()
             }
             self.hibernationMinutes = max(1, saved.hibernationMinutes)
             self.hasCompletedOnboarding = saved.hasCompletedOnboarding ?? false
@@ -347,6 +356,12 @@ final class BrowserStore {
         } else {
             validActiveID = persistedTabs.first(where: { $0.spaceID == activeSpaceID })?.id ?? persistedTabs.first?.id
         }
+        let encodedPerms: [String: [String: String]] = sitePermissions.reduce(into: [:]) { acc, pair in
+            guard !pair.value.isEmpty else { return }
+            acc[pair.key] = pair.value.reduce(into: [:]) { inner, entry in
+                inner[entry.key.rawValue] = entry.value.rawValue
+            }
+        }
         let persisted = PersistedState(
             schemaVersion: 1,
             spaces: spaces,
@@ -358,7 +373,8 @@ final class BrowserStore {
             hasCompletedOnboarding: hasCompletedOnboarding,
             themeAccentHex: themeAccentHex,
             themeAppearance: themeAppearance.rawValue,
-            siteZoomLevels: siteZoomLevels.isEmpty ? nil : siteZoomLevels
+            siteZoomLevels: siteZoomLevels.isEmpty ? nil : siteZoomLevels,
+            sitePermissions: encodedPerms.isEmpty ? nil : encodedPerms
         )
         let targetURL = Self.stateURL
         let encodedData = try? Self.stateEncoder.encode(persisted)
@@ -435,6 +451,54 @@ final class BrowserStore {
                 }
             }
         }
+        scheduleSave()
+    }
+
+    nonisolated static func sanitizeSitePermissions(_ raw: [String: [String: String]]) -> [String: [SitePermissionKind: SitePermissionDecision]] {
+        var out: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
+        for key in raw.keys.sorted() {
+            guard let normKey = normalizeZoomHost(key), let entries = raw[key] else { continue }
+            var parsed: [SitePermissionKind: SitePermissionDecision] = [:]
+            for (kRaw, vRaw) in entries {
+                guard let kind = SitePermissionKind(rawValue: kRaw),
+                      let decision = SitePermissionDecision(rawValue: vRaw) else { continue }
+                parsed[kind] = decision
+            }
+            guard !parsed.isEmpty else { continue }
+            out[normKey] = parsed
+            if out.count >= maxSitePermissionHosts { break }
+        }
+        return out
+    }
+
+    func sitePermission(forHost host: String?, kind: SitePermissionKind) -> SitePermissionDecision? {
+        guard let key = Self.normalizeZoomHost(host) else { return nil }
+        return sitePermissions[key]?[kind]
+    }
+
+    func sitePermissions(forHost host: String?) -> [SitePermissionKind: SitePermissionDecision] {
+        guard let key = Self.normalizeZoomHost(host) else { return [:] }
+        return sitePermissions[key] ?? [:]
+    }
+
+    func setSitePermission(_ decision: SitePermissionDecision, forHost host: String?, kind: SitePermissionKind) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        var map = sitePermissions[key] ?? [:]
+        map[kind] = decision
+        sitePermissions[key] = map
+        sitePermissionOrder.removeAll { $0 == key }
+        sitePermissionOrder.append(key)
+        while sitePermissions.count > Self.maxSitePermissionHosts, let oldest = sitePermissionOrder.first {
+            sitePermissionOrder.removeFirst()
+            sitePermissions.removeValue(forKey: oldest)
+        }
+        scheduleSave()
+    }
+
+    func resetSitePermissions(forHost host: String?) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        guard sitePermissions.removeValue(forKey: key) != nil else { return }
+        sitePermissionOrder.removeAll { $0 == key }
         scheduleSave()
     }
 

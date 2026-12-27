@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import Testing
 @testable import KestrelApp
 
@@ -825,5 +826,157 @@ struct ProductionFeaturesTests {
         // Must be JSON-encoded via jsonLiteral rather than interpolated raw.
         #expect(escaped.contains(KestrelWebScripts.jsonLiteral(evil)))
         #expect(!escaped.contains("a\"); alert('xss')"))
+    }
+
+    @Test func siteInfoSnapshotSummarizesHTTPSHTTPInternalAndUntrusted() {
+        let validCert = SiteCertificateSummary(subject: "example.com", issuer: "Let's Encrypt", isTrusted: true, errorReason: nil)
+        let https = SiteInfoSnapshot.build(
+            urlString: "https://Example.COM/docs?q=1",
+            isShieldEnabled: true,
+            isLockdown: false,
+            certificateSummary: validCert,
+            permissions: [.camera: .allow, .microphone: .deny]
+        )
+        #expect(https.connectionState == .secure)
+        #expect(https.scheme == "https")
+        #expect(https.host == "example.com")
+        #expect(https.symbolName == "lock.fill")
+        #expect(https.canToggleSiteControls)
+        #expect(https.statusTitle == "Connection is secure")
+        #expect(https.statusDetail.contains("example.com"))
+        #expect(https.statusDetail.contains("Let's Encrypt"))
+        #expect(https.permissions[.camera] == .allow)
+        #expect(https.permissions[.microphone] == .deny)
+
+        let badCert = SiteCertificateSummary(subject: "bad.example", issuer: nil, isTrusted: false, errorReason: "Certificate has expired.")
+        let untrusted = SiteInfoSnapshot.build(
+            urlString: "https://bad.example/",
+            isShieldEnabled: true,
+            isLockdown: true,
+            certificateSummary: badCert,
+            permissions: [:]
+        )
+        #expect(untrusted.connectionState == .untrusted)
+        #expect(untrusted.symbolName == "exclamationmark.shield.fill")
+        #expect(untrusted.statusTitle == "Certificate not trusted")
+        #expect(untrusted.statusDetail.contains("expired"))
+        #expect(untrusted.canToggleSiteControls)
+        #expect(untrusted.isLockdown)
+
+        let http = SiteInfoSnapshot.build(
+            urlString: "http://plain.example/login",
+            isShieldEnabled: false,
+            isLockdown: false,
+            certificateSummary: nil,
+            permissions: [:]
+        )
+        #expect(http.connectionState == .insecure)
+        #expect(http.symbolName == "exclamationmark.triangle.fill")
+        #expect(http.statusTitle.contains("Not secure"))
+        #expect(http.canToggleSiteControls)
+        #expect(!http.isShieldEnabled)
+
+        let internalPage = SiteInfoSnapshot.build(
+            urlString: "kestrel://start#shields",
+            isShieldEnabled: true,
+            isLockdown: false,
+            certificateSummary: nil,
+            permissions: [:]
+        )
+        #expect(internalPage.connectionState == .internalPage)
+        #expect(internalPage.symbolName == "terminal")
+        #expect(!internalPage.canToggleSiteControls)
+
+        let blank = SiteInfoSnapshot.build(
+            urlString: "about:blank",
+            isShieldEnabled: true,
+            isLockdown: false,
+            certificateSummary: nil,
+            permissions: [:]
+        )
+        #expect(blank.connectionState == .other)
+        #expect(!blank.canToggleSiteControls)
+    }
+
+    @Test func siteInfoTLSErrorClassificationAndHostMatching() {
+        let expiredErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateHasBadDate)
+        #expect(SiteInfoSnapshot.classifyTLSError(expiredErr).lowercased().contains("expired"))
+
+        let untrustedErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)
+        #expect(SiteInfoSnapshot.classifyTLSError(untrustedErr).lowercased().contains("untrusted"))
+
+        let hostErr = NSError(domain: NSOSStatusErrorDomain, code: Int(errSSLHostNameMismatch))
+        #expect(SiteInfoSnapshot.classifyTLSError(hostErr).lowercased().contains("hostname"))
+
+        #expect(SiteInfoSnapshot.matchesHost(recordDisplayName: "example.com", targetHost: "example.com"))
+        #expect(SiteInfoSnapshot.matchesHost(recordDisplayName: "example.com", targetHost: "www.example.com"))
+        #expect(SiteInfoSnapshot.matchesHost(recordDisplayName: "sub.example.com", targetHost: "example.com"))
+        #expect(!SiteInfoSnapshot.matchesHost(recordDisplayName: "notexample.com", targetHost: "example.com"))
+        #expect(!SiteInfoSnapshot.matchesHost(recordDisplayName: "example.com", targetHost: "notexample.com"))
+        #expect(!SiteInfoSnapshot.matchesHost(recordDisplayName: "", targetHost: "example.com"))
+    }
+
+    @MainActor
+    @Test func sitePermissionsSetResetCapAndPrivateNonPersistence() {
+        let stateURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kestrel/state.json")
+        let existedBefore = FileManager.default.fileExists(atPath: stateURL.path)
+        let bytesBefore = existedBefore ? (try? Data(contentsOf: stateURL)) : nil
+
+        let store = BrowserStore(isPrivate: true)
+        #expect(store.sitePermission(forHost: "example.com", kind: .camera) == nil)
+        #expect(store.sitePermissions(forHost: nil).isEmpty)
+
+        store.setSitePermission(.allow, forHost: "Example.COM", kind: .camera)
+        store.setSitePermission(.deny, forHost: "  example.com ", kind: .microphone)
+        #expect(store.sitePermission(forHost: "example.com", kind: .camera) == .allow)
+        #expect(store.sitePermission(forHost: "EXAMPLE.COM", kind: .microphone) == .deny)
+        #expect(store.sitePermission(forHost: "example.com", kind: .geolocation) == nil)
+
+        // Reset removes all permissions for that host.
+        store.resetSitePermissions(forHost: "EXAMPLE.COM")
+        #expect(store.sitePermissions(forHost: "example.com").isEmpty)
+
+        // Ignored empty/nil hosts.
+        store.setSitePermission(.allow, forHost: nil, kind: .camera)
+        store.setSitePermission(.allow, forHost: "   ", kind: .camera)
+        #expect(store.sitePermissions.isEmpty)
+
+        // Bounded max host cap with oldest eviction (touch host-0 so it survives).
+        let total = BrowserStore.maxSitePermissionHosts + 15
+        for i in 0..<total {
+            if i == 25 {
+                store.setSitePermission(.deny, forHost: "perm-0.example", kind: .microphone)
+            }
+            store.setSitePermission(.allow, forHost: "perm-\(i).example", kind: .camera)
+        }
+        #expect(store.sitePermissions.count == BrowserStore.maxSitePermissionHosts)
+        #expect(store.sitePermission(forHost: "perm-0.example", kind: .microphone) == .deny)
+        #expect(store.sitePermission(forHost: "perm-1.example", kind: .camera) == nil)
+        #expect(store.sitePermission(forHost: "perm-15.example", kind: .camera) == nil)
+        #expect(store.sitePermission(forHost: "perm-16.example", kind: .camera) == .allow)
+
+        // Private mode MUST NOT persist to disk.
+        store.scheduleSave()
+        store.saveState(sync: true)
+        let existedAfter = FileManager.default.fileExists(atPath: stateURL.path)
+        #expect(existedAfter == existedBefore)
+        if existedBefore {
+            #expect((try? Data(contentsOf: stateURL)) == bytesBefore)
+        }
+
+        // Sanitizer strips unknown keys and caps count.
+        var raw: [String: [String: String]] = [
+            "Bad.Example": ["bogus": "allow", "camera": "maybe"],
+            "Valid.Example": ["camera": "allow", "geolocation": "deny"],
+            "  ": ["camera": "allow"],
+        ]
+        for i in 0..<520 {
+            raw["s-\(String(format: "%03d", i)).example"] = ["camera": "allow"]
+        }
+        let clean = BrowserStore.sanitizeSitePermissions(raw)
+        #expect(clean.count == BrowserStore.maxSitePermissionHosts)
+        #expect(clean["bad.example"] == nil)
+        #expect(clean["valid.example"] == [.camera: .allow, .geolocation: .deny])
     }
 }

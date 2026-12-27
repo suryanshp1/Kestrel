@@ -1,5 +1,13 @@
 import AppKit
 
+/// Minimal NSButton showing a pointing hand cursor on hover for clickable omnibox badges.
+private final class SecurityIconButton: NSButton {
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+}
+
 /// Precision Omnibox combining protocol/security glyph, host-vs-path visual hierarchy,
 /// inline loading progress hairline, Shield toggle pill, and Export/Capture trigger.
 @MainActor
@@ -31,7 +39,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return "\(Int((clamped * 100.0).rounded()))%"
     }
 
-    private let securityIcon = NSImageView()
+    private let securityIcon = SecurityIconButton()
     let textField = NSTextField()
     private let zoomBtn = NSButton()
     private let starBtn = NSButton()
@@ -48,6 +56,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
     var onMoveSelection: ((Int) -> Bool)?
     var onAcceptSelection: (() -> Bool)?
     var onEndEditing: (() -> Void)?
+    var onSecurityIconClicked: ((NSView) -> Void)?
     var onZoomResetClicked: (() -> Void)?
     var onBookmarkClicked: ((NSView) -> Void)?
     var onShieldClicked: (() -> Void)?
@@ -86,11 +95,17 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         progressLayer.frame = CGRect(x: 0, y: 0, width: 0, height: 2)
         layer?.addSublayer(progressLayer)
 
+        securityIcon.isBordered = false
+        securityIcon.imagePosition = .imageOnly
+        securityIcon.imageScaling = .scaleProportionallyDown
         securityIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         securityIcon.contentTintColor = KestrelTheme.inkMuted
+        securityIcon.toolTip = "Site information & security"
+        securityIcon.target = self
+        securityIcon.action = #selector(securityIconTapped)
         securityIcon.translatesAutoresizingMaskIntoConstraints = false
-        securityIcon.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        securityIcon.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        securityIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        securityIcon.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
         textField.placeholderString = "Search or enter website"
         textField.font = KestrelTheme.uiFont(size: 13)
@@ -167,10 +182,10 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 30),
 
-            securityIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            securityIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             securityIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            textField.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 7),
+            textField.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 4),
             textField.trailingAnchor.constraint(equalTo: trailStack.leadingAnchor, constant: -8),
             textField.centerYAnchor.constraint(equalTo: centerYAnchor),
 
@@ -217,21 +232,29 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         zoomBtn.isHidden = false
     }
 
-    func setURL(_ urlString: String, isInternal: Bool) {
+    func setURL(_ urlString: String, isInternal: Bool, isTLSError: Bool = false) {
         currentRawURL = urlString
         let lower = urlString.lowercased()
         if isInternal {
             securityIcon.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Internal page")
             securityIcon.contentTintColor = KestrelTheme.accent
+            securityIcon.toolTip = "Internal Kestrel page"
+        } else if isTLSError {
+            securityIcon.image = NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: "Certificate not trusted")
+            securityIcon.contentTintColor = KestrelTheme.danger
+            securityIcon.toolTip = "Certificate not trusted — click for details"
         } else if lower.hasPrefix("https://") {
             securityIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Secure HTTPS")
             securityIcon.contentTintColor = KestrelTheme.accent
+            securityIcon.toolTip = "Connection is secure — click for site info"
         } else if lower.hasPrefix("http://") {
             securityIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Insecure HTTP")
             securityIcon.contentTintColor = KestrelTheme.warn
+            securityIcon.toolTip = "Not secure (HTTP) — click for site info"
         } else {
             securityIcon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Address")
             securityIcon.contentTintColor = KestrelTheme.inkMuted
+            securityIcon.toolTip = "Site information"
         }
         guard !isEditing else { return }
         applyFormattedURL(urlString)
@@ -354,6 +377,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return false
     }
 
+    @objc private func securityIconTapped() { onSecurityIconClicked?(securityIcon) }
     @objc private func zoomResetTapped() { onZoomResetClicked?() }
     @objc private func bookmarkTapped() { onBookmarkClicked?(starBtn) }
     @objc private func shieldTapped() { onShieldClicked?() }
