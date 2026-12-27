@@ -361,11 +361,17 @@ final class SiteInfoPopoverController: NSViewController {
         permissionsSection.addArrangedSubview(resetPermissionsBtn)
 
         clearDataBtn.title = "Clear Cookies & Site Data for This Site"
+        clearDataBtn.toolTip = "Clears cookies, cache, and storage for matching domain records (including parent/subdomains)."
         clearDataBtn.bezelStyle = .rounded
         clearDataBtn.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
         clearDataBtn.contentTintColor = KestrelTheme.danger
         clearDataBtn.target = self
         clearDataBtn.action = #selector(clearDataTapped)
+
+        let clearDataHint = NSTextField(wrappingLabelWithString: "Matches this host's domain record (may include subdomains).")
+        clearDataHint.font = KestrelTheme.uiFont(size: 10.5)
+        clearDataHint.textColor = KestrelTheme.inkMuted
+        clearDataHint.maximumNumberOfLines = 2
 
         feedbackLabel.font = KestrelTheme.monoFont(size: 10.5)
         feedbackLabel.textColor = KestrelTheme.inkMuted
@@ -378,6 +384,7 @@ final class SiteInfoPopoverController: NSViewController {
         dataSection.spacing = 6
         dataSection.addArrangedSubview(dataRule)
         dataSection.addArrangedSubview(clearDataBtn)
+        dataSection.addArrangedSubview(clearDataHint)
         dataSection.addArrangedSubview(feedbackLabel)
 
         rootStack.orientation = .vertical
@@ -410,6 +417,7 @@ final class SiteInfoPopoverController: NSViewController {
             lockdownBtn.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             resetPermissionsBtn.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             clearDataBtn.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            clearDataHint.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             feedbackLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
         ])
 

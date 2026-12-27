@@ -157,10 +157,82 @@ struct MediaFrameTracker {
     }
 }
 
+/// Wraps Apple's immutable SecTrust reference to evaluate TLS trust off @MainActor.
+private final class SendableTrustBox: @unchecked Sendable {
+    let trust: SecTrust
+    init(_ trust: SecTrust) { self.trust = trust }
+}
+
+private struct TLSEvaluationResult: Sendable {
+    let isValid: Bool
+    let summary: SiteCertificateSummary?
+    let errorReason: String?
+}
+
 /// Manages a single tab's WKWebView with 3-layer adblock, W3C WebMCP, Shift+Click Peek,
 /// Widevine native-app fallback, JS dialogs, file uploads, downloads, error pages, and Lockdown mode.
 @MainActor
 final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    struct TLSEndpoint: Equatable, Sendable {
+        let host: String
+        let port: Int
+
+        nonisolated static func from(url: URL?) -> TLSEndpoint? {
+            guard let url,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !rawHost.isEmpty else {
+                return nil
+            }
+            let defaultPort = (scheme == "https") ? 443 : 80
+            return TLSEndpoint(host: rawHost, port: url.port ?? defaultPort)
+        }
+
+        nonisolated static func fromChallenge(host: String, port: Int) -> TLSEndpoint? {
+            let clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { return nil }
+            return TLSEndpoint(host: clean, port: port > 0 ? port : 443)
+        }
+
+        nonisolated var httpsURLString: String {
+            let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            return port == 443 ? "https://\(formattedHost)/" : "https://\(formattedHost):\(port)/"
+        }
+    }
+
+    nonisolated static func isTLSCertificateError(_ error: NSError) -> Bool {
+        guard error.domain == NSURLErrorDomain else { return false }
+        switch error.code {
+        case NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid,
+             NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired,
+             NSURLErrorSecureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated private static func evaluateTrustOffMain(
+        _ trustBox: SendableTrustBox,
+        host: String
+    ) -> TLSEvaluationResult {
+        var cfError: CFError?
+        let isValid = SecTrustEvaluateWithError(trustBox.trust, &cfError)
+        if isValid {
+            let summary = SiteCertificateSummary.extract(from: trustBox.trust, isTrusted: true, errorReason: nil)
+            return TLSEvaluationResult(isValid: true, summary: summary, errorReason: nil)
+        }
+        let reason = SiteInfoSnapshot.classifyTLSError(cfError)
+        let summary = SiteCertificateSummary.extract(from: trustBox.trust, isTrusted: false, errorReason: reason)
+            ?? SiteCertificateSummary(subject: host, issuer: nil, isTrusted: false, errorReason: reason)
+        return TLSEvaluationResult(isValid: false, summary: summary, errorReason: reason)
+    }
+
     static let cachedScriptletJS: String = {
         KestrelCoreBridge.cosmeticResources(for: "https://www.youtube.com").scriptlet_js
     }()
@@ -180,10 +252,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var lastCrashAt: Date?
     private(set) var lastFailedURL: String?
     private static let maxTrackedTLSHosts = 16
+    private static let tlsInterstitialTTL: TimeInterval = 3.0
     private var tlsCertificatesByHost: [String: SiteCertificateSummary] = [:]
     private var tlsCertificateOrder: [String] = []
-    private var pendingMainFrameHost: String?
-    private var lastTLSInterstitialHost: String?
+    private var pendingMainFrameEndpoint: TLSEndpoint?
+    private var lastTLSInterstitial: (endpoint: TLSEndpoint, expiresAt: Date)?
     static let mediaStateMinInterval: TimeInterval = 0.15
     private var mediaFrameTracker = MediaFrameTracker()
     private var lastMediaStateEmitAt: Date = .distantPast
@@ -473,8 +546,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let h = url.host?.lowercased(), let appName = KestrelTheme.widevineAppHints[h] {
             actionHandler?.suggestNativeApp(appName: appName, url: url)
         }
-        pendingMainFrameHost = url.host?.lowercased()
-        lastTLSInterstitialHost = nil
+        pendingMainFrameEndpoint = TLSEndpoint.from(url: url)
+        lastTLSInterstitial = nil
         isCurrentlyLoading = true
         hasCompletedAnyLoad = false
         if !url.absoluteString.hasPrefix("kestrel://") {
@@ -699,8 +772,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        lastTLSInterstitialHost = nil
-        pendingMainFrameHost = webView.url?.host?.lowercased()
+        if let committed = TLSEndpoint.from(url: webView.url) {
+            pendingMainFrameEndpoint = committed
+        }
+        // Do NOT clear lastTLSInterstitial here: loadHTMLString fires didCommit for the
+        // diagnostic interstitial itself before WebKit delivers the cancelled provisional error.
         actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
         guard let currentURL = webView.url?.absoluteString else { return }
         if currentURL.hasPrefix("kestrel://") {
@@ -782,21 +858,29 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        if let tlsHost = lastTLSInterstitialHost {
-            let isExpectedTLSCancel = nsErr.code == NSURLErrorCancelled
-                || nsErr.code == NSURLErrorServerCertificateUntrusted
-                || nsErr.code == NSURLErrorServerCertificateHasBadDate
-                || nsErr.code == NSURLErrorServerCertificateHasUnknownRoot
-                || nsErr.code == NSURLErrorServerCertificateNotYetValid
-                || nsErr.code == NSURLErrorSecureConnectionFailed
-            if isExpectedTLSCancel {
-                lastTLSInterstitialHost = nil
-                pendingMainFrameHost = nil
+        let now = Date()
+        if let entry = lastTLSInterstitial {
+            if now <= entry.expiresAt && (nsErr.code == NSURLErrorCancelled || Self.isTLSCertificateError(nsErr)) {
+                lastTLSInterstitial = nil
+                pendingMainFrameEndpoint = nil
                 resolveAllLoadWaiters(succeeded: false)
-                store?.recordEvent(actor: "tls", action: "interstitial_kept", target: tlsHost, status: "blocked", detail: "Preserved TLS diagnostic interstitial", tokens: 0, owasp: nil)
+                store?.recordEvent(actor: "tls", action: "interstitial_kept", target: entry.endpoint.host, status: "blocked", detail: "Preserved TLS diagnostic interstitial", tokens: 0, owasp: nil)
                 return
             }
-            lastTLSInterstitialHost = nil
+            if now > entry.expiresAt {
+                lastTLSInterstitial = nil
+            }
+        }
+        if Self.isTLSCertificateError(nsErr) {
+            let failed = (nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? webView.url?.absoluteString ?? ""
+            let reason = SiteInfoSnapshot.classifyTLSError(nsErr)
+            renderErrorPage(
+                title: "Your connection is not private",
+                detail: "\(reason) Kestrel cancelled this connection to keep your data safe.",
+                failedURL: failed
+            )
+            resolveAllLoadWaiters(succeeded: false)
+            return
         }
         if nsErr.code == NSURLErrorCancelled {
             if !webView.isLoading { store?.setTabLoading(id: tabID, isLoading: false) }
@@ -812,47 +896,55 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        let host = challenge.protectionSpace.host.lowercased()
-        guard let trust = challenge.protectionSpace.serverTrust else {
+        guard let endpoint = TLSEndpoint.fromChallenge(
+            host: challenge.protectionSpace.host,
+            port: challenge.protectionSpace.port
+        ), let trust = challenge.protectionSpace.serverTrust else {
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
-        var cfError: CFError?
-        let isValid = SecTrustEvaluateWithError(trust, &cfError)
-        if isValid {
-            if let summary = SiteCertificateSummary.extract(from: trust, isTrusted: true, errorReason: nil) {
-                recordCertificateSummary(summary, forHost: host)
+
+        // Evaluate SecTrustEvaluateWithError off @MainActor (it may perform OCSP/AIA I/O).
+        let trustBox = SendableTrustBox(trust)
+        Task { @MainActor [weak self] in
+            let eval = await Task.detached(priority: .userInitiated) {
+                Self.evaluateTrustOffMain(trustBox, host: endpoint.host)
+            }.value
+            if let summary = eval.summary {
+                self?.recordCertificateSummary(summary, forHost: endpoint.host)
             }
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
+            if eval.isValid {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
 
-        // Fail closed: NEVER silently bypass invalid TLS certificates.
-        let reason = SiteInfoSnapshot.classifyTLSError(cfError)
-        let summary = SiteCertificateSummary.extract(from: trust, isTrusted: false, errorReason: reason)
-            ?? SiteCertificateSummary(subject: host, issuer: nil, isTrusted: false, errorReason: reason)
-        recordCertificateSummary(summary, forHost: host)
-        store?.recordEvent(
-            actor: "tls",
-            action: "reject_cert",
-            target: host,
-            status: "blocked",
-            detail: reason,
-            tokens: 0,
-            owasp: nil
-        )
-        completionHandler(.cancelAuthenticationChallenge, nil)
-
-        let targetHost = pendingMainFrameHost ?? webView.url?.host?.lowercased()
-        if targetHost == host {
-            lastTLSInterstitialHost = host
-            let failedURL = "https://\(host)/"
-            renderErrorPage(
-                title: "Your connection is not private",
-                detail: "\(reason) Kestrel cancelled this connection to keep your data safe.",
-                failedURL: failedURL
+            // Fail closed: NEVER silently bypass invalid TLS certificates.
+            let reason = eval.errorReason ?? "The server's TLS certificate could not be verified."
+            self?.store?.recordEvent(
+                actor: "tls",
+                action: "reject_cert",
+                target: endpoint.host,
+                status: "blocked",
+                detail: reason,
+                tokens: 0,
+                owasp: nil
             )
-            actionHandler?.tabDidUpdate(tabID: tabID)
+            completionHandler(.cancelAuthenticationChallenge, nil)
+
+            guard let self else { return }
+            let targetEndpoint = self.pendingMainFrameEndpoint ?? TLSEndpoint.from(url: self.webView.url)
+            if targetEndpoint == endpoint {
+                self.lastTLSInterstitial = (
+                    endpoint: endpoint,
+                    expiresAt: Date().addingTimeInterval(Self.tlsInterstitialTTL)
+                )
+                self.renderErrorPage(
+                    title: "Your connection is not private",
+                    detail: "\(reason) Kestrel cancelled this connection to keep your data safe.",
+                    failedURL: endpoint.httpsURLString
+                )
+                self.actionHandler?.tabDidUpdate(tabID: self.tabID)
+            }
         }
     }
 
@@ -931,7 +1023,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
         if navigationAction.targetFrame?.isMainFrame == true {
-            pendingMainFrameHost = URL(string: allowedURL)?.host?.lowercased() ?? url.host?.lowercased()
+            pendingMainFrameEndpoint = TLSEndpoint.from(url: URL(string: allowedURL) ?? url)
         }
         decisionHandler(.allow)
     }

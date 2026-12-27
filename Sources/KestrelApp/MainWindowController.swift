@@ -1019,8 +1019,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             }
             guard !matching.isEmpty else {
                 Task { @MainActor in
-                    self?.siteInfoPopover?.update(snapshot: self?.buildActiveSiteInfoSnapshot() ?? SiteInfoSnapshot.build(urlString: "", isShieldEnabled: true, isLockdown: false, certificateSummary: nil, permissions: [:]))
-                    self?.siteInfoPopover?.setFeedback("No saved data found for \(host).")
+                    guard let self else { return }
+                    self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                    self.siteInfoPopover?.setFeedback("No saved data found for \(host).")
                 }
                 return
             }

@@ -979,4 +979,24 @@ struct ProductionFeaturesTests {
         #expect(clean["bad.example"] == nil)
         #expect(clean["valid.example"] == [.camera: .allow, .geolocation: .deny])
     }
+
+    @Test func tlsEndpointMatchingPreservesPortsAndClassifiesCertErrors() {
+        let defaultHTTPS = TabWebViewHost.TLSEndpoint.from(url: URL(string: "https://Example.COM/path"))
+        let explicit443 = TabWebViewHost.TLSEndpoint.fromChallenge(host: "example.com", port: 443)
+        let altPort = TabWebViewHost.TLSEndpoint.fromChallenge(host: "example.com", port: 8443)
+        let explicitAltURL = TabWebViewHost.TLSEndpoint.from(url: URL(string: "https://example.com:8443/app"))
+
+        #expect(defaultHTTPS == explicit443)
+        #expect(defaultHTTPS != altPort)
+        #expect(altPort == explicitAltURL)
+        #expect(defaultHTTPS?.httpsURLString == "https://example.com/")
+        #expect(altPort?.httpsURLString == "https://example.com:8443/")
+        #expect(TabWebViewHost.TLSEndpoint.from(url: URL(string: "kestrel://start")) == nil)
+
+        #expect(TabWebViewHost.isTLSCertificateError(NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)))
+        #expect(TabWebViewHost.isTLSCertificateError(NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateHasBadDate)))
+        #expect(TabWebViewHost.isTLSCertificateError(NSError(domain: NSURLErrorDomain, code: NSURLErrorClientCertificateRejected)))
+        #expect(!TabWebViewHost.isTLSCertificateError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
+        #expect(!TabWebViewHost.isTLSCertificateError(NSError(domain: "other", code: NSURLErrorServerCertificateUntrusted)))
+    }
 }
