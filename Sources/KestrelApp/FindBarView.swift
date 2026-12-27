@@ -12,6 +12,15 @@ final class FindBarView: NSView, NSSearchFieldDelegate {
     var onQueryChanged: ((_ query: String, _ forward: Bool, _ caseSensitive: Bool) -> Void)?
     var onDismiss: (() -> Void)?
 
+    nonisolated static func formatMatchStatus(found: Bool, current: Int, total: Int) -> String {
+        guard found else { return "No match" }
+        guard total > 0 else { return "Match" }
+        if total > 999 {
+            return "\(max(1, min(current, 999))) of 999+"
+        }
+        return "\(max(1, min(current, total))) of \(total)"
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         buildUI()
@@ -108,10 +117,8 @@ final class FindBarView: NSView, NSSearchFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         let q = searchField.stringValue
-        statusLabel.stringValue = q.isEmpty ? "" : ""
-        if !q.isEmpty {
-            onQueryChanged?(q, true, caseSensitive)
-        }
+        statusLabel.stringValue = ""
+        onQueryChanged?(q, true, caseSensitive)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

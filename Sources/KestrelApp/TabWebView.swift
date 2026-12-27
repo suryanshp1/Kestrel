@@ -286,6 +286,27 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
         // Keep DevTools self-contained inside Kestrel; never expose tabs to Safari Web Inspector.
         webView.isInspectable = false
+        webView.onCopyCleanLink = { [weak self] x, y in
+            guard let self else { return }
+            let js = KestrelWebScripts.linkURLAtPointJS(x: x, y: y)
+            self.webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let raw = result as? String, !raw.isEmpty else { return }
+                let cleaned = KestrelCoreBridge.cleanTracking(raw)
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.actionHandler?.copyToPasteboard(cleaned)
+                    self.store?.recordEvent(
+                        actor: "shield",
+                        action: "copy_clean_link",
+                        target: cleaned,
+                        status: "ok",
+                        detail: "Copied tracking-stripped link",
+                        tokens: 0,
+                        owasp: nil
+                    )
+                }
+            }
+        }
         webView.onInspectElementAtPoint = { [weak self] x, y in
             guard let self else { return }
             self.actionHandler?.requestInspectElement(tabID: self.tabID, x: x, y: y)

@@ -137,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reopen.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(reopen)
         fileMenu.addItem(NSMenuItem(title: "Focus Address Bar", action: #selector(focusURL), keyEquivalent: "l"))
+        fileMenu.addItem(NSMenuItem(title: "Print…", action: #selector(printPage), keyEquivalent: "p"))
         fileMenu.addItem(NSMenuItem(title: "Close Tab", action: #selector(closeTab), keyEquivalent: "w"))
         fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(NSMenuItem(title: "Back", action: #selector(goBack), keyEquivalent: "["))
@@ -298,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         targetWindow.store.reopenLastClosed()
     }
     @objc private func focusURL() { targetWindow.focusAddressBar() }
+    @objc private func printPage() { targetWindow.printActivePage() }
     @objc private func closeTab() { targetWindow.closeActiveTab() }
     @objc private func goBack() { targetWindow.navigateBack() }
     @objc private func goForward() { targetWindow.navigateForward() }

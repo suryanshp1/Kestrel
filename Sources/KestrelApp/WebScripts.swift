@@ -605,6 +605,56 @@ enum KestrelWebScripts {
         return "\(arr)[0]"
     }
 
+    /// Counts visible text-node matches in `document.body` (capped at 1000 so `> 999` renders as `"999+"`).
+    /// Skips non-content tags (`SCRIPT`, `STYLE`, `NOSCRIPT`, `TEXTAREA`, `INPUT`).
+    static func countFindMatchesJS(query: String, caseSensitive: Bool) -> String {
+        let qExpr = jsonLiteral(query)
+        let csExpr = caseSensitive ? "true" : "false"
+        return """
+        (() => {
+          const rawQuery = \(qExpr);
+          if (!rawQuery || !document.body) return 0;
+          const caseSens = \(csExpr);
+          const needle = caseSens ? rawQuery : rawQuery.toLowerCase();
+          const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT']);
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+              const p = node.parentElement;
+              if (!p || skip.has(p.tagName)) return NodeFilter.FILTER_REJECT;
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          });
+          let count = 0;
+          let node;
+          while ((node = walker.nextNode()) !== null) {
+            const text = node.nodeValue || '';
+            if (!text) continue;
+            const hay = caseSens ? text : text.toLowerCase();
+            let pos = 0;
+            let idx;
+            while ((idx = hay.indexOf(needle, pos)) !== -1) {
+              count += 1;
+              if (count >= 1000) return 1000;
+              pos = idx + needle.length;
+            }
+          }
+          return count;
+        })();
+        """
+    }
+
+    /// Resolves the `href` of the nearest `a[href]` element at CSS viewport coordinates `(x, y)`.
+    static func linkURLAtPointJS(x: Int, y: Int) -> String {
+        """
+        (() => {
+          const el = document.elementFromPoint(\(x), \(y));
+          if (!el || typeof el.closest !== 'function') return '';
+          const anchor = el.closest('a[href]');
+          return anchor ? String(anchor.href || '') : '';
+        })();
+        """
+    }
+
     /// Chrome/Brave-style single-window HTML5 Fullscreen API bridge.
     /// Keeps the WKWebView mounted in MainWindowController (no detached WKFullScreenWindow or
     /// placeholder-view flash), expands the target element edge-to-edge on pure #000000 black,

@@ -41,6 +41,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let omnibox = OmniboxView()
     private let suggestionsController = OmniboxSuggestionsController()
     private let findBar = FindBarView()
+    private var findLastQuery = ""
+    private var findLastCaseSensitive = false
+    private var findLastTabID: UUID?
+    private var findMatchIndex = 0
+    private var findMatchTotal = 0
+    private var findMatchFound = false
+    private var findMatchCompleted = false
+    private var findQueryGeneration: UInt64 = 0
+    private var findStepGeneration: UInt64 = 0
     let webContainer = NSView()
     private let backBtn = HoverPillButton()
     private let fwdBtn = HoverPillButton()
@@ -299,17 +308,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         findBar.isHidden = true
         findBar.translatesAutoresizingMaskIntoConstraints = false
         findBar.onQueryChanged = { [weak self] query, forward, caseSens in
-            guard let self, let wv = self.activeWebView() else { return }
-            let cfg = WKFindConfiguration()
-            cfg.backwards = !forward
-            cfg.caseSensitive = caseSens
-            cfg.wraps = true
-            wv.find(query, configuration: cfg) { res in
-                self.findBar.updateStatus(res.matchFound ? "Match" : "No match")
-            }
+            self?.handleFindQueryChanged(query: query, forward: forward, caseSensitive: caseSens)
         }
         findBar.onDismiss = { [weak self] in
             guard let self else { return }
+            self.resetFindState()
             self.findBar.isHidden = true
             if let tab = self.store.activeTab {
                 self.window?.makeFirstResponder(self.host(for: tab).webView)
@@ -1172,6 +1175,111 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     func promptFindInPage() {
         findBar.isHidden = false
         findBar.focusInput()
+    }
+
+    private func resetFindState() {
+        findQueryGeneration &+= 1
+        findStepGeneration &+= 1
+        findLastQuery = ""
+        findLastCaseSensitive = false
+        findLastTabID = nil
+        findMatchIndex = 0
+        findMatchTotal = 0
+        findMatchFound = false
+        findMatchCompleted = false
+        findBar.updateStatus("")
+    }
+
+    private func handleFindQueryChanged(query: String, forward: Bool, caseSensitive: Bool) {
+        guard !query.isEmpty else {
+            resetFindState()
+            return
+        }
+        guard let tabID = store.activeTabID, let wv = activeWebView() else { return }
+        let isNewQuery = (query != findLastQuery) || (caseSensitive != findLastCaseSensitive) || (tabID != findLastTabID)
+        if isNewQuery {
+            findQueryGeneration &+= 1
+            findLastQuery = query
+            findLastCaseSensitive = caseSensitive
+            findLastTabID = tabID
+            findMatchIndex = 0
+            findMatchTotal = 0
+            findMatchFound = false
+            findMatchCompleted = false
+
+            let queryGen = findQueryGeneration
+            let countJS = KestrelWebScripts.countFindMatchesJS(query: query, caseSensitive: caseSensitive)
+            wv.evaluateJavaScript(countJS) { [weak self] val, _ in
+                Task { @MainActor in
+                    guard let self, queryGen == self.findQueryGeneration else { return }
+                    let rawCount = (val as? Int) ?? ((val as? NSNumber)?.intValue ?? 0)
+                    self.findMatchTotal = min(1000, max(0, rawCount))
+                    if self.findMatchCompleted {
+                        self.findBar.updateStatus(
+                            FindBarView.formatMatchStatus(
+                                found: self.findMatchFound,
+                                current: self.findMatchIndex,
+                                total: self.findMatchTotal
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        findStepGeneration &+= 1
+        let stepGen = findStepGeneration
+        let cfg = WKFindConfiguration()
+        cfg.backwards = !forward
+        cfg.caseSensitive = caseSensitive
+        cfg.wraps = true
+        wv.find(query, configuration: cfg) { [weak self] res in
+            Task { @MainActor in
+                guard let self, stepGen == self.findStepGeneration else { return }
+                self.findMatchFound = res.matchFound
+                self.findMatchCompleted = true
+                if res.matchFound {
+                    if isNewQuery {
+                        self.findMatchIndex = 1
+                    } else {
+                        let effectiveTotal = self.findMatchTotal > 999 ? 999 : self.findMatchTotal
+                        if effectiveTotal > 0 {
+                            if forward {
+                                self.findMatchIndex = (self.findMatchIndex % effectiveTotal) + 1
+                            } else {
+                                self.findMatchIndex = self.findMatchIndex <= 1 ? effectiveTotal : self.findMatchIndex - 1
+                            }
+                        } else {
+                            self.findMatchIndex = 1
+                        }
+                    }
+                } else {
+                    self.findMatchIndex = 0
+                }
+                self.findBar.updateStatus(
+                    FindBarView.formatMatchStatus(
+                        found: self.findMatchFound,
+                        current: self.findMatchIndex,
+                        total: self.findMatchTotal
+                    )
+                )
+            }
+        }
+    }
+
+    @objc func printActivePage() {
+        guard let wv = activeWebView(), let window else { return }
+        let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo.shared
+        printInfo.horizontalPagination = .fit
+        printInfo.verticalPagination = .automatic
+        printInfo.isHorizontallyCentered = true
+        let printOp = wv.printOperation(with: printInfo)
+        // CRITICAL macOS WebKit quirk: without setting view frame to webView.bounds
+        // and running modally, printOp.run() yields blank pages.
+        printOp.view?.frame = wv.bounds
+        printOp.showsPrintPanel = true
+        printOp.showsProgressPanel = true
+        printOp.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
     }
 
     func focusAddressBar() {

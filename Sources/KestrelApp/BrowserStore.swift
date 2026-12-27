@@ -461,6 +461,56 @@ final class BrowserStore {
         for id in children { closeTab(id: id) }
     }
 
+    @discardableResult
+    func duplicateTab(id: UUID) -> BrowserTabModel? {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let source = tabs[idx]
+        let copy = BrowserTabModel(
+            id: UUID(),
+            spaceID: source.spaceID,
+            title: source.title,
+            urlString: source.urlString,
+            isPinned: false,
+            isHibernated: false,
+            isLockdown: source.isLockdown,
+            isAgentOwned: false,
+            parentTabID: source.parentTabID,
+            lastActiveAt: Date(),
+            blockedCount: 0,
+            scrollY: 0,
+            webMCPTools: []
+        )
+        tabs.insert(copy, at: idx + 1)
+        if source.spaceID == activeSpaceID {
+            activeTabID = copy.id
+        }
+        scheduleSave()
+        onChange?()
+        return copy
+    }
+
+    func closeOtherTabs(keeping id: UUID) {
+        guard let kept = tabs.first(where: { $0.id == id }) else { return }
+        let toClose = tabs.filter { $0.spaceID == kept.spaceID && $0.id != id && !$0.isPinned }.map(\.id)
+        guard !toClose.isEmpty else { return }
+        if let current = activeTabID, toClose.contains(current) {
+            activeTabID = id
+        }
+        for tabID in toClose { closeTab(id: tabID) }
+    }
+
+    func closeTabsBelow(id: UUID) {
+        guard let target = tabs.first(where: { $0.id == id }) else { return }
+        let spaceTabs = tabs.filter { $0.spaceID == target.spaceID }
+        guard let pos = spaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let toClose = spaceTabs[(pos + 1)...].filter { !$0.isPinned }.map(\.id)
+        guard !toClose.isEmpty else { return }
+        if let current = activeTabID, toClose.contains(current) {
+            activeTabID = id
+        }
+        for tabID in toClose { closeTab(id: tabID) }
+    }
+
     func hibernateTab(id: UUID, scrollY: Double = 0) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         tabs[idx].scrollY = scrollY

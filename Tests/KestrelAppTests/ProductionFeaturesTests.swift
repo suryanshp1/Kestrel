@@ -697,4 +697,133 @@ struct ProductionFeaturesTests {
         #expect(tracker.entries.isEmpty)
         #expect(!tracker.isAnyPlaying)
     }
+
+    @MainActor
+    @Test func duplicateTabInsertsAfterSourceAndActivates() {
+        let store = BrowserStore(isPrivate: true)
+        let first = store.activeTab!
+        store.updateTab(id: first.id, url: "https://source.example", title: "Source Page")
+        store.togglePin(tabID: first.id)
+        let tail = store.openTab(urlString: "https://tail.example", title: "Tail", activate: false)
+
+        let dup = store.duplicateTab(id: first.id)
+        #expect(dup != nil)
+        guard let dup else { return }
+
+        let activeSpaceTabs = store.tabsInActiveSpace
+        #expect(activeSpaceTabs.count == 3)
+        #expect(activeSpaceTabs[0].id == first.id)
+        #expect(activeSpaceTabs[1].id == dup.id)
+        #expect(activeSpaceTabs[2].id == tail.id)
+        #expect(dup.urlString == "https://source.example")
+        #expect(dup.title == "Source Page")
+        #expect(dup.spaceID == first.spaceID)
+        #expect(!dup.isPinned)
+        #expect(store.activeTabID == dup.id)
+
+        #expect(store.duplicateTab(id: UUID()) == nil)
+        #expect(store.tabsInActiveSpace.count == 3)
+    }
+
+    @MainActor
+    @Test func closeOtherTabsPreservesPinnedKeptAndOtherSpaces() {
+        let store = BrowserStore(isPrivate: true)
+        let spaceA = store.activeSpaceID
+        let pinned = store.activeTab!
+        store.updateTab(id: pinned.id, url: "https://pinned.example", title: "Pinned")
+        store.togglePin(tabID: pinned.id)
+
+        let t1 = store.openTab(urlString: "https://one.example", title: "One")
+        let kept = store.openTab(urlString: "https://keep.example", title: "Keep")
+        let t2 = store.openTab(urlString: "https://two.example", title: "Two")
+
+        // Add a tab in a second space to verify cross-space isolation.
+        store.createSpace(name: "Other", ephemeral: true)
+        let spaceB = store.activeSpaceID
+        let otherSpaceTab = store.tabs.first(where: { $0.spaceID == spaceB })!
+        store.switchSpace(id: spaceA)
+        store.activeTabID = t2.id
+
+        store.closeOtherTabs(keeping: kept.id)
+
+        let remainingA = store.tabs.filter { $0.spaceID == spaceA }.map(\.id)
+        #expect(remainingA == [pinned.id, kept.id])
+        #expect(!remainingA.contains(t1.id))
+        #expect(!remainingA.contains(t2.id))
+        #expect(store.tabs.contains(where: { $0.id == otherSpaceTab.id }))
+        #expect(store.activeTabID == kept.id)
+
+        // Unknown ID is a safe no-op.
+        store.closeOtherTabs(keeping: UUID())
+        #expect(store.tabs.filter { $0.spaceID == spaceA }.count == 2)
+    }
+
+    @MainActor
+    @Test func closeTabsBelowPreservesAboveTargetPinnedAndOtherSpaces() {
+        let store = BrowserStore(isPrivate: true)
+        let spaceA = store.activeSpaceID
+        let top = store.activeTab!
+        store.updateTab(id: top.id, url: "https://top.example", title: "Top")
+
+        let target = store.openTab(urlString: "https://target.example", title: "Target")
+        let below1 = store.openTab(urlString: "https://below1.example", title: "Below 1")
+        let belowPinned = store.openTab(urlString: "https://below-pinned.example", title: "Below Pinned")
+        store.togglePin(tabID: belowPinned.id)
+        let below2 = store.openTab(urlString: "https://below2.example", title: "Below 2")
+
+        // Add a tab in a second space to verify cross-space isolation.
+        store.createSpace(name: "Other", ephemeral: true)
+        let spaceB = store.activeSpaceID
+        let otherSpaceTab = store.tabs.first(where: { $0.spaceID == spaceB })!
+        store.switchSpace(id: spaceA)
+        store.activeTabID = below2.id
+
+        store.closeTabsBelow(id: target.id)
+
+        let remainingA = store.tabs.filter { $0.spaceID == spaceA }.map(\.id)
+        #expect(remainingA == [top.id, target.id, belowPinned.id])
+        #expect(!remainingA.contains(below1.id))
+        #expect(!remainingA.contains(below2.id))
+        #expect(store.tabs.contains(where: { $0.id == otherSpaceTab.id }))
+        #expect(store.activeTabID == target.id)
+
+        // Unknown ID is a safe no-op.
+        store.closeTabsBelow(id: UUID())
+        #expect(store.tabs.filter { $0.spaceID == spaceA }.count == 3)
+    }
+
+    @Test func findBarFormatMatchStatusHandlesCountsAndCaps() {
+        #expect(FindBarView.formatMatchStatus(found: false, current: 0, total: 0) == "No match")
+        #expect(FindBarView.formatMatchStatus(found: false, current: 1, total: 5) == "No match")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 1, total: 0) == "Match")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 1, total: 7) == "1 of 7")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 7, total: 7) == "7 of 7")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 0, total: 4) == "1 of 4")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 9, total: 4) == "4 of 4")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 3, total: 1000) == "3 of 999+")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 1000, total: 1000) == "999 of 999+")
+        #expect(FindBarView.formatMatchStatus(found: true, current: 3, total: 1500) == "3 of 999+")
+    }
+
+    @Test func countFindMatchesJSUsesTreeWalkerCapAndSafeEscaping() {
+        let normal = KestrelWebScripts.countFindMatchesJS(query: "kestrel", caseSensitive: false)
+        #expect(normal.contains("createTreeWalker"))
+        #expect(normal.contains("NodeFilter.SHOW_TEXT"))
+        #expect(normal.contains("SCRIPT"))
+        #expect(normal.contains("STYLE"))
+        #expect(normal.contains("NOSCRIPT"))
+        #expect(normal.contains("TEXTAREA"))
+        #expect(normal.contains("INPUT"))
+        #expect(normal.contains("1000"))
+        #expect(normal.contains("false"))
+
+        let cs = KestrelWebScripts.countFindMatchesJS(query: "Kestrel", caseSensitive: true)
+        #expect(cs.contains("true"))
+
+        let evil = "a\"); alert('xss'); //\n\\"
+        let escaped = KestrelWebScripts.countFindMatchesJS(query: evil, caseSensitive: false)
+        // Must be JSON-encoded via jsonLiteral rather than interpolated raw.
+        #expect(escaped.contains(KestrelWebScripts.jsonLiteral(evil)))
+        #expect(!escaped.contains("a\"); alert('xss')"))
+    }
 }

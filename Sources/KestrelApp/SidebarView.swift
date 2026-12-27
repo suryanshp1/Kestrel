@@ -585,20 +585,27 @@ final class SidebarView: NSView {
         }
 
         tabsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for tab in activeTabs {
+        for (idx, tab) in activeTabs.enumerated() {
+            let canCloseOthers = activeTabs.contains { $0.id != tab.id && !$0.isPinned }
+            let canCloseBelow = idx + 1 < activeTabs.count && activeTabs[(idx + 1)...].contains { !$0.isPinned }
             let row = TabRowView(
                 tab: tab,
                 isActive: tab.id == store.activeTabID,
                 isPrivate: store.isPrivate,
-                favicon: faviconByTabID[tab.id]
+                favicon: faviconByTabID[tab.id],
+                canCloseOthers: canCloseOthers,
+                canCloseBelow: canCloseBelow
             )
             row.onSelect = { [weak self] in self?.onSelectTab?(tab.id) }
             row.onClose = { [weak self] in self?.onCloseTab?(tab.id) }
+            row.onDuplicate = { [weak self] in self?.store.duplicateTab(id: tab.id) }
             row.onToggleMute = { [weak self] in self?.onToggleMute?(tab.id) }
             row.onPauseAllMedia = { [weak self] in self?.onPauseAllMedia?(tab.id) }
             row.onTogglePin = { [weak self] in self?.store.togglePin(tabID: tab.id) }
             row.onHibernate = { [weak self] in self?.store.hibernateTab(id: tab.id) }
             row.onCloseChildren = { [weak self] in self?.store.closeChildTabs(of: tab.id) }
+            row.onCloseOthers = { [weak self] in self?.store.closeOtherTabs(keeping: tab.id) }
+            row.onCloseBelow = { [weak self] in self?.store.closeTabsBelow(id: tab.id) }
             tabsStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: tabsStack.widthAnchor).isActive = true
         }
@@ -732,21 +739,40 @@ private final class TabRowView: NSView {
     private let activeStripe = NSView()
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onDuplicate: (() -> Void)?
     var onToggleMute: (() -> Void)?
     var onPauseAllMedia: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onHibernate: (() -> Void)?
     var onCloseChildren: (() -> Void)?
+    var onCloseOthers: (() -> Void)?
+    var onCloseBelow: (() -> Void)?
 
-    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false, favicon: NSImage? = nil) {
+    init(
+        tab: BrowserTabModel,
+        isActive: Bool,
+        isPrivate: Bool = false,
+        favicon: NSImage? = nil,
+        canCloseOthers: Bool = true,
+        canCloseBelow: Bool = true
+    ) {
         self.isActiveState = isActive
         super.init(frame: .zero)
         let ctx = NSMenu()
+        ctx.autoenablesItems = false
         ctx.addItem(NSMenuItem(title: tab.isPinned ? "Unpin Tab" : "Pin Tab", action: #selector(pinTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: "Duplicate Tab", action: #selector(duplicateTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: tab.isMuted ? "Unmute Tab" : "Mute Tab", action: #selector(muteTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Pause All Media", action: #selector(pauseMediaTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Pause Tab to Save Memory", action: #selector(hibernateTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem.separator())
         ctx.addItem(NSMenuItem(title: "Close Related Tabs", action: #selector(closeChildrenTapped), keyEquivalent: ""))
+        let closeOthersItem = NSMenuItem(title: "Close Other Tabs", action: #selector(closeOthersTapped), keyEquivalent: "")
+        closeOthersItem.isEnabled = canCloseOthers
+        ctx.addItem(closeOthersItem)
+        let closeBelowItem = NSMenuItem(title: "Close Tabs Below", action: #selector(closeBelowTapped), keyEquivalent: "")
+        closeBelowItem.isEnabled = canCloseBelow
+        ctx.addItem(closeBelowItem)
         ctx.addItem(NSMenuItem.separator())
         ctx.addItem(NSMenuItem(title: "Close Tab", action: #selector(closeTapped), keyEquivalent: ""))
         ctx.items.forEach { $0.target = self }
@@ -938,9 +964,12 @@ private final class TabRowView: NSView {
     }
 
     @objc private func closeTapped() { onClose?() }
+    @objc private func duplicateTapped() { onDuplicate?() }
     @objc private func muteTapped() { onToggleMute?() }
     @objc private func pauseMediaTapped() { onPauseAllMedia?() }
     @objc private func pinTapped() { onTogglePin?() }
     @objc private func hibernateTapped() { onHibernate?() }
     @objc private func closeChildrenTapped() { onCloseChildren?() }
+    @objc private func closeOthersTapped() { onCloseOthers?() }
+    @objc private func closeBelowTapped() { onCloseBelow?() }
 }
