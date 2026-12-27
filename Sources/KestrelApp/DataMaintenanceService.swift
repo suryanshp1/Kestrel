@@ -362,6 +362,7 @@ final class DataMaintenanceService {
             if request.caches {
                 result.clearedCachesStores = targetStores.count
                 URLCache.shared.removeAllCachedResponses()
+                store.faviconService.clearCache()
                 let sweptCacheBytes = await Task.detached(priority: .utility) {
                     Self.sweepAppCacheDirectory()
                 }.value

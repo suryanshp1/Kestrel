@@ -520,8 +520,15 @@ final class SidebarView: NSView {
             shieldFooterBtn.contentTintColor = KestrelTheme.inkMuted
         }
 
+        let activeTabs = store.tabsInActiveSpace
+        var faviconByTabID: [UUID: NSImage] = [:]
         let spacesSig = store.spaces.map { "\($0.id):\($0.name):\($0.policy.rawValue)" }.joined(separator: "|")
-        let tabsSig = store.tabsInActiveSpace.map { "\($0.id):\($0.title):\($0.urlString):\($0.isPinned):\($0.isHibernated):\($0.isLockdown):\($0.isAgentOwned):\($0.parentTabID?.uuidString ?? "")" }.joined(separator: "|")
+        let tabsSig = activeTabs.map { tab -> String in
+            let host = tab.urlString.hasPrefix("kestrel://") ? "" : (URL(string: tab.urlString)?.host ?? "")
+            let icon = host.isEmpty ? nil : store.faviconService.cachedIcon(forHost: host)
+            if let icon { faviconByTabID[tab.id] = icon }
+            return "\(tab.id):\(tab.title):\(tab.urlString):\(tab.isPinned):\(tab.isHibernated):\(tab.isLockdown):\(tab.isAgentOwned):\(tab.isLoading):\(icon != nil):\(tab.parentTabID?.uuidString ?? "")"
+        }.joined(separator: "|")
         let sig = "\(store.activeSpaceID)|\(store.activeTabID?.uuidString ?? "")|\(spacesSig)|\(tabsSig)"
         guard sig != lastRenderSignature else { return }
         lastRenderSignature = sig
@@ -564,15 +571,25 @@ final class SidebarView: NSView {
             pinnedHeightConstraint.constant = 32
             dividerTopConstraint.constant = 8
             for pin in essentials {
-                let tile = PinTileButton(tab: pin, isActive: pin.id == store.activeTabID)
+                let tile = PinTileButton(
+                    tab: pin,
+                    isActive: pin.id == store.activeTabID,
+                    isPrivate: store.isPrivate,
+                    favicon: faviconByTabID[pin.id]
+                )
                 tile.onClick = { [weak self] in self?.onSelectTab?(pin.id) }
                 pinnedStack.addArrangedSubview(tile)
             }
         }
 
         tabsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for tab in store.tabsInActiveSpace {
-            let row = TabRowView(tab: tab, isActive: tab.id == store.activeTabID, isPrivate: store.isPrivate)
+        for tab in activeTabs {
+            let row = TabRowView(
+                tab: tab,
+                isActive: tab.id == store.activeTabID,
+                isPrivate: store.isPrivate,
+                favicon: faviconByTabID[tab.id]
+            )
             row.onSelect = { [weak self] in self?.onSelectTab?(tab.id) }
             row.onClose = { [weak self] in self?.onCloseTab?(tab.id) }
             row.onTogglePin = { [weak self] in self?.store.togglePin(tabID: tab.id) }
@@ -622,7 +639,7 @@ private final class PinTileButton: NSView {
     private let isActiveState: Bool
     var onClick: (() -> Void)?
 
-    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false) {
+    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false, favicon: NSImage? = nil) {
         self.isActiveState = isActive
         super.init(frame: .zero)
         wantsLayer = true
@@ -630,11 +647,31 @@ private final class PinTileButton: NSView {
         toolTip = "\(tab.title)\n\(tab.urlString)"
         translatesAutoresizingMaskIntoConstraints = false
 
-        let glyphName = tab.urlString.hasPrefix("kestrel://") ? "sparkles" : "globe"
-        let icon = NSImageView(image: NSImage(systemSymbolName: glyphName, accessibilityDescription: tab.title)!)
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
-        icon.contentTintColor = isActive ? KestrelTheme.accent : KestrelTheme.inkMuted
+        let icon: NSImageView
+        if !tab.urlString.hasPrefix("kestrel://"), let favicon {
+            icon = NSImageView(image: favicon)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+        } else {
+            let glyphName = tab.urlString.hasPrefix("kestrel://") ? "sparkles" : "globe"
+            icon = NSImageView(image: NSImage(systemSymbolName: glyphName, accessibilityDescription: tab.title)!)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            icon.contentTintColor = isActive ? KestrelTheme.accent : KestrelTheme.inkMuted
+        }
         icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        if tab.isLoading {
+            icon.isHidden = true
+            spinner.isHidden = false
+            spinner.startAnimation(nil)
+        } else {
+            spinner.isHidden = true
+            spinner.stopAnimation(nil)
+        }
 
         let code = String(tab.title.prefix(6))
         let lbl = NSTextField(labelWithString: code)
@@ -644,12 +681,19 @@ private final class PinTileButton: NSView {
         lbl.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(icon)
+        addSubview(spinner)
         addSubview(lbl)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 28),
             widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 12),
+            icon.heightAnchor.constraint(equalToConstant: 12),
+            spinner.centerXAnchor.constraint(equalTo: icon.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 12),
+            spinner.heightAnchor.constraint(equalToConstant: 12),
             lbl.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 4),
             lbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
             lbl.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -687,7 +731,7 @@ private final class TabRowView: NSView {
     var onHibernate: (() -> Void)?
     var onCloseChildren: (() -> Void)?
 
-    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false) {
+    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false, favicon: NSImage? = nil) {
         self.isActiveState = isActive
         super.init(frame: .zero)
         let ctx = NSMenu()
@@ -724,10 +768,30 @@ private final class TabRowView: NSView {
             return ("globe", KestrelTheme.inkMuted)
         }()
 
-        let icon = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: tab.title)!)
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
-        icon.contentTintColor = isActive && !tab.isLockdown ? KestrelTheme.accent : tint
+        let icon: NSImageView
+        if sym == "globe", let favicon {
+            icon = NSImageView(image: favicon)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+        } else {
+            icon = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: tab.title)!)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+            icon.contentTintColor = isActive && !tab.isLockdown ? KestrelTheme.accent : tint
+        }
         icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        if tab.isLoading {
+            icon.isHidden = true
+            spinner.isHidden = false
+            spinner.startAnimation(nil)
+        } else {
+            spinner.isHidden = true
+            spinner.stopAnimation(nil)
+        }
 
         let label = NSTextField(labelWithString: tab.title)
         label.font = KestrelTheme.uiFont(size: 12.5, weight: isActive ? .medium : .regular)
@@ -747,6 +811,7 @@ private final class TabRowView: NSView {
 
         addSubview(activeStripe)
         addSubview(icon)
+        addSubview(spinner)
         addSubview(label)
         addSubview(closeBtn)
 
@@ -762,6 +827,11 @@ private final class TabRowView: NSView {
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 14),
             icon.heightAnchor.constraint(equalToConstant: 14),
+
+            spinner.centerXAnchor.constraint(equalTo: icon.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 12),
+            spinner.heightAnchor.constraint(equalToConstant: 12),
 
             label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
             label.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -4),

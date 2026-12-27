@@ -46,6 +46,7 @@ final class BrowserStore {
     var themeAppearance: ThemeAppearance
     let downloadManager: DownloadManager
     let dataMaintenance: DataMaintenanceService
+    let faviconService: FaviconService
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -120,6 +121,7 @@ final class BrowserStore {
         self.themeAppearance = KestrelTheme.currentAppearance
         self.downloadManager = DownloadManager(isPrivate: isPrivate)
         self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate, mdm: mdmPolicy)
+        self.faviconService = FaviconService(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -939,6 +941,13 @@ final class BrowserStore {
         if !dirty.isEmpty {
             markDirty(dirty)
         }
+    }
+
+    func setTabLoading(id: UUID, isLoading: Bool) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        guard tabs[idx].isLoading != isLoading else { return }
+        tabs[idx].isLoading = isLoading
+        markDirty(.tabs)
     }
 
     func updateActiveTab(url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {

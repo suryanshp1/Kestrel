@@ -306,6 +306,29 @@ enum KestrelWebScripts {
     })();
     """#
 
+    /// Extracts the highest-priority raster favicon URL from the loaded document.
+    static let extractFaviconURLJS = #"""
+    (() => {
+      const links = Array.from(document.querySelectorAll('link[rel]')).filter((el) => {
+        const rel = (el.getAttribute('rel') || '').toLowerCase();
+        return rel.split(/\s+/).includes('icon') || rel === 'apple-touch-icon';
+      });
+      const scored = links.map((el) => {
+        const href = el.getAttribute('href') || '';
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        const rel = (el.getAttribute('rel') || '').toLowerCase();
+        const sizes = (el.getAttribute('sizes') || '').toLowerCase();
+        if (!href || type.includes('svg') || href.toLowerCase().endsWith('.svg')) return null;
+        let score = rel.includes('icon') ? 10 : 5;
+        if (sizes.includes('32x32') || sizes.includes('64x64')) score += 5;
+        if (type.includes('png')) score += 2;
+        try { return { url: new URL(href, location.href).href, score }; } catch (_) { return null; }
+      }).filter(Boolean).sort((a, b) => b.score - a.score);
+      if (scored.length) return scored[0].url;
+      try { return new URL('/favicon.ico', location.origin).href; } catch (_) { return ''; }
+    })();
+    """#
+
     /// Extracts visible links (deduplicated) for Obscura-style --dump links / MCP inspection.
     static let extractLinksJS = #"""
     (() => {

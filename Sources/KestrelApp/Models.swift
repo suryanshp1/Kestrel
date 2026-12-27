@@ -154,6 +154,9 @@ struct BrowserTabModel: Identifiable, Sendable {
     var lastActiveAt: Date
     var blockedCount: Int
     var scrollY: Double = 0
+    var isLoading: Bool = false
+    var isPlayingAudio: Bool = false
+    var isMuted: Bool = false
     var webMCPTools: [WebMCPTool]
 }
 

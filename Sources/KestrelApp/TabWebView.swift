@@ -169,6 +169,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func cancelPendingLoadWaiters() {
         isCurrentlyLoading = false
+        store?.setTabLoading(id: tabID, isLoading: false)
         let waiters = loadWaiters
         loadWaiters.removeAll()
         for w in waiters {
@@ -181,6 +182,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         isCurrentlyLoading = false
         hasCompletedAnyLoad = true
         lastLoadSucceeded = succeeded
+        store?.setTabLoading(id: tabID, isLoading: false)
         let waiters = loadWaiters
         loadWaiters.removeAll()
         for w in waiters {
@@ -254,7 +256,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             guard let self else { return }
             let id = self.tabID
             Task { @MainActor in
-                self.actionHandler?.tabProgressChanged(tabID: id, progress: wv.estimatedProgress)
+                let progress = wv.estimatedProgress
+                let loading = wv.isLoading && progress < 1.0 && !(wv.url?.absoluteString.hasPrefix("kestrel://") ?? false)
+                self.store?.setTabLoading(id: id, isLoading: loading)
+                self.actionHandler?.tabProgressChanged(tabID: id, progress: progress)
             }
         }
         fullscreenObservation = webView.observe(\.fullscreenState, options: [.new]) { [weak self] wv, _ in
@@ -324,6 +329,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
         isCurrentlyLoading = true
         hasCompletedAnyLoad = false
+        if !url.absoluteString.hasPrefix("kestrel://") {
+            store?.setTabLoading(id: tabID, isLoading: true)
+        }
         webView.load(URLRequest(url: url))
     }
 
@@ -484,6 +492,12 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.evaluateJavaScript("window.__kestrelUpdateDownloads && window.__kestrelUpdateDownloads(\(json));")
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let url = webView.url, !url.absoluteString.hasPrefix("kestrel://") {
+            store?.setTabLoading(id: tabID, isLoading: true)
+        }
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
         guard let currentURL = webView.url?.absoluteString,
@@ -516,12 +530,31 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let savedY = store?.tabs.first(where: { $0.id == tabID })?.scrollY, savedY > 0 {
             webView.evaluateJavaScript("window.scrollTo(0, \(Int(savedY)));")
         }
+        if let scheme = webView.url?.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let host = webView.url?.host, !host.isEmpty,
+           let pageURL = webView.url?.absoluteString,
+           let store,
+           store.faviconService.cachedIcon(forHost: host) == nil {
+            let shieldOn = store.isShieldEnabled(for: host)
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store else { return }
+                if let iconStr = try? await self.webView.evaluateJavaScript(KestrelWebScripts.extractFaviconURLJS) as? String,
+                   let iconURL = URL(string: iconStr),
+                   await store.faviconService.fetchAndCache(iconURL: iconURL, pageHost: host, pageURL: pageURL, shieldEnabled: shieldOn) != nil {
+                    store.markDirty(.tabs)
+                }
+            }
+        }
         resolveAllLoadWaiters(succeeded: true)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        if nsErr.code == NSURLErrorCancelled { return }
+        if nsErr.code == NSURLErrorCancelled {
+            if !webView.isLoading { store?.setTabLoading(id: tabID, isLoading: false) }
+            return
+        }
         let failed = (nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? webView.url?.absoluteString ?? ""
         renderErrorPage(title: "Could not load page", detail: error.localizedDescription, failedURL: failed)
         resolveAllLoadWaiters(succeeded: false)
@@ -529,7 +562,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        if nsErr.code == NSURLErrorCancelled { return }
+        if nsErr.code == NSURLErrorCancelled {
+            if !webView.isLoading { store?.setTabLoading(id: tabID, isLoading: false) }
+            return
+        }
         let failed = webView.url?.absoluteString ?? ""
         renderErrorPage(title: "Page load interrupted", detail: error.localizedDescription, failedURL: failed)
         resolveAllLoadWaiters(succeeded: false)
