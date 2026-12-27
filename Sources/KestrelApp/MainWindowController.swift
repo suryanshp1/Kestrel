@@ -756,7 +756,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             if !omnibox.isFocused {
                 omnibox.setURL(tab.urlString, isInternal: isInternal)
             }
-            let zoomHost = URL(string: tab.urlString)?.host
+            let zoomHost = hosts[tab.id]?.webView.url?.host ?? URL(string: tab.urlString)?.host
             let zoom = isInternal ? 1.0 : store.zoomLevel(forHost: zoomHost)
             omnibox.setZoomLevel(zoom, isInternal: isInternal)
             if let tabHost = hosts[tab.id], !isInternal, abs(tabHost.webView.pageZoom - zoom) >= 0.005 {
@@ -1140,7 +1140,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         guard let tab = store.activeTab,
               !tab.urlString.hasPrefix("kestrel://"),
               let wv = activeWebView() else { return }
-        let next = BrowserStore.clampedZoom(Double(wv.pageZoom + delta))
+        let rawNext = BrowserStore.clampedZoom(Double(wv.pageZoom + delta))
+        let next = abs(rawNext - 1.0) < 0.01 ? 1.0 : rawNext
         wv.pageZoom = next
         let host = wv.url?.host ?? URL(string: tab.urlString)?.host
         store.setZoomLevel(next, forHost: host)

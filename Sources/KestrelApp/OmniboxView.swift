@@ -39,6 +39,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
     private let exportBtn = NSButton()
     private let progressLayer = CALayer()
     private var currentRawURL = ""
+    private var currentZoomLabel: String?
     private var isEditing = false
 
     var onSubmit: ((String) -> Void)?
@@ -186,15 +187,32 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         zoomBtn.contentTintColor = KestrelTheme.inkMuted
         zoomBtn.layer?.backgroundColor = KestrelTheme.ground.cgColor
         zoomBtn.layer?.borderColor = KestrelTheme.hairline.cgColor
+        applyZoomButtonTitle(currentZoomLabel)
+    }
+
+    private func applyZoomButtonTitle(_ label: String?) {
+        guard let label else {
+            zoomBtn.attributedTitle = NSAttributedString(string: "")
+            return
+        }
+        zoomBtn.attributedTitle = NSAttributedString(
+            string: " \(label) ",
+            attributes: [
+                .font: KestrelTheme.monoFont(size: 10.5, weight: .medium),
+                .foregroundColor: KestrelTheme.inkMuted
+            ]
+        )
     }
 
     func setZoomLevel(_ zoom: Double, isInternal: Bool) {
         guard !isInternal, let label = Self.formattedZoomLabel(zoom) else {
+            currentZoomLabel = nil
             zoomBtn.isHidden = true
-            zoomBtn.title = ""
+            applyZoomButtonTitle(nil)
             return
         }
-        zoomBtn.title = " \(label) "
+        currentZoomLabel = label
+        applyZoomButtonTitle(label)
         zoomBtn.setAccessibilityLabel("Zoom \(label), click to reset")
         zoomBtn.isHidden = false
     }

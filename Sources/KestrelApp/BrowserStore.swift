@@ -417,10 +417,11 @@ final class BrowserStore {
     func setZoomLevel(_ zoom: Double, forHost host: String?) {
         guard let key = Self.normalizeZoomHost(host) else { return }
         let clamped = Self.clampedZoom(zoom)
-        siteZoomOrder.removeAll { $0 == key }
         if abs(clamped - 1.0) < 0.01 {
-            siteZoomLevels.removeValue(forKey: key)
+            guard siteZoomLevels.removeValue(forKey: key) != nil else { return }
+            siteZoomOrder.removeAll { $0 == key }
         } else {
+            siteZoomOrder.removeAll { $0 == key }
             siteZoomLevels[key] = clamped
             siteZoomOrder.append(key)
             while siteZoomLevels.count > Self.maxSiteZoomHosts, let oldest = siteZoomOrder.first {
