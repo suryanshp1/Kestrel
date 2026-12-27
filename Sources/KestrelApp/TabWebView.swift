@@ -246,6 +246,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private let devtoolsWorld = WKContentWorld.world(name: "kestrel-devtools")
     private var progressObservation: NSKeyValueObservation?
     private var fullscreenObservation: NSKeyValueObservation?
+    private var titleObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
     private var isCurrentlyLoading = false
     private var hasCompletedAnyLoad = false
     private var lastLoadSucceeded = false
@@ -273,11 +275,34 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         return now.timeIntervalSince(lastCrashAt) > cooldownSeconds
     }
 
+    nonisolated static func observedTitleUpdate(rawTitle: String?, currentURL: String?) -> String? {
+        guard let rawTitle, !rawTitle.isEmpty,
+              let currentURL, !currentURL.isEmpty,
+              currentURL != "about:blank",
+              !currentURL.hasPrefix("kestrel://") else {
+            return nil
+        }
+        return rawTitle
+    }
+
+    nonisolated static func observedURLUpdate(rawURL: String?) -> String? {
+        guard let rawURL, !rawURL.isEmpty,
+              rawURL != "about:blank",
+              !rawURL.hasPrefix("kestrel://") else {
+            return nil
+        }
+        return rawURL
+    }
+
     func teardown() {
         progressObservation?.invalidate()
         progressObservation = nil
         fullscreenObservation?.invalidate()
         fullscreenObservation = nil
+        titleObservation?.invalidate()
+        titleObservation = nil
+        urlObservation?.invalidate()
+        urlObservation = nil
         resetActiveMediaFrames()
         cancelPendingLoadWaiters()
         webView.stopLoading()
@@ -411,7 +436,6 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.allowsBackForwardNavigationGestures = true
         webView.wantsLayer = true
         webView.underPageBackgroundColor = KestrelTheme.ground
-        webView.setValue(false, forKey: "drawsBackground")
         if let ua = space.userAgentOverride, !ua.isEmpty {
             webView.customUserAgent = ua
         }
@@ -430,6 +454,28 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             let id = self.tabID
             Task { @MainActor in
                 self.actionHandler?.tabNativeFullscreenStateChanged(tabID: id, state: wv.fullscreenState)
+            }
+        }
+        titleObservation = webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
+            guard let self else { return }
+            let id = self.tabID
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let title = Self.observedTitleUpdate(rawTitle: wv.title, currentURL: wv.url?.absoluteString) else {
+                    return
+                }
+                self.store?.updateTab(id: id, title: title)
+            }
+        }
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
+            guard let self else { return }
+            let id = self.tabID
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let urlString = Self.observedURLUpdate(rawURL: wv.url?.absoluteString) else {
+                    return
+                }
+                self.store?.updateTab(id: id, url: urlString)
             }
         }
     }

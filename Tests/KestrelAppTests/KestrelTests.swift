@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import WebKit
 @testable import KestrelApp
 
 @Suite("Kestrel Core & UI Helpers")
@@ -75,6 +76,93 @@ struct KestrelCoreTests {
         #expect(store.tabs.first(where: { $0.id == first.id })?.title == "Updated First")
         #expect(store.activeTab?.title == "Second")
         #expect(store.activeTab?.urlString == "https://example.org")
+    }
+
+    @Test func observedTitleAndURLFilters() {
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: "Video 2 - YouTube", currentURL: "https://www.youtube.com/watch?v=abc") == "Video 2 - YouTube")
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: "", currentURL: "https://www.youtube.com/") == nil)
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: nil, currentURL: "https://www.youtube.com/") == nil)
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: "Kestrel", currentURL: "kestrel://start") == nil)
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: "Kestrel", currentURL: "kestrel://start#bookmarks") == nil)
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: "Error", currentURL: "about:blank") == nil)
+        #expect(TabWebViewHost.observedTitleUpdate(rawTitle: "Orphan", currentURL: nil) == nil)
+
+        #expect(TabWebViewHost.observedURLUpdate(rawURL: "https://www.youtube.com/watch?v=abc") == "https://www.youtube.com/watch?v=abc")
+        #expect(TabWebViewHost.observedURLUpdate(rawURL: "") == nil)
+        #expect(TabWebViewHost.observedURLUpdate(rawURL: nil) == nil)
+        #expect(TabWebViewHost.observedURLUpdate(rawURL: "about:blank") == nil)
+        #expect(TabWebViewHost.observedURLUpdate(rawURL: "kestrel://start") == nil)
+    }
+
+    @Test @MainActor func updateTabSkipsDirtyNotificationWhenUnchanged() async {
+        let store = BrowserStore(isPrivate: true)
+        let tab = store.openTab(urlString: "https://www.youtube.com/", title: "YouTube")
+        let stale = Date().addingTimeInterval(-3600)
+        if let idx = store.tabs.firstIndex(where: { $0.id == tab.id }) {
+            store.tabs[idx].lastActiveAt = stale
+        }
+        // Drain any pending dirty flag from openTab.
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        var emitted: [StoreDirtyFlags] = []
+        store.onDirty = { emitted.append($0) }
+        store.updateTab(id: tab.id, url: "https://www.youtube.com/", title: "YouTube")
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        #expect(!emitted.contains(where: { $0.contains(.tabs) }))
+        #expect(store.tabs.first(where: { $0.id == tab.id })?.lastActiveAt == stale)
+        store.shutdown()
+    }
+
+    @Test @MainActor func spaTitleAndURLUpdateViaKVO() async throws {
+        let store = BrowserStore(isPrivate: true)
+        let tab = store.openTab(urlString: "https://www.youtube.com/", title: "Initial Video")
+        let host = TabWebViewHost(tab: tab, space: store.activeSpace, store: store, actionHandler: nil)
+        defer {
+            host.teardown()
+            store.shutdown()
+        }
+
+        host.webView.loadHTMLString(
+            "<!doctype html><html><head><title>First Page - YouTube</title></head><body>ok</body></html>",
+            baseURL: URL(string: "https://www.youtube.com/")
+        )
+        let deadline1 = Date().addingTimeInterval(5)
+        while Date() < deadline1 {
+            if store.tabs.first(where: { $0.id == tab.id })?.title == "First Page - YouTube" { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(store.tabs.first(where: { $0.id == tab.id })?.title == "First Page - YouTube")
+
+        // Simulate YouTube SPA navigation via History API + document.title mutation (no didFinish).
+        _ = try await host.webView.evaluateJavaScript(
+            "history.pushState({}, '', '/watch?v=next123'); document.title = 'Second Video - YouTube';"
+        )
+        let deadline2 = Date().addingTimeInterval(5)
+        while Date() < deadline2 {
+            let current = store.tabs.first(where: { $0.id == tab.id })
+            if current?.title == "Second Video - YouTube" && current?.urlString == "https://www.youtube.com/watch?v=next123" {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let updated = store.tabs.first(where: { $0.id == tab.id })
+        #expect(updated?.title == "Second Video - YouTube")
+        #expect(updated?.urlString == "https://www.youtube.com/watch?v=next123")
+    }
+
+    @Test @MainActor func tabWebViewDrawsDefaultOpaqueBackground() {
+        let store = BrowserStore(isPrivate: true)
+        let tab = store.openTab(urlString: "https://epoch.ai/data-insights/laptop-open-models-eci-gap", title: "Epoch AI")
+        let host = TabWebViewHost(tab: tab, space: store.activeSpace, store: store, actionHandler: nil)
+        defer {
+            host.teardown()
+            store.shutdown()
+        }
+        // Pages without explicit html/body background (e.g., epoch.ai) rely on WKWebView's opaque white canvas.
+        #expect(host.webView.value(forKey: "drawsBackground") as? Bool == true)
     }
 
     @Test func toolbarTrafficLightSafeInset() {

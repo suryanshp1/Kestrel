@@ -1264,14 +1264,14 @@ final class BrowserStore {
     func updateTab(id: UUID, url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         var dirty: StoreDirtyFlags = []
-        if let url {
+        if let url, tabs[idx].urlString != url {
             tabs[idx].urlString = url
             dirty.insert(.tabs)
             if !isPrivate {
                 dataMaintenance.recordOriginVisit(urlString: url)
             }
         }
-        if let title, !title.isEmpty {
+        if let title, !title.isEmpty, tabs[idx].title != title {
             tabs[idx].title = title
             dirty.insert(.tabs)
         }
