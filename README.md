@@ -20,6 +20,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 <p>
   <a href="#quick-start">Quick Start</a> ·
   <a href="#highlights">Highlights</a> ·
+  <a href="#how-kestrel-compares">Compare</a> ·
   <a href="#connect-agents-via-mcp">MCP Setup</a> ·
   <a href="#cli-cheat-sheet">CLI</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
@@ -29,9 +30,9 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 
 <br />
 
-| Footprint | Memory (idle) | Shield Lookup | CLI Startup | OWASP ASI01–ASI10 | Telemetry |
+| Footprint | Memory SLA (idle) | Shield Lookup | CLI Startup | OWASP ASI01–ASI10 | Telemetry |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`8.2 MB` `.app` · `4.2 MB` `.dmg`** | **`~43–53 MB` RSS** | **`5.84 µs` / lookup** | **`19 ms`** | **`17/17` (`0%` exploit)** | **`0 B`** |
+| **`8.7 MB` `.app` · `4.5 MB` `.dmg`** | **`< 60 MB` footprint** | **`10.4 µs` / lookup** | **`~8–18 ms`** | **`17/17` (`0%` exploit)** | **`0 B`** |
 
 </div>
 
@@ -43,12 +44,36 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 
 | Area | What Kestrel Ships |
 | :--- | :--- |
-| **Native macOS Shell**<br />`Sources/KestrelApp` | Swift 6 / AppKit over system `WKWebView` with traffic-light-safe collapsing sidebar, precision `OmniboxView`, inline `FindBarView`, resizable `NSSplitView` (`1×` / `2×` / `4×`), Peek overlay, Space Identity editor (`${ENV_VAR}` proxy interpolation), fuzzy `CommandPalette`, live-preview Agent Activity Drawer, and **self-contained lazy zero-cost native DevTools** (Elements picker + Box Model, Console REPL, Network timing + Shield blocks, Page/Storage metadata, View Source; `isInspectable = false` with no external Safari inspector bridge). |
+| **Native macOS Shell**<br />`Sources/KestrelApp` | Swift 6 / AppKit over system `WKWebView` with traffic-light-safe collapsing sidebar, drag-and-drop tab reordering, `⌃Tab` / `⌃⇧Tab` tab cycling, **Private Windows (`⌘⇧N`)**, **HTML5 element fullscreen**, WebContent crash recovery, background tab open, native **Print (`⌘P`)**, resizable `NSSplitView` (`1×` / `2×` / `4×`), Peek overlay, Space Identity editor (`${ENV_VAR}` proxy interpolation), fuzzy `CommandPalette`, live-preview Agent Activity Drawer, and **self-contained lazy zero-cost native DevTools** (Elements picker + Box Model, Console REPL, Network timing + Shield blocks, Page/Storage metadata, View Source; `isInspectable = false` with no external Safari inspector bridge). |
+| **Everyday Browsing & Privacy**<br />`Sources/KestrelApp` | Precision `OmniboxView` with **frecency history autocomplete**, **per-site zoom persistence + zoom pill**, **bookmark star toggle**, **privacy-first favicon cache**, tab loading & media indicators (mute + pause all media), inline `FindBarView` with match counts, persistent **Bookmarks** (Netscape HTML export) & **History**, configurable search engine presets (`DuckDuckGo`, `Brave Search`, `Kagi`, `Startpage`, `Google`, or custom HTTPS template), **Site-Info TLS popover** (fail-closed cert trust + per-origin Camera/Mic/Location/Motion permissions), safe external link handling & default browser toggle, **Downloads manager**, **Data & Storage retention controls**, theme/appearance switching, and **strictly opt-in HTTPS update checks** (zero background polls). |
 | **3-Layer Adblock Shield**<br />`kestrel-core::shield` & `proxy` | `brave/adblock-rust` 0.13 compiling up to 5 `WKContentRuleList` slots (`750,000` rules max) + isolated cosmetic/scriptlet world (YouTube ad-skip, cookie auto-reject) + token-authenticated Layer-3 loopback egress DLP proxy (`127.0.0.1`, `407` auth guard). |
 | **CaMeL Security Engine**<br />`kestrel-core::camel` | Privileged/Quarantined dual-LLM boundary, taint tracking, policy profiles (`readonly`, `trusted`, `lockdown`), CometJacking URL/base64 guards, deterministic Touch ID HITL approval sheets (persuasion prose stripped), hidden macOS Keychain autofill (`autofill_login`), and `flock`-serialized SHA-256 hash-chained JSONL audit log. |
 | **Adaptive Task Router**<br />`kestrel-core::router` | Semantic AXTree serializer (`@eN` refs, ~17–120 tokens/step), GFM Markdown converter, optional Lightpanda CDP WebSocket sidecar (`kestrel-core::ws`), and automatic fallback to an isolated offscreen `WKWebView` awaiting `WKNavigationDelegate` completion. |
 | **Extensions, Importer & Vault**<br />`kestrel-core` | Upfront `manifest.json` auditor for `WKWebExtension` compatibility (top-30 curated list, explicit consent), offline importer for Arc / Chrome / Safari / Brave / Firefox / Zen / Dia (`0` outbound bytes), and AES-256-GCM zero-knowledge vault (PBKDF2-HMAC-SHA256, 600,000 rounds, v2 with v1 read compatibility). |
-| **Internal UI**<br />`Resources/web/` | Built with `Instrument Sans` (SIL OFL 1.1), warm-stone / charcoal palette, responsive across `1440` → `320px`. |
+| **Internal UI**<br />`Resources/web/` | Local `kestrel://start` hub (`#home`, `#shields`, `#bookmarks`, `#history`, `#downloads`, `#profiles`, `#data`, `#extensions`, `#import`, `#automation`) + `kestrel://webmcp-demo`, built with `Instrument Sans` (SIL OFL 1.1), warm-stone / charcoal palette, strict CSP (`connect-src 'none'`), responsive across `1440` → `320px`. |
+
+---
+
+## How Kestrel Compares
+
+Approximate macOS specs and architectural trade-offs across mainstream, privacy, and AI-native browsers (sizes are typical installed `.app` footprints on Apple Silicon and vary by release/cache state):
+
+| Feature | **Kestrel** | **Safari** | **Orion** | **Brave** | **Chrome** | **Firefox** | **Arc** | **Perplexity Comet** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Engine** | System WebKit (`WKWebView`) | System WebKit | System WebKit | Chromium (Blink) | Chromium (Blink) | Gecko | Chromium (Blink) | Chromium (Blink) |
+| **Installed `.app` size** | **`~8.7 MB`** | Bundled with macOS | `~200–250 MB` | `~250–400 MB`\* | `~400–600 MB`\* | `~500 MB` | `~200–300+ MB`\* | Chromium-class (`~300+ MB`)\* |
+| **Open Source** | Yes (Apache-2.0) | Closed (WebKit open) | Closed | Yes (MPL-2.0) | Closed (Chromium open) | Yes (MPL-2.0) | Closed | Closed |
+| **Built-in Ad & Tracker Blocking** | `adblock-rust` 0.13 + cosmetic + DLP proxy | ITP + content blockers (ext) | Native blocker | `adblock-rust` Shields | Extension-only (MV3 / uBOL) | Enhanced Tracking Protection + uBO | Basic / ext (uBO) | Built-in adblock |
+| **Telemetry** | **`0 B`** (offline by default) | Apple diagnostics (opt-in/settings) | Zero telemetry | Opt-out / privacy-preserving | High by default | Opt-out / configurable | Proprietary cloud sync | Cloud AI + diagnostics |
+| **Native Agent Transports** | **MCP** (`stdio`/HTTP), **Native CDP**, **WebDriver BiDi**, **WebMCP** | Safari WebDriver | None | None (CDP flags) | CDP (DevTools) | WebDriver BiDi / Marionette | None | Proprietary built-in assistant |
+| **Deterministic Prompt-Injection Defense** | **CaMeL** taint tracking, URL guards, stripped Touch ID HITL, `flock` SHA-256 audit | N/A | N/A | N/A | N/A | N/A | N/A | Classifier + prompt guardrails (`BrowseSafe`) |
+| **Platforms & Sync** | macOS 15.4+ `arm64` · Local-only | macOS / iOS / iPadOS · iCloud | macOS / iOS · iCloud | Cross-platform · Sync | Cross-platform · Google | Cross-platform · Mozilla | macOS / Windows / iOS · Arc Sync | Desktop · Perplexity |
+| **Extensions** | Curated `WKWebExtension` + manifest auditor | Safari Web Extensions | Chrome / Firefox / Safari | Chrome Web Store (MV3) | Chrome Web Store (MV3) | AMO (full MV2/uBO) | Chrome Web Store | Chrome Web Store |
+
+<sub>\* Bundled Chromium apps grow substantially larger over time due to in-place framework versions, profiles, and caches.</sub>
+
+> [!NOTE]
+> **Trade-offs & honest gaps:** Kestrel is intentionally **not** a drop-in replacement for everyone yet. It targets **macOS 15.4+ Apple Silicon only**, has **no cross-device cloud sync**, relies on **system WebKit** (so it lacks Chromium/Gecko rendering parity on edge web apps), and ships a **smaller audited extension surface** than Chrome, Firefox, or Orion. Use Kestrel when you want a tiny, zero-telemetry macOS browser built for local-first AI agent control and deterministic security boundaries.
 
 ---
 
@@ -84,7 +109,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 ## Quick Start
 
 ```bash
-# 1. Run Rust (67/67), Swift Testing (77/77), and isolated OWASP red-team tests
+# 1. Run Rust (67/67), Swift Testing (122/122), and isolated OWASP red-team tests
 make test
 
 # 2. Build signed app bundle (dist/Kestrel.app) and DMG (dist/Kestrel-0.1.0-arm64.dmg)
@@ -140,6 +165,7 @@ Attach Claude Code, Cursor, or Codex to Kestrel's `0600` Unix socket (`~/Library
 # Native Kestrel CDP server backed by WKWebView + mcp.sock (loopback + origin-guard, zero Chromium install)
 kestrel cdp status
 kestrel cdp serve --port 9222 [--require-token]
+# Optional env vars: KESTREL_CDP_TOKEN (>= 32 chars), KESTREL_CDP_ALLOWED_ORIGINS (comma-separated)
 # Playwright: chromium.connectOverCDP('ws://127.0.0.1:9222/devtools/browser')
 # Puppeteer:  puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:9222/devtools/browser' })
 
@@ -161,17 +187,22 @@ kestrel bidi 9222
 kestrel status                                                           # Live rule count, audit chain, telemetry_bytes
 kestrel cdp serve --port 9222                                            # Native WKWebView CDP server for Playwright/Puppeteer
 kestrel cdp status                                                       # Check live GUI socket & open CDP targets
-kestrel fetch https://example.com --dump markdown                        # Structured GFM Markdown
+kestrel fetch https://example.com --dump markdown                        # Structured GFM Markdown (--dump markdown|links|ax|text)
 kestrel fetch https://example.com --dump links                           # Extracted links JSON
 kestrel fetch http://127.0.0.1:8080 --allow-private-network --dump ax    # Local dev opt-in (SSRF blocked by default)
+kestrel pool https://example.com https://iana.org                        # Concurrent worker pool batch (up to 5 URLs)
 kestrel filters status                                                   # Inspect filter list cache (offline by default)
 kestrel filters update                                                   # Opt-in HTTPS download of EasyList/EasyPrivacy/etc.
 kestrel shield https://doubleclick.net/pixel.js https://example.com
 kestrel ext-audit '{"name":"Ext","manifest_version":3,"permissions":["debugger"]}'
+kestrel import                                                           # Detect installed browsers (offline; pass name to import)
+kestrel audit                                                            # Verify SHA-256 audit chain + read latest entries
+kestrel pipeline "Read summary" https://example.com "Title: Demo"        # Run CaMeL dual-LLM pipeline smoke test
 KESTREL_VAULT_PASS='...' kestrel vault encrypt secrets.json              # AES-256-GCM encrypted vault
 kestrel redteam                                                          # OWASP ASI01–ASI10 suite
 kestrel bench                                                            # adblock-rust lookup microbenchmark
 kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04 SHA-256 binary pin
+kestrel kill                                                             # Record global kill switch event in audit log
 ```
 
 > [!TIP]
@@ -184,12 +215,15 @@ kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04
 | Shortcut | Action | Shortcut | Action |
 | :--- | :--- | :--- | :--- |
 | `⌘T` / `⌘⇧T` | New tab / Reopen closed tab | `⌘1`–`⌘9` | Jump to tab |
+| `⌘⇧N` | New Private Window | `⌃Tab` / `⌃⇧Tab` | Next / Previous tab |
 | `⌘W` | Close tab | `⌘K` | Fuzzy Command Palette |
 | `⌘L` | Focus address bar (Omnibox) | `⌘⇧S` | Toggle Sidebar |
 | `⌘F` | Inline Find-in-Page | `⌘D` | Cycle Split View (`1×` / `2×` / `4×`) |
-| `⌘[` / `⌘]` | Back / Forward | `⌘+` / `⌘-` / `⌘0` | Zoom in / out / reset |
+| `⌘P` | Print page | `⌃⌘F` | Enter / Exit Full Screen |
+| `⌘[` / `⌘]` | Back / Forward | `⌘+` (`⌘=`) / `⌘-` / `⌘0` | Zoom in / out / reset (per-site) |
 | `⌘R` / `⌘⇧R` | Reload / Force reload | `⌘⇧A` | Toggle Agent Activity Drawer |
 | `⌘⇧[` / `⌘⇧]` | Previous / Next Space | `⌘⇧⎋` | Global Kill Switch (halt all active agent tabs & workers) |
+| `⌘⌥D` / `⌘⇧B` | Bookmark page / Show Bookmarks | `⌘Y` / `⌘⌥L` | Show History / Downloads |
 | `⌘⌥I` / `⌘⌥C` | Toggle DevTools / Element Picker | `⌘⌥J` / `⌘⌥U` | JavaScript Console / View Page Source |
 
 ---
@@ -199,8 +233,8 @@ kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
 | `cargo test --workspace` | **`67/67`** | `46` `kestrel-core` + `21` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, native CDP loopback/origin/SSRF/event-ordering/DOM-cache bounds, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
-| `make test-swift` | **`77/77`** | Swift Testing (`7` suites) on both Xcode and CLT-only macOS: native CDP bridge, fullscreen coordinator, data retention/downloads/theme, DevTools formatters, sidebar resize clamping/collapse, Network status enrichment, safe cURL stub, `toolbarTrafficLightSafeInset`, `OmniboxView`, `FuzzyMatcher`, `${ENV_VAR}` fail-closed template resolution, network/shield/console ring buffers, tab isolation, JS escaping, Rust bridge. |
-| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint (`8.2 MB` / `4.2 MB`), Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA (`5.84 µs`), OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~19 ms`), and `telemetry_bytes: 0`. |
+| `make test-swift` | **`122/122`** | Swift Testing (`8` suites) on both Xcode and CLT-only macOS: `ProductionFeaturesTests` (bookmarks, frecency history, favicons, crash recovery, per-site zoom, media tracking/mute, site-info TLS/permissions, external URL guards, search engines, tab cycling/reordering, opt-in update checker), native CDP bridge, fullscreen coordinator, data retention, downloads/theme, DevTools formatters/UI helpers, optimization regressions, and core/bridge helpers. |
+| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint (`8.7 MB` / `4.5 MB`, SLAs `< 10 MB` / `< 6 MB`), Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA (`10.44 µs` measured), OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~8–18 ms`), idle physical footprint SLA (`< 60 MB`), and `telemetry_bytes: 0`. |
 | `make verify-web` | **Pass** | Confirms `Resources/web/` renders cleanly across `1440`, `1024`, `768`, `390`, and `320px`. |
 
 > [!NOTE]
