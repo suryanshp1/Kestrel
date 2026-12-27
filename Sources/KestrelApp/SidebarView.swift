@@ -261,6 +261,8 @@ final class SidebarView: NSView {
 
     var onSelectTab: ((UUID) -> Void)?
     var onCloseTab: ((UUID) -> Void)?
+    var onToggleMute: ((UUID) -> Void)?
+    var onPauseAllMedia: ((UUID) -> Void)?
     var onNewTab: (() -> Void)?
     var onNewSpace: (() -> Void)?
     var onEditSpace: ((SpaceModel) -> Void)?
@@ -527,7 +529,7 @@ final class SidebarView: NSView {
             let host = tab.urlString.hasPrefix("kestrel://") ? "" : (URL(string: tab.urlString)?.host ?? "")
             let icon = host.isEmpty ? nil : store.faviconService.cachedIcon(forHost: host)
             if let icon { faviconByTabID[tab.id] = icon }
-            return "\(tab.id):\(tab.title):\(tab.urlString):\(tab.isPinned):\(tab.isHibernated):\(tab.isLockdown):\(tab.isAgentOwned):\(tab.isLoading):\(icon != nil):\(tab.parentTabID?.uuidString ?? "")"
+            return "\(tab.id):\(tab.title):\(tab.urlString):\(tab.isPinned):\(tab.isHibernated):\(tab.isLockdown):\(tab.isAgentOwned):\(tab.isLoading):\(tab.isPlayingAudio):\(tab.isMuted):\(icon != nil):\(tab.parentTabID?.uuidString ?? "")"
         }.joined(separator: "|")
         let sig = "\(store.activeSpaceID)|\(store.activeTabID?.uuidString ?? "")|\(spacesSig)|\(tabsSig)"
         guard sig != lastRenderSignature else { return }
@@ -592,6 +594,8 @@ final class SidebarView: NSView {
             )
             row.onSelect = { [weak self] in self?.onSelectTab?(tab.id) }
             row.onClose = { [weak self] in self?.onCloseTab?(tab.id) }
+            row.onToggleMute = { [weak self] in self?.onToggleMute?(tab.id) }
+            row.onPauseAllMedia = { [weak self] in self?.onPauseAllMedia?(tab.id) }
             row.onTogglePin = { [weak self] in self?.store.togglePin(tabID: tab.id) }
             row.onHibernate = { [weak self] in self?.store.hibernateTab(id: tab.id) }
             row.onCloseChildren = { [weak self] in self?.store.closeChildTabs(of: tab.id) }
@@ -723,10 +727,13 @@ private final class TabRowView: NSView {
     private let isActiveState: Bool
     private var isHovered = false
     private var trackingAreaRef: NSTrackingArea?
+    private let muteBtn = HoverPillButton()
     private let closeBtn = HoverPillButton()
     private let activeStripe = NSView()
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onToggleMute: (() -> Void)?
+    var onPauseAllMedia: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onHibernate: (() -> Void)?
     var onCloseChildren: (() -> Void)?
@@ -736,6 +743,8 @@ private final class TabRowView: NSView {
         super.init(frame: .zero)
         let ctx = NSMenu()
         ctx.addItem(NSMenuItem(title: tab.isPinned ? "Unpin Tab" : "Pin Tab", action: #selector(pinTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: tab.isMuted ? "Unmute Tab" : "Mute Tab", action: #selector(muteTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: "Pause All Media", action: #selector(pauseMediaTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Pause Tab to Save Memory", action: #selector(hibernateTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Close Related Tabs", action: #selector(closeChildrenTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem.separator())
@@ -799,6 +808,19 @@ private final class TabRowView: NSView {
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
 
+        let showMediaButton = tab.isPlayingAudio || tab.isMuted
+        let muteSymbol = tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        let muteLabel = tab.isMuted ? "Unmute \(tab.title)" : "Mute \(tab.title)"
+        muteBtn.image = NSImage(systemSymbolName: muteSymbol, accessibilityDescription: muteLabel)
+        muteBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        muteBtn.hoverCornerRadius = 8
+        muteBtn.contentTintColor = tab.isMuted ? KestrelTheme.inkMuted : KestrelTheme.accent
+        muteBtn.toolTip = tab.isMuted ? "Unmute tab" : "Mute tab"
+        muteBtn.target = self
+        muteBtn.action = #selector(muteTapped)
+        muteBtn.isHidden = !showMediaButton
+        muteBtn.translatesAutoresizingMaskIntoConstraints = false
+
         closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close \(tab.title)")
         closeBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         closeBtn.hoverCornerRadius = 8
@@ -813,9 +835,11 @@ private final class TabRowView: NSView {
         addSubview(icon)
         addSubview(spinner)
         addSubview(label)
+        addSubview(muteBtn)
         addSubview(closeBtn)
 
         let indent: CGFloat = tab.parentTabID == nil ? 9 : 22
+        let labelTrailingAnchor = showMediaButton ? muteBtn.leadingAnchor : closeBtn.leadingAnchor
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 30),
             activeStripe.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
@@ -834,8 +858,13 @@ private final class TabRowView: NSView {
             spinner.heightAnchor.constraint(equalToConstant: 12),
 
             label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -4),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: labelTrailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            muteBtn.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -2),
+            muteBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            muteBtn.widthAnchor.constraint(equalToConstant: 18),
+            muteBtn.heightAnchor.constraint(equalToConstant: 18),
 
             closeBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             closeBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -909,6 +938,8 @@ private final class TabRowView: NSView {
     }
 
     @objc private func closeTapped() { onClose?() }
+    @objc private func muteTapped() { onToggleMute?() }
+    @objc private func pauseMediaTapped() { onPauseAllMedia?() }
     @objc private func pinTapped() { onTogglePin?() }
     @objc private func hibernateTapped() { onHibernate?() }
     @objc private func closeChildrenTapped() { onCloseChildren?() }

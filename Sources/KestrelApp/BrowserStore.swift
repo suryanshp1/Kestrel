@@ -1029,6 +1029,31 @@ final class BrowserStore {
         markDirty(.tabs)
     }
 
+    func setTabMediaState(id: UUID, isPlaying: Bool? = nil, isMuted: Bool? = nil) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        var changed = false
+        if let isPlaying, tabs[idx].isPlayingAudio != isPlaying {
+            tabs[idx].isPlayingAudio = isPlaying
+            changed = true
+        }
+        if let isMuted, tabs[idx].isMuted != isMuted {
+            tabs[idx].isMuted = isMuted
+            changed = true
+        }
+        if changed {
+            markDirty(.tabs)
+        }
+    }
+
+    @discardableResult
+    func toggleTabMute(id: UUID) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        let next = !tabs[idx].isMuted
+        tabs[idx].isMuted = next
+        markDirty(.tabs)
+        return next
+    }
+
     func updateActiveTab(url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
         guard let id = activeTabID else { return }
         updateTab(id: id, url: url, title: title, incrementBlocked: incrementBlocked)

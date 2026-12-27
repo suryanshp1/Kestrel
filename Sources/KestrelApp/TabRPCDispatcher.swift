@@ -40,7 +40,7 @@ extension TabWebViewHost {
         // Gate privileged native RPC handlers strictly to kestrel:// main frames (blocks website/iframe escalation).
         let webPageAllowedTypes: Set<String> = [
             "consoleLog", "networkEvent", "devtoolsPickCoords", "devtoolsPickerCancelled",
-            "zapRule", "enterElementFullscreen", "exitElementFullscreen"
+            "zapRule", "enterElementFullscreen", "exitElementFullscreen", "mediaState"
         ]
         if !webPageAllowedTypes.contains(type) && !Self.isTrustedInternalMessage(message) {
             store?.recordEvent(
@@ -418,6 +418,12 @@ extension TabWebViewHost {
         case "exitElementFullscreen":
             guard message.frameInfo.isMainFrame else { return }
             actionHandler?.requestExitElementFullscreen(tabID: tabID)
+        case "mediaState":
+            guard let state = Self.parseMediaStatePayload(body) else { return }
+            let sec = message.frameInfo.securityOrigin
+            let frameKey = "\(message.frameInfo.isMainFrame):\(sec.protocol)://\(sec.host):\(sec.port):\(message.frameInfo.request.url?.path ?? "")"
+            let anyPlaying = recordMediaFrameState(key: frameKey, playing: state.playing)
+            store?.setTabMediaState(id: tabID, isPlaying: anyPlaying)
         case "networkEvent":
             guard message.frameInfo.isMainFrame,
                   let normalized = Self.normalizeNetworkEvent(body) else { return }
@@ -454,6 +460,18 @@ extension TabWebViewHost {
         default:
             break
         }
+    }
+
+    /// Strictly validates `mediaState` RPC payloads so integers/strings cannot spoof booleans.
+    nonisolated static func parseMediaStatePayload(_ body: [String: Any]) -> (playing: Bool, muted: Bool)? {
+        guard let rawPlaying = body["playing"], let rawMuted = body["muted"],
+              CFGetTypeID(rawPlaying as CFTypeRef) == CFBooleanGetTypeID(),
+              CFGetTypeID(rawMuted as CFTypeRef) == CFBooleanGetTypeID(),
+              let playing = rawPlaying as? Bool,
+              let muted = rawMuted as? Bool else {
+            return nil
+        }
+        return (playing: playing, muted: muted)
     }
 
     /// Validates and sanitizes status-only fetch/XHR events from the page before storing them.

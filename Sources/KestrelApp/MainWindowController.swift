@@ -468,6 +468,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebar.onCloseTab = { [weak self] id in
             self?.store.closeTab(id: id)
         }
+        sidebar.onToggleMute = { [weak self] id in
+            guard let self else { return }
+            let muted = self.store.toggleTabMute(id: id)
+            self.hosts[id]?.setMediaMuted(muted)
+        }
+        sidebar.onPauseAllMedia = { [weak self] id in
+            self?.hosts[id]?.pauseAllMedia()
+        }
         sidebar.onNewTab = { [weak self] in
             self?.store.openTab(urlString: "kestrel://start")
             self?.focusAddressBar()
@@ -1424,6 +1432,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if fullscreenState.owningTabID == tabID {
             requestExitElementFullscreen(tabID: tabID)
         }
+        hosts[tabID]?.resetActiveMediaFrames()
+        store.setTabMediaState(id: tabID, isPlaying: false)
     }
 
     func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState) {

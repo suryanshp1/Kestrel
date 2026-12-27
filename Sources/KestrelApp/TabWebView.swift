@@ -137,6 +137,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var lastLoadSucceeded = false
     private var lastCrashAt: Date?
     private(set) var lastFailedURL: String?
+    private var activeMediaFrameKeys: Set<String> = []
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
 
     nonisolated static func shouldAutoRetryCrash(
@@ -313,6 +314,35 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.consoleCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.networkCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.elementFullscreenBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        controller.addUserScript(WKUserScript(source: KestrelWebScripts.mediaObserverJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+    }
+
+    func setMediaMuted(_ muted: Bool) {
+        webView.evaluateJavaScript(KestrelWebScripts.setMediaMutedJS(muted))
+    }
+
+    func pauseAllMedia() {
+        webView.pauseAllMediaPlayback { [weak self] in
+            guard let self else { return }
+            self.resetActiveMediaFrames()
+            self.store?.setTabMediaState(id: self.tabID, isPlaying: false)
+        }
+    }
+
+    func recordMediaFrameState(key: String, playing: Bool) -> Bool {
+        if playing {
+            if activeMediaFrameKeys.count >= 32, !activeMediaFrameKeys.contains(key) {
+                activeMediaFrameKeys.removeFirst()
+            }
+            activeMediaFrameKeys.insert(key)
+        } else {
+            activeMediaFrameKeys.remove(key)
+        }
+        return !activeMediaFrameKeys.isEmpty
+    }
+
+    func resetActiveMediaFrames() {
+        activeMediaFrameKeys.removeAll(keepingCapacity: true)
     }
 
     func exitElementFullscreenInJS() {
@@ -597,6 +627,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
         if let savedY = store?.tabs.first(where: { $0.id == tabID })?.scrollY, savedY > 0 {
             webView.evaluateJavaScript("window.scrollTo(0, \(Int(savedY)));")
+        }
+        if store?.tabs.first(where: { $0.id == tabID })?.isMuted == true {
+            setMediaMuted(true)
         }
         if let scheme = webView.url?.scheme?.lowercased(),
            scheme == "http" || scheme == "https",

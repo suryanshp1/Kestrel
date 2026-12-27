@@ -545,4 +545,96 @@ struct ProductionFeaturesTests {
         #expect(OmniboxView.formattedZoomLabel(0.2) == "50%")
         #expect(OmniboxView.formattedZoomLabel(5.0) == "300%")
     }
+
+    @MainActor
+    @Test func tabMediaStateTransitionsAndNoOpSuppression() async {
+        let store = BrowserStore(isPrivate: true)
+        guard let tabID = store.activeTabID else {
+            Issue.record("Expected active tab")
+            return
+        }
+
+        // Initial defaults.
+        #expect(store.activeTab?.isPlayingAudio == false)
+        #expect(store.activeTab?.isMuted == false)
+
+        func flushMain() async {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        // Let init-time compileContentRuleLists() dirty notification drain before counting.
+        await flushMain()
+
+        // Flip playing -> true marks dirty once; repeating same value does not mark dirty.
+        var dirtyCalls = 0
+        store.onDirty = { flags in
+            if flags.contains(.tabs) { dirtyCalls += 1 }
+        }
+
+        store.setTabMediaState(id: tabID, isPlaying: true)
+        #expect(store.activeTab?.isPlayingAudio == true)
+        #expect(store.activeTab?.isMuted == false)
+        await flushMain()
+        #expect(dirtyCalls == 1)
+
+        // Repeating identical values must suppress dirty notification.
+        store.setTabMediaState(id: tabID, isPlaying: true, isMuted: false)
+        await flushMain()
+        #expect(dirtyCalls == 1)
+
+        // Toggle mute flips and returns new state.
+        let muted1 = store.toggleTabMute(id: tabID)
+        #expect(muted1 == true)
+        #expect(store.activeTab?.isMuted == true)
+        await flushMain()
+        #expect(dirtyCalls == 2)
+
+        // Resetting playing on navigation keeps muted intact.
+        store.setTabMediaState(id: tabID, isPlaying: false)
+        #expect(store.activeTab?.isPlayingAudio == false)
+        #expect(store.activeTab?.isMuted == true)
+        await flushMain()
+        #expect(dirtyCalls == 3)
+
+        // Unmute returns false.
+        let muted2 = store.toggleTabMute(id: tabID)
+        #expect(muted2 == false)
+        #expect(store.activeTab?.isMuted == false)
+        await flushMain()
+        #expect(dirtyCalls == 4)
+
+        // Unknown tab ID is a safe no-op.
+        let unknown = UUID()
+        store.setTabMediaState(id: unknown, isPlaying: true, isMuted: true)
+        #expect(store.toggleTabMute(id: unknown) == false)
+        await flushMain()
+        #expect(dirtyCalls == 4)
+        store.shutdown()
+    }
+
+    @Test func mediaScriptsSanityAndStrictBoolValidation() {
+        let observer = KestrelWebScripts.mediaObserverJS
+        #expect(observer.contains("mediaState"))
+        #expect(observer.contains("kestrel:"))
+        #expect(observer.contains("volumechange"))
+        #expect(observer.contains("MutationObserver") || observer.contains("playing"))
+
+        let muteJS = KestrelWebScripts.setMediaMutedJS(true)
+        #expect(muteJS.contains("__kestrelMuted = true"))
+        #expect(muteJS.contains("__kestrelWasMuted"))
+        #expect(muteJS.contains("MutationObserver"))
+        #expect(muteJS.contains("audio, video"))
+
+        let unmuteJS = KestrelWebScripts.setMediaMutedJS(false)
+        #expect(unmuteJS.contains("__kestrelMuted = false"))
+        #expect(unmuteJS.contains("__kestrelWasMuted === '1'"))
+        #expect(unmuteJS.contains("disconnect"))
+
+        #expect(TabWebViewHost.parseMediaStatePayload(["playing": true, "muted": false])?.playing == true)
+        #expect(TabWebViewHost.parseMediaStatePayload(["playing": true, "muted": false])?.muted == false)
+        #expect(TabWebViewHost.parseMediaStatePayload(["playing": 1, "muted": 0]) == nil)
+        #expect(TabWebViewHost.parseMediaStatePayload(["playing": "true", "muted": false]) == nil)
+        #expect(TabWebViewHost.parseMediaStatePayload(["playing": true]) == nil)
+    }
 }

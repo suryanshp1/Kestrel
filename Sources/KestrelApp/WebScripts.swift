@@ -453,6 +453,137 @@ enum KestrelWebScripts {
     })();
     """#
 
+    /// Public-API HTML5 media playback observer forwarding throttled state to the tab row indicator.
+    /// Runs in all frames (skips `kestrel:` internal pages) and checks `paused === false && !ended`.
+    static let mediaObserverJS = #"""
+    (() => {
+      'use strict';
+      if (location.protocol === 'kestrel:' || window.__kestrelMediaObserverInstalled) return;
+      window.__kestrelMediaObserverInstalled = true;
+
+      let timer = null;
+      let lastKey = '';
+      const isMedia = (el) => el && (el.tagName === 'AUDIO' || el.tagName === 'VIDEO');
+
+      const snapshot = () => {
+        const forceMuted = window.__kestrelMuted === true;
+        const nodes = document.querySelectorAll('audio, video');
+        let playing = false;
+        let activeCount = 0;
+        let mutedCount = 0;
+        for (const el of nodes) {
+          if (el.paused === false && !el.ended) {
+            const isElMuted = el.muted || el.volume === 0;
+            activeCount += 1;
+            if (isElMuted) mutedCount += 1;
+            if (forceMuted || !isElMuted) {
+              playing = true;
+            }
+          }
+        }
+        const muted = forceMuted || (activeCount > 0 && mutedCount === activeCount);
+        return { playing, muted };
+      };
+
+      const emit = () => {
+        timer = null;
+        try {
+          const st = snapshot();
+          const key = (st.playing ? '1' : '0') + ':' + (st.muted ? '1' : '0');
+          if (key === lastKey) return;
+          lastKey = key;
+          window.webkit?.messageHandlers?.kestrel?.postMessage({
+            type: 'mediaState',
+            playing: st.playing,
+            muted: st.muted
+          });
+        } catch (_) {}
+      };
+
+      const scheduleEmit = () => {
+        if (timer !== null) return;
+        timer = setTimeout(emit, 120);
+      };
+
+      ['play', 'playing', 'pause', 'ended', 'volumechange'].forEach((evt) => {
+        document.addEventListener(evt, (e) => {
+          if (isMedia(e.target)) scheduleEmit();
+        }, true);
+      });
+      window.addEventListener('pagehide', () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (lastKey.startsWith('1:')) {
+          lastKey = '0:0';
+          try {
+            window.webkit?.messageHandlers?.kestrel?.postMessage({
+              type: 'mediaState',
+              playing: false,
+              muted: window.__kestrelMuted === true
+            });
+          } catch (_) {}
+        }
+      });
+    })();
+    """#
+
+    /// Best-effort public-API HTML5 mute helper. Saves prior muted state in `dataset.__kestrelWasMuted`
+    /// and watches newly inserted `<audio>`/`<video>` elements via `MutationObserver` while muted.
+    static func setMediaMutedJS(_ muted: Bool) -> String {
+        if muted {
+            return #"""
+            (() => {
+              'use strict';
+              window.__kestrelMuted = true;
+              const applyMute = (el) => {
+                if (!el || (el.tagName !== 'AUDIO' && el.tagName !== 'VIDEO')) return;
+                if (el.dataset.__kestrelWasMuted === undefined) {
+                  el.dataset.__kestrelWasMuted = el.muted ? '1' : '0';
+                }
+                el.muted = true;
+              };
+              document.querySelectorAll('audio, video').forEach(applyMute);
+              if (!window.__kestrelMuteObserver && typeof MutationObserver === 'function') {
+                const obs = new MutationObserver((mutations) => {
+                  if (window.__kestrelMuted !== true) return;
+                  for (const m of mutations) {
+                    for (const node of m.addedNodes) {
+                      if (!node || node.nodeType !== 1) continue;
+                      if (node.tagName === 'AUDIO' || node.tagName === 'VIDEO') {
+                        applyMute(node);
+                      } else if (typeof node.querySelectorAll === 'function') {
+                        node.querySelectorAll('audio, video').forEach(applyMute);
+                      }
+                    }
+                  }
+                });
+                const root = document.documentElement || document;
+                if (root) obs.observe(root, { childList: true, subtree: true });
+                window.__kestrelMuteObserver = obs;
+              }
+            })();
+            """#
+        }
+        return #"""
+        (() => {
+          'use strict';
+          window.__kestrelMuted = false;
+          if (window.__kestrelMuteObserver) {
+            try { window.__kestrelMuteObserver.disconnect(); } catch (_) {}
+            window.__kestrelMuteObserver = null;
+          }
+          document.querySelectorAll('audio, video').forEach((el) => {
+            if (el.dataset.__kestrelWasMuted !== undefined) {
+              el.muted = (el.dataset.__kestrelWasMuted === '1');
+              delete el.dataset.__kestrelWasMuted;
+            }
+          });
+        })();
+        """#
+    }
+
     static func jsonLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let arr = String(data: data, encoding: .utf8) else {
