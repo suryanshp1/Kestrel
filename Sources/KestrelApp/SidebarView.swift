@@ -239,6 +239,15 @@ final class SidebarResizeHandleView: NSView {
 /// SF Symbol status glyphs, hover-reveal close buttons, middle-click close, and calm two-item footer.
 @MainActor
 final class SidebarView: NSView {
+    static let tabDragPasteboardType = NSPasteboard.PasteboardType("dev.kestrel.browser.tab-id")
+
+    nonisolated static func resolvedDropDestination(dropSlot: Int, sourceIndex: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        let clampedSlot = max(0, min(count, dropSlot))
+        let adjusted = clampedSlot > sourceIndex ? clampedSlot - 1 : clampedSlot
+        return max(0, min(count - 1, adjusted))
+    }
+
     private let store: BrowserStore
     private let tabCountLabel = NSTextField(labelWithString: "")
     private let profilePopup = NSPopUpButton()
@@ -254,6 +263,7 @@ final class SidebarView: NSView {
     private var scrollLeadingConstraint: NSLayoutConstraint!
     private var scrollTrailingConstraint: NSLayoutConstraint!
     private let tabsStack = NSStackView()
+    private let tabsDropContainer = TabListDropContainerView()
     private let shieldFooterBtn = NSButton()
     private var lastRenderSignature = ""
     private var profileSpaceIDs: [UUID] = []
@@ -261,6 +271,7 @@ final class SidebarView: NSView {
 
     var onSelectTab: ((UUID) -> Void)?
     var onCloseTab: ((UUID) -> Void)?
+    var onMoveTab: ((UUID, Int) -> Void)?
     var onToggleMute: ((UUID) -> Void)?
     var onPauseAllMedia: ((UUID) -> Void)?
     var onNewTab: (() -> Void)?
@@ -277,13 +288,18 @@ final class SidebarView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
+    func refreshTheme() {
         layer?.backgroundColor = KestrelTheme.sidebar.cgColor
         privateBadge.layer?.backgroundColor = KestrelTheme.surface.cgColor
         privateBadge.layer?.borderColor = KestrelTheme.hairline.cgColor
+        tabsDropContainer.refreshTheme()
         lastRenderSignature = ""
         reload()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
     }
 
     private func buildUI() {
@@ -383,22 +399,30 @@ final class SidebarView: NSView {
         tabsStack.spacing = 2
         tabsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let docView = FlippedView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        docView.addSubview(tabsStack)
+        tabsDropContainer.translatesAutoresizingMaskIntoConstraints = false
+        tabsDropContainer.attach(tabsStack: tabsStack)
+        tabsDropContainer.activeTabIDsProvider = { [weak self] in
+            self?.store.tabsInActiveSpace.map(\.id) ?? []
+        }
+        tabsDropContainer.onMoveTab = { [weak self] id, destIdx in
+            self?.onMoveTab?(id, destIdx)
+        }
+        tabsDropContainer.addSubview(tabsStack)
+        tabsDropContainer.bringDropIndicatorToFront()
         NSLayoutConstraint.activate([
-            tabsStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: 4),
-            tabsStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            tabsStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-            tabsStack.bottomAnchor.constraint(lessThanOrEqualTo: docView.bottomAnchor),
+            tabsStack.topAnchor.constraint(equalTo: tabsDropContainer.topAnchor, constant: 4),
+            tabsStack.leadingAnchor.constraint(equalTo: tabsDropContainer.leadingAnchor),
+            tabsStack.trailingAnchor.constraint(equalTo: tabsDropContainer.trailingAnchor),
+            tabsStack.bottomAnchor.constraint(lessThanOrEqualTo: tabsDropContainer.bottomAnchor, constant: -4),
         ])
 
         let scroll = NSScrollView()
-        scroll.documentView = docView
+        scroll.documentView = tabsDropContainer
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        docView.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        tabsDropContainer.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        tabsDropContainer.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor).isActive = true
 
         let footerDivider = NSBox()
         footerDivider.boxType = .separator
@@ -644,7 +668,149 @@ final class SidebarView: NSView {
     @objc private func openSettings() { onOpenDashboard?("kestrel://start#profiles") }
 }
 
-private final class FlippedView: NSView { override var isFlipped: Bool { true } }
+private final class TabListDropContainerView: NSView {
+    override var isFlipped: Bool { true }
+
+    private weak var tabsStack: NSStackView?
+    private let dropIndicator = NSView()
+    var activeTabIDsProvider: (() -> [UUID])?
+    var onMoveTab: ((UUID, Int) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        dropIndicator.wantsLayer = true
+        dropIndicator.layer?.backgroundColor = KestrelTheme.accent.cgColor
+        dropIndicator.layer?.cornerRadius = 1
+        dropIndicator.isHidden = true
+        addSubview(dropIndicator)
+        registerForDraggedTypes([SidebarView.tabDragPasteboardType])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func attach(tabsStack: NSStackView) {
+        self.tabsStack = tabsStack
+    }
+
+    func bringDropIndicatorToFront() {
+        addSubview(dropIndicator, positioned: .above, relativeTo: nil)
+    }
+
+    func refreshTheme() {
+        dropIndicator.layer?.backgroundColor = KestrelTheme.accent.cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    private func draggedActiveTabID(from sender: NSDraggingInfo) -> UUID? {
+        guard let raw = sender.draggingPasteboard.string(forType: SidebarView.tabDragPasteboardType),
+              let uuid = UUID(uuidString: raw),
+              let activeIDs = activeTabIDsProvider?(),
+              activeIDs.contains(uuid) else {
+            return nil
+        }
+        return uuid
+    }
+
+    private func computeDropSlot(for sender: NSDraggingInfo) -> Int {
+        guard let tabsStack else { return 0 }
+        let rows = tabsStack.arrangedSubviews
+        guard !rows.isEmpty else { return 0 }
+        let point = tabsStack.convert(sender.draggingLocation, from: nil)
+        for (idx, row) in rows.enumerated() where point.y < row.frame.midY {
+            return idx
+        }
+        return rows.count
+    }
+
+    private func showIndicator(atDropSlot slot: Int) {
+        guard let tabsStack else {
+            dropIndicator.isHidden = true
+            return
+        }
+        let rows = tabsStack.arrangedSubviews
+        guard !rows.isEmpty else {
+            dropIndicator.isHidden = true
+            return
+        }
+        let indicatorYInStack: CGFloat
+        if slot <= 0 {
+            indicatorYInStack = max(0, rows[0].frame.minY - 1)
+        } else if slot >= rows.count {
+            indicatorYInStack = rows[rows.count - 1].frame.maxY + 1
+        } else {
+            let prevMax = rows[slot - 1].frame.maxY
+            let nextMin = rows[slot].frame.minY
+            indicatorYInStack = ((prevMax + nextMin) * 0.5).rounded()
+        }
+        let yInSelf = tabsStack.convert(NSPoint(x: 0, y: indicatorYInStack), to: self).y - 1
+        let horizontalInset: CGFloat = 4
+        dropIndicator.frame = NSRect(
+            x: horizontalInset,
+            y: max(0, min(bounds.height - 2, yInSelf)),
+            width: max(0, bounds.width - horizontalInset * 2),
+            height: 2
+        )
+        bringDropIndicatorToFront()
+        dropIndicator.isHidden = false
+    }
+
+    private func hideIndicator() {
+        dropIndicator.isHidden = true
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard draggedActiveTabID(from: sender) != nil else {
+            hideIndicator()
+            return []
+        }
+        showIndicator(atDropSlot: computeDropSlot(for: sender))
+        return .move
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard draggedActiveTabID(from: sender) != nil else {
+            hideIndicator()
+            return []
+        }
+        showIndicator(atDropSlot: computeDropSlot(for: sender))
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        hideIndicator()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        hideIndicator()
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        hideIndicator()
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { hideIndicator() }
+        guard let uuid = draggedActiveTabID(from: sender),
+              let activeIDs = activeTabIDsProvider?(),
+              let sourceIdx = activeIDs.firstIndex(of: uuid) else {
+            return false
+        }
+        let dropSlot = computeDropSlot(for: sender)
+        let destinationIdx = SidebarView.resolvedDropDestination(
+            dropSlot: dropSlot,
+            sourceIndex: sourceIdx,
+            count: activeIDs.count
+        )
+        if destinationIdx != sourceIdx {
+            onMoveTab?(uuid, destinationIdx)
+        }
+        return true
+    }
+}
 
 private final class PinTileButton: NSView {
     private let isActiveState: Bool
@@ -730,10 +896,15 @@ private final class PinTileButton: NSView {
     }
 }
 
-private final class TabRowView: NSView {
+private final class TabRowView: NSView, NSDraggingSource {
+    private static let dragThreshold: CGFloat = 4.0
+
+    private let tabID: UUID
     private let isActiveState: Bool
     private var isHovered = false
     private var trackingAreaRef: NSTrackingArea?
+    private var mouseDownPoint: NSPoint?
+    private var didStartDrag = false
     private let muteBtn = HoverPillButton()
     private let closeBtn = HoverPillButton()
     private let activeStripe = NSView()
@@ -756,6 +927,7 @@ private final class TabRowView: NSView {
         canCloseOthers: Bool = true,
         canCloseBelow: Bool = true
     ) {
+        self.tabID = tab.id
         self.isActiveState = isActive
         super.init(frame: .zero)
         let ctx = NSMenu()
@@ -912,8 +1084,52 @@ private final class TabRowView: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true; updateColors(animated: true) }
     override func mouseExited(with event: NSEvent) { isHovered = false; updateColors(animated: true) }
+    override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if let hit = hitTest(local), hit === closeBtn || hit === muteBtn {
+            super.mouseDown(with: event)
+            return
+        }
+        mouseDownPoint = local
+        didStartDrag = false
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = mouseDownPoint, !didStartDrag else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        let distance = hypot(current.x - start.x, current.y - start.y)
+        guard distance >= Self.dragThreshold else { return }
+
+        let pasteboardItem = NSPasteboardItem()
+        pasteboardItem.setString(tabID.uuidString, forType: SidebarView.tabDragPasteboardType)
+        let dragItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
+        if let rep = bitmapImageRepForCachingDisplay(in: bounds) {
+            cacheDisplay(in: bounds, to: rep)
+            let snapshot = NSImage(size: bounds.size)
+            snapshot.addRepresentation(rep)
+            dragItem.setDraggingFrame(bounds, contents: snapshot)
+        } else {
+            dragItem.setDraggingFrame(bounds, contents: nil)
+        }
+
+        didStartDrag = true
+        isHovered = false
+        updateColors(animated: false)
+        beginDraggingSession(with: [dragItem], event: event, source: self)
+    }
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onSelect?() }
+        let shouldSelect = mouseDownPoint != nil && !didStartDrag
+        mouseDownPoint = nil
+        didStartDrag = false
+        if shouldSelect, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onSelect?()
+        }
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        mouseDownPoint = nil
+        didStartDrag = false
     }
     override func otherMouseUp(with event: NSEvent) {
         if event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil)) {

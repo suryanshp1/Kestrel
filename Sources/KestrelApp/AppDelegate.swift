@@ -118,12 +118,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    nonisolated static func tabCycleDelta(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags) -> Int? {
+        guard keyCode == 48 else { return nil }
+        let mods = modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.control),
+              !mods.contains(.command),
+              !mods.contains(.option) else { return nil }
+        return mods.contains(.shift) ? -1 : 1
+    }
+
     private var store: BrowserStore!
     private var agentEngine: AgentEngine!
     private var mainWindow: MainWindowController!
     private var privateWindows: [MainWindowController] = []
     private var pendingOpenURLs: [URL] = []
     private var statusItem: NSStatusItem?
+    private var keyEventMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let t0 = DispatchTime.now()
@@ -137,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agentEngine.attach(windowController: mainWindow)
         setupMenuBar()
         setupStatusBarIndicator()
+        installKeyEventMonitor()
         agentEngine.onActiveTaskCountChanged = { [weak self] count in
             self?.updateStatusBarIndicator(activeCount: count)
             self?.mainWindow.refreshAll()
@@ -212,6 +223,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = keyEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyEventMonitor = nil
+        }
         for pw in privateWindows { pw.store.shutdown() }
         privateWindows.removeAll()
         store.shutdown()
@@ -431,12 +446,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private var targetWindow: MainWindowController {
-        if let key = NSApp.keyWindow,
-           let match = privateWindows.first(where: { $0.window === key }) {
-            return match
+    private func installKeyEventMonitor() {
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handleTabCycleKeyDown(event)
         }
-        return mainWindow
+    }
+
+    private func handleTabCycleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard let delta = Self.tabCycleDelta(keyCode: event.keyCode, modifierFlags: event.modifierFlags) else {
+            return event
+        }
+        guard let keyWindow = NSApp.keyWindow,
+              event.window === keyWindow,
+              let controller = windowController(for: keyWindow) else {
+            return event
+        }
+        controller.store.cycleTab(delta: delta)
+        return nil
+    }
+
+    private func windowController(for window: NSWindow?) -> MainWindowController? {
+        guard let window else { return nil }
+        if mainWindow?.window === window { return mainWindow }
+        return privateWindows.first(where: { $0.window === window })
+    }
+
+    private var targetWindow: MainWindowController {
+        windowController(for: NSApp.keyWindow) ?? mainWindow
     }
 
     @objc private func showMain() { mainWindow.showWindow(nil); NSApp.activate(ignoringOtherApps: true) }

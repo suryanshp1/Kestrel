@@ -473,6 +473,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebar.onCloseTab = { [weak self] id in
             self?.store.closeTab(id: id)
         }
+        sidebar.onMoveTab = { [weak self] id, destIdx in
+            self?.store.moveTab(id: id, toIndexInActiveSpace: destIdx)
+        }
         sidebar.onToggleMute = { [weak self] id in
             guard let self else { return }
             let muted = self.store.toggleTabMute(id: id)
@@ -581,7 +584,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     func applyThemeUpdate() {
         refreshAppearance()
-        sidebar.reload()
+        sidebar.refreshTheme()
         sidebarResizeHandle.refreshTheme()
         findBar.refreshTheme()
         suggestionsController.refreshTheme()

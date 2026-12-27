@@ -622,6 +622,40 @@ final class BrowserStore {
         scheduleSave(); onChange?()
     }
 
+    func moveTab(id: UUID, toIndexInActiveSpace destinationIndex: Int) {
+        let spaceIndices = tabs.indices.filter { tabs[$0].spaceID == activeSpaceID }
+        guard spaceIndices.count > 1 else { return }
+        var spaceTabs = spaceIndices.map { tabs[$0] }
+        guard let sourceIdx = spaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = max(0, min(spaceTabs.count - 1, destinationIndex))
+        guard clamped != sourceIdx else { return }
+        let moved = spaceTabs.remove(at: sourceIdx)
+        spaceTabs.insert(moved, at: clamped)
+        for (slot, globalIdx) in spaceIndices.enumerated() {
+            tabs[globalIdx] = spaceTabs[slot]
+        }
+        scheduleSave()
+        markDirty(.tabs)
+    }
+
+    func cycleTab(delta: Int) {
+        let list = tabsInActiveSpace
+        guard list.count > 1 else { return }
+        guard let currentID = activeTabID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            activeTabID = list[0].id
+            scheduleSave()
+            markDirty(.tabs)
+            return
+        }
+        let step = delta % list.count
+        let nextIdx = (idx + step + list.count) % list.count
+        guard list[nextIdx].id != currentID else { return }
+        activeTabID = list[nextIdx].id
+        scheduleSave()
+        markDirty(.tabs)
+    }
+
     var shouldShowOnboardingOnLaunch: Bool {
         !isPrivate && !hasCompletedOnboarding
     }

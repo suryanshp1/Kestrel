@@ -1221,4 +1221,190 @@ struct ProductionFeaturesTests {
         let futureDecoded = try JSONDecoder().decode(SearchEngineConfig.self, from: futureJSON)
         #expect(futureDecoded == SearchEngineConfig(preset: .duckduckgo, customTemplate: ""))
     }
+
+    @MainActor
+    private static func waitForInitialCompile(_ store: BrowserStore) async {
+        // Wait for BrowserStore's init-time compileContentRuleLists() to emit its `.all` dirty batch
+        // so subsequent dirty-flag assertions never race the background rule loader.
+        let deadline = Date().addingTimeInterval(2.0)
+        var sawAll = false
+        let prev = store.onDirty
+        store.onDirty = { flags in
+            if flags == .all { sawAll = true }
+            prev?(flags)
+        }
+        while !sawAll && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        // Drain any remaining main-queue turn.
+        await Task.yield()
+        store.onDirty = prev
+    }
+
+    @MainActor
+    @Test func moveTabReordersWithinActiveSpacePreservesOthersAndClamps() async {
+        let store = BrowserStore(isPrivate: true)
+        await Self.waitForInitialCompile(store)
+        let spaceA = store.activeSpaceID
+        let t0 = store.activeTab!
+        store.updateTab(id: t0.id, url: "https://zero.example", title: "Zero")
+        let t1 = store.openTab(urlString: "https://one.example", title: "One")
+        let t2 = store.openTab(urlString: "https://two.example", title: "Two")
+
+        // Create a second space with two tabs to verify cross-space isolation & relative order.
+        store.createSpace(name: "Other", ephemeral: true)
+        let spaceB = store.activeSpaceID
+        let b0 = store.tabs.first(where: { $0.spaceID == spaceB })!
+        let b1 = store.openTab(urlString: "https://other.example", title: "Other")
+        store.switchSpace(id: spaceA)
+
+        // Interleave a third tab in spaceA after spaceB's tabs so global indices are non-contiguous.
+        let t3 = store.openTab(urlString: "https://three.example", title: "Three")
+        #expect(store.tabsInActiveSpace.map(\.id) == [t0.id, t1.id, t2.id, t3.id])
+        let spaceBGlobalBefore = store.tabs.enumerated().filter { $0.element.spaceID == spaceB }.map { ($0.offset, $0.element.id) }
+
+        func flushMain() async {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await flushMain()
+
+        var tabDirtyCount = 0
+        store.onDirty = { flags in
+            if flags.contains(.tabs) { tabDirtyCount += 1 }
+        }
+
+        // Move down: t0 (0) -> 2 => [t1, t2, t0, t3]
+        store.moveTab(id: t0.id, toIndexInActiveSpace: 2)
+        #expect(store.tabsInActiveSpace.map(\.id) == [t1.id, t2.id, t0.id, t3.id])
+        await flushMain()
+        #expect(tabDirtyCount == 1)
+
+        // Move up: t3 (3) -> 1 => [t1, t3, t2, t0]
+        store.moveTab(id: t3.id, toIndexInActiveSpace: 1)
+        #expect(store.tabsInActiveSpace.map(\.id) == [t1.id, t3.id, t2.id, t0.id])
+        await flushMain()
+        #expect(tabDirtyCount == 2)
+
+        // Clamp high out-of-bounds: t1 (0) -> 99 => [t3, t2, t0, t1]
+        store.moveTab(id: t1.id, toIndexInActiveSpace: 99)
+        #expect(store.tabsInActiveSpace.map(\.id) == [t3.id, t2.id, t0.id, t1.id])
+        await flushMain()
+        #expect(tabDirtyCount == 3)
+
+        // Clamp low out-of-bounds: t1 (3) -> -5 => [t1, t3, t2, t0]
+        store.moveTab(id: t1.id, toIndexInActiveSpace: -5)
+        #expect(store.tabsInActiveSpace.map(\.id) == [t1.id, t3.id, t2.id, t0.id])
+        await flushMain()
+        #expect(tabDirtyCount == 4)
+
+        // No-op when destination equals current index.
+        store.moveTab(id: t3.id, toIndexInActiveSpace: 1)
+        #expect(store.tabsInActiveSpace.map(\.id) == [t1.id, t3.id, t2.id, t0.id])
+        await flushMain()
+        #expect(tabDirtyCount == 4)
+
+        // No-op on unknown ID and on a tab belonging to another Space.
+        store.moveTab(id: UUID(), toIndexInActiveSpace: 0)
+        store.moveTab(id: b0.id, toIndexInActiveSpace: 0)
+        #expect(store.tabsInActiveSpace.map(\.id) == [t1.id, t3.id, t2.id, t0.id])
+        await flushMain()
+        #expect(tabDirtyCount == 4)
+
+        // Other Space's tabs retain exact global slots and relative order.
+        let spaceBGlobalAfter = store.tabs.enumerated().filter { $0.element.spaceID == spaceB }.map { ($0.offset, $0.element.id) }
+        #expect(spaceBGlobalAfter.map(\.0) == spaceBGlobalBefore.map(\.0))
+        #expect(spaceBGlobalAfter.map(\.1) == [b0.id, b1.id])
+        store.shutdown()
+    }
+
+    @MainActor
+    @Test func cycleTabWrapsForwardBackwardAndNoOpsOnSingleTab() async {
+        let store = BrowserStore(isPrivate: true)
+        await Self.waitForInitialCompile(store)
+        let t0 = store.activeTab!
+
+        func flushMain() async {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await flushMain()
+
+        var tabDirtyCount = 0
+        store.onDirty = { flags in
+            if flags.contains(.tabs) { tabDirtyCount += 1 }
+        }
+
+        // Single tab is a no-op.
+        store.cycleTab(delta: 1)
+        store.cycleTab(delta: -1)
+        #expect(store.activeTabID == t0.id)
+        await flushMain()
+        #expect(tabDirtyCount == 0)
+
+        let t1 = store.openTab(urlString: "https://one.example", title: "One")
+        let t2 = store.openTab(urlString: "https://two.example", title: "Two")
+        // Add a tab in another space to verify cycling stays inside activeSpace.
+        let spaceA = store.activeSpaceID
+        store.createSpace(name: "Other", ephemeral: true)
+        _ = store.openTab(urlString: "https://other.example", title: "Other")
+        store.switchSpace(id: spaceA)
+        store.activeTabID = t0.id
+        await flushMain()
+        tabDirtyCount = 0
+
+        // Forward step & wrap: t0 -> t1 -> t2 -> t0
+        store.cycleTab(delta: 1)
+        #expect(store.activeTabID == t1.id)
+        store.cycleTab(delta: 1)
+        #expect(store.activeTabID == t2.id)
+        store.cycleTab(delta: 1)
+        #expect(store.activeTabID == t0.id)
+
+        // Backward wrap & step: t0 -> t2 -> t1
+        store.cycleTab(delta: -1)
+        #expect(store.activeTabID == t2.id)
+        store.cycleTab(delta: -1)
+        #expect(store.activeTabID == t1.id)
+
+        // Large negative delta safely wraps without negative index crash.
+        store.cycleTab(delta: -7) // (1 - 7) mod 3 = 0 -> t0
+        #expect(store.activeTabID == t0.id)
+
+        // Full-cycle delta is a no-op (activeTabID unchanged).
+        await flushMain()
+        let beforeNoOp = tabDirtyCount
+        store.cycleTab(delta: 0)
+        store.cycleTab(delta: 3)
+        store.cycleTab(delta: -3)
+        #expect(store.activeTabID == t0.id)
+        await flushMain()
+        #expect(tabDirtyCount == beforeNoOp)
+        store.shutdown()
+    }
+
+    @Test func tabCycleKeyShortcutDetection() {
+        #expect(AppDelegate.tabCycleDelta(keyCode: 48, modifierFlags: [.control]) == 1)
+        #expect(AppDelegate.tabCycleDelta(keyCode: 48, modifierFlags: [.control, .shift]) == -1)
+        #expect(AppDelegate.tabCycleDelta(keyCode: 48, modifierFlags: []) == nil)
+        #expect(AppDelegate.tabCycleDelta(keyCode: 48, modifierFlags: [.shift]) == nil)
+        #expect(AppDelegate.tabCycleDelta(keyCode: 48, modifierFlags: [.control, .command]) == nil)
+        #expect(AppDelegate.tabCycleDelta(keyCode: 48, modifierFlags: [.control, .option]) == nil)
+        #expect(AppDelegate.tabCycleDelta(keyCode: 49, modifierFlags: [.control]) == nil)
+    }
+
+    @Test func sidebarDropDestinationMapsInsertionGaps() {
+        // [A, B, C] (count = 3, gaps = 0..3)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 0, sourceIndex: 0, count: 3) == 0)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 1, sourceIndex: 0, count: 3) == 0)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 2, sourceIndex: 0, count: 3) == 1)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 3, sourceIndex: 0, count: 3) == 2)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 0, sourceIndex: 2, count: 3) == 0)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 1, sourceIndex: 2, count: 3) == 1)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 2, sourceIndex: 2, count: 3) == 2)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 3, sourceIndex: 2, count: 3) == 2)
+        // Clamping out-of-bounds dropSlot
+        #expect(SidebarView.resolvedDropDestination(dropSlot: -3, sourceIndex: 2, count: 3) == 0)
+        #expect(SidebarView.resolvedDropDestination(dropSlot: 10, sourceIndex: 0, count: 3) == 2)
+    }
 }
