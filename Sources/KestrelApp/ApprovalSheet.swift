@@ -5,6 +5,18 @@ import AppKit
 /// Risk stripe, Action, Target Domain, Data Origin, Risk Level, and monospace Payload Preview.
 @MainActor
 final class ApprovalSheetPresenter {
+    /// Strips Unicode BiDi override/isolate characters and control characters to prevent visual spoofing.
+    static func sanitizeDisplayText(_ text: String) -> String {
+        String(text.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            if (0x200B...0x200F).contains(v) || (0x202A...0x202E).contains(v) || (0x2060...0x2069).contains(v) || v == 0xFEFF || (0xE0000...0xE007F).contains(v) {
+                return false
+            }
+            if v < 0x20 && v != 0x0A && v != 0x09 { return false }
+            return true
+        })
+    }
+
     static func present(request: ApprovalRequest, over window: NSWindow?) {
         let isCritical = request.riskLevel.lowercased() == "critical"
         let accentColor = isCritical ? KestrelTheme.danger : KestrelTheme.warn
@@ -35,11 +47,17 @@ final class ApprovalSheetPresenter {
         badge.font = KestrelTheme.monoFont(size: 10.5, weight: .medium)
         badge.textColor = accentColor
 
+        let safeAction = sanitizeDisplayText(request.action)
+        let safeDomain = sanitizeDisplayText(request.targetDomain)
+        let safeOrigin = sanitizeDisplayText(request.dataOrigin)
+        let safeRisk = sanitizeDisplayText(request.riskLevel).uppercased()
+        let safePreview = sanitizeDisplayText(request.payloadPreview)
+
         let grid = NSGridView(views: [
-            [fieldLabel("Action"), fieldValue(request.action, mono: true)],
-            [fieldLabel("Target domain"), fieldValue(request.targetDomain, mono: true)],
-            [fieldLabel("Data origin"), fieldValue(request.dataOrigin, mono: false)],
-            [fieldLabel("Risk level"), fieldValue(request.riskLevel.uppercased(), mono: true, color: accentColor)],
+            [fieldLabel("Action"), fieldValue(safeAction, mono: true)],
+            [fieldLabel("Target domain"), fieldValue(safeDomain, mono: true)],
+            [fieldLabel("Data origin"), fieldValue(safeOrigin, mono: false)],
+            [fieldLabel("Risk level"), fieldValue(safeRisk, mono: true, color: accentColor)],
         ])
         grid.rowSpacing = 6
         grid.columnSpacing = 14
@@ -53,7 +71,7 @@ final class ApprovalSheetPresenter {
         payloadView.font = KestrelTheme.monoFont(size: 11.5)
         payloadView.textColor = KestrelTheme.ink
         payloadView.backgroundColor = KestrelTheme.surface
-        payloadView.string = request.payloadPreview.isEmpty ? "(empty)" : request.payloadPreview
+        payloadView.string = safePreview.isEmpty ? "(empty)" : safePreview
         payloadView.textContainerInset = NSSize(width: 8, height: 8)
 
         let payloadScroll = NSScrollView()

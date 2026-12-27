@@ -14,11 +14,13 @@ extension AgentEngine {
                 return sibling
             }
         }
+        #if DEBUG
         let devRelease = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("target/release/kestrel")
         if FileManager.default.isExecutableFile(atPath: devRelease.path) {
             return devRelease
         }
+        #endif
         return nil
     }
 
@@ -172,6 +174,12 @@ extension AgentEngine {
                 finish(["ok": false, "error": "No WKWebView target available"])
                 return true
             }
+            if wv.url?.scheme?.lowercased() == "kestrel" {
+                store.recordEvent(actor: "cdp", action: "eval_blocked", target: wv.url?.absoluteString ?? "kestrel://", status: "blocked", detail: "Blocked cdp_eval on privileged internal kestrel:// origin", tokens: 0, owasp: "ASI05")
+                finish(["ok": false, "blocked": true, "error": "CDP script evaluation is prohibited on internal kestrel:// pages"])
+                return true
+            }
+            store.recordEvent(actor: "cdp", action: "eval", target: wv.url?.absoluteString ?? "unknown", status: "ok", detail: "CDP script eval (\(expression.count) chars)", tokens: 0, owasp: nil)
             let awaitPromise = (args["await_promise"] as? Bool) ?? false
             let returnByValue = (args["return_by_value"] as? Bool) ?? true
             let callThisObjectID = (args["object_id"] as? String) ?? ""
@@ -328,8 +336,13 @@ extension AgentEngine {
                 finish(["ok": false, "error": "No WKWebView target available"])
                 return true
             }
+            if wv.url?.scheme?.lowercased() == "kestrel" {
+                finish(["ok": false, "blocked": true, "error": "CDP content read is prohibited on internal kestrel:// pages"])
+                return true
+            }
             Task { @MainActor in
                 let html = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML : ''")) as? String ?? ""
+                store.recordEvent(actor: "cdp", action: "get_content", target: wv.url?.absoluteString ?? "unknown", status: "ok", detail: "CDP DOM read (\(html.count) chars)", tokens: 0, owasp: nil)
                 finish([
                     "ok": true,
                     "url": wv.url?.absoluteString ?? "",
@@ -341,8 +354,18 @@ extension AgentEngine {
 
         case "cdp_cookies_get":
             let dataStore = store.dataStore(for: store.activeSpace)
+            let filterURLs = (args["urls"] as? [String])?.compactMap { URL(string: $0) } ?? []
             dataStore.httpCookieStore.getAllCookies { cookies in
-                let items = cookies.map { c -> [String: Any] in
+                let filtered = filterURLs.isEmpty ? cookies : cookies.filter { c in
+                    let dom = c.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                    return filterURLs.contains { u in
+                        guard let host = u.host?.lowercased() else { return false }
+                        let hostMatch = host == dom || host.hasSuffix("." + dom)
+                        let schemeMatch = !c.isSecure || u.scheme?.lowercased() == "https"
+                        return hostMatch && schemeMatch
+                    }
+                }
+                let items = filtered.map { c -> [String: Any] in
                     [
                         "name": c.name,
                         "value": c.value,
@@ -353,6 +376,9 @@ extension AgentEngine {
                         "session": c.isSessionOnly,
                         "expires": c.expiresDate?.timeIntervalSince1970 ?? -1,
                     ]
+                }
+                Task { @MainActor in
+                    store.recordEvent(actor: "cdp", action: "cookies_get", target: filterURLs.isEmpty ? "active-space" : "\(filterURLs.count) url(s)", status: "ok", detail: "Returned \(items.count) cookie(s)", tokens: 0, owasp: "ASI02")
                 }
                 finish(["ok": true, "cookies": items])
             }
@@ -365,6 +391,7 @@ extension AgentEngine {
             }
             let cookieStore = store.dataStore(for: store.activeSpace).httpCookieStore
             let group = DispatchGroup()
+            var setCount = 0
             for item in list {
                 guard let name = item["name"] as? String,
                       let value = item["value"] as? String else { continue }
@@ -379,14 +406,19 @@ extension AgentEngine {
                     .path: (item["path"] as? String) ?? "/",
                 ]
                 if (item["secure"] as? Bool) == true { props[.secure] = "TRUE" }
+                if (item["httpOnly"] as? Bool) == true {
+                    props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+                }
                 if let exp = (item["expires"] as? NSNumber)?.doubleValue, exp > 0 {
                     props[.expires] = Date(timeIntervalSince1970: exp)
                 }
                 if let cookie = HTTPCookie(properties: props) {
+                    setCount += 1
                     group.enter()
                     cookieStore.setCookie(cookie) { group.leave() }
                 }
             }
+            store.recordEvent(actor: "cdp", action: "cookies_set", target: "active-space", status: "ok", detail: "Set \(setCount) cookie(s)", tokens: 0, owasp: "ASI02")
             group.notify(queue: .main) {
                 finish(["ok": true, "success": true])
             }

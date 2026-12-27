@@ -80,4 +80,13 @@ struct NativeCDPTests {
         #expect((box.value?["ok"] as? Bool) == true)
         #expect(!store.tabs.contains(where: { $0.id == tab.id }))
     }
+
+    @Test @MainActor func approvalSheetSanitizesBidiAndControlChars() {
+        let dirty = "example.com\u{202E}moc.live\u{200B}\u{0007}"
+        let clean = ApprovalSheetPresenter.sanitizeDisplayText(dirty)
+        #expect(!clean.contains("\u{202E}"))
+        #expect(!clean.contains("\u{200B}"))
+        #expect(!clean.contains("\u{0007}"))
+        #expect(clean == "example.commoc.live")
+    }
 }

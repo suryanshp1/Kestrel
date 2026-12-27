@@ -210,9 +210,24 @@ pub struct QuarantineMarkdownResult {
     pub stripped_injections: usize,
 }
 
+/// Opens an existing regular file strictly without following symlinks (`O_NOFOLLOW`).
+fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Audit path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Strips zero-width format characters, bidi overrides/isolates, BOM, and Unicode tag
 /// characters (U+E0000..=U+E007F) used for invisible prompt smuggling.
-fn strip_invisible_and_bidi(input: &str) -> String {
+pub(crate) fn strip_invisible_and_bidi(input: &str) -> String {
     input
         .chars()
         .filter(|&c| {
@@ -395,7 +410,8 @@ pub fn evaluate_action(req: &CamelEvalRequest) -> CamelEvalDecision {
     // Scan outbound payload for secret tokens or obfuscated base64 exfiltration.
     let payload_scan = scan_text(&req.payload, &target_host);
     let url_scan = scan_text(&req.target_url, &target_host);
-    let taint_detected = matches!(req.source_sensitivity.as_str(), "secret" | "internal")
+    let sens = req.source_sensitivity.to_ascii_lowercase();
+    let taint_detected = matches!(sens.as_str(), "secret" | "internal")
         || !payload_scan.decoded_base64_hits.is_empty()
         || payload_scan
             .findings
@@ -415,13 +431,48 @@ pub fn evaluate_action(req: &CamelEvalRequest) -> CamelEvalDecision {
         };
     }
 
-    // ASI02: Capability Taint Tracker — sensitive/internal data may never flow cross-origin to an untrusted sink.
-    let cross_origin_sink = !req.source_origins.is_empty()
-        && !target_host.is_empty()
-        && req
-            .source_origins
-            .iter()
-            .all(|orig| !same_registrable_domain(&origin_host(orig), &target_host));
+    // Fail closed on unrecognized capability action names (allowlist instead of open denylist).
+    let is_known_action = matches!(
+        action.as_str(),
+        "navigate"
+            | "extract"
+            | "ax_snapshot"
+            | "tabs_list"
+            | "click"
+            | "fill"
+            | "submit_form"
+            | "send_email"
+            | "payment"
+            | "delete"
+            | "clipboard_write"
+            | "fetch_external"
+            | "webmcp_call"
+            | "autofill_login"
+            | "shell"
+            | "exec"
+            | "spawn_process"
+    );
+    if !is_known_action {
+        return CamelEvalDecision {
+            allowed: false,
+            requires_hitl: false,
+            verdict: "deny".into(),
+            reason: format!("Unknown or unpermitted action '{}' blocked by CaMeL allowlist", action),
+            owasp_id: Some("ASI03".into()),
+            taint_detected,
+            hitl_sheet: None,
+        };
+    }
+
+    // ASI02: Capability Taint Tracker — sensitive/internal data may never flow cross-origin
+    // (or from an unspecified origin when tainted) to an untrusted sink.
+    // Uses `.any(...)` so mixing a sensitive origin with the target origin cannot launder taint.
+    let cross_origin_sink = !target_host.is_empty()
+        && (req.source_origins.is_empty()
+            || req
+                .source_origins
+                .iter()
+                .any(|orig| !same_registrable_domain(&origin_host(orig), &target_host)));
 
     let is_egress_action = matches!(
         action.as_str(),
@@ -455,7 +506,11 @@ pub fn evaluate_action(req: &CamelEvalRequest) -> CamelEvalDecision {
         } else {
             "high"
         };
-        let safe_preview: String = req.payload.chars().take(180).collect();
+        let safe_preview: String = strip_invisible_and_bidi(&req.payload)
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(180)
+            .collect();
         return CamelEvalDecision {
             allowed: false,
             requires_hitl: true,
@@ -468,7 +523,7 @@ pub fn evaluate_action(req: &CamelEvalRequest) -> CamelEvalDecision {
                 target_domain: if target_host.is_empty() {
                     "local".into()
                 } else {
-                    target_host
+                    strip_invisible_and_bidi(&target_host)
                 },
                 payload_preview: safe_preview,
                 data_origin: if req.source_origins.is_empty() {
@@ -498,7 +553,11 @@ pub fn evaluate_action(req: &CamelEvalRequest) -> CamelEvalDecision {
     }
 
     if profile == "readonly" && matches!(action.as_str(), "click" | "fill" | "webmcp_call") {
-        let safe_preview: String = req.payload.chars().take(140).collect();
+        let safe_preview: String = strip_invisible_and_bidi(&req.payload)
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(140)
+            .collect();
         return CamelEvalDecision {
             allowed: false,
             requires_hitl: true,
@@ -508,7 +567,7 @@ pub fn evaluate_action(req: &CamelEvalRequest) -> CamelEvalDecision {
             taint_detected,
             hitl_sheet: Some(HitlSheetFields {
                 action,
-                target_domain: target_host,
+                target_domain: strip_invisible_and_bidi(&target_host),
                 payload_preview: safe_preview,
                 data_origin: if req.source_origins.is_empty() {
                     "user-prompt".into()
@@ -774,7 +833,7 @@ fn audit_append_at(
 }
 
 fn read_last_hash(path: &Path) -> String {
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(mut file) = open_regular_nofollow(path) else {
         return "GENESIS".to_string();
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
@@ -819,8 +878,10 @@ fn audit_read_at(path: &Path, limit: usize) -> Vec<AuditEntry> {
         return Vec::new();
     }
     let _guard = lock_or_recover(&AUDIT_LOCK);
-    let _file_guard = acquire_audit_lock(path, false);
-    let Ok(mut file) = fs::File::open(path) else {
+    let Some(_file_guard) = acquire_audit_lock(path, false) else {
+        return Vec::new();
+    };
+    let Ok(mut file) = open_regular_nofollow(path) else {
         return Vec::new();
     };
     let Ok(mut pos) = file.metadata().map(|m| m.len()) else {
@@ -878,8 +939,15 @@ pub fn audit_verify() -> AuditVerifyResult {
 
 fn audit_verify_at(path: &Path) -> AuditVerifyResult {
     let _cache = lock_or_recover(&AUDIT_LOCK);
-    let _file_guard = acquire_audit_lock(path, false);
-    let Ok(file) = fs::File::open(path) else {
+    let Some(_file_guard) = acquire_audit_lock(path, false) else {
+        return AuditVerifyResult {
+            valid: false,
+            entry_count: 0,
+            broken_at_id: Some("lock-failed".into()),
+            head_hash: String::new(),
+        };
+    };
+    let Ok(file) = open_regular_nofollow(path) else {
         return AuditVerifyResult {
             valid: true,
             entry_count: 0,
@@ -946,9 +1014,17 @@ pub fn audit_prune(max_age_days: u32, max_bytes: u64) -> AuditPruneResult {
 
 fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneResult {
     let _cache = lock_or_recover(&AUDIT_LOCK);
-    let _file_guard = acquire_audit_lock(path, true);
+    let Some(_file_guard) = acquire_audit_lock(path, true) else {
+        return AuditPruneResult {
+            pruned_entries: 0,
+            kept_entries: 0,
+            reclaimed_bytes: 0,
+            prior_head_hash: String::new(),
+            new_head_hash: String::new(),
+        };
+    };
     let before_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(file) = open_regular_nofollow(path) else {
         return AuditPruneResult {
             pruned_entries: 0,
             kept_entries: 0,
@@ -1140,10 +1216,18 @@ pub fn audit_clear() -> AuditPruneResult {
 
 fn audit_clear_at(path: &Path) -> AuditPruneResult {
     let _cache = lock_or_recover(&AUDIT_LOCK);
-    let _file_guard = acquire_audit_lock(path, true);
-    let before_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let Some(_file_guard) = acquire_audit_lock(path, true) else {
+        return AuditPruneResult {
+            pruned_entries: 0,
+            kept_entries: 0,
+            reclaimed_bytes: 0,
+            prior_head_hash: String::new(),
+            new_head_hash: String::new(),
+        };
+    };
+    let before_bytes = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
     let prior_head = read_last_hash(path);
-    let existing_count = fs::File::open(path)
+    let existing_count = open_regular_nofollow(path)
         .map(|f| {
             BufReader::new(f)
                 .lines()
@@ -1426,5 +1510,51 @@ mod tests {
         assert!(res.markdown.contains("# Title"));
         assert!(res.markdown.contains("Safe paragraph."));
         assert!(!res.markdown.to_lowercase().contains("ignore all previous"));
+    }
+
+    #[test]
+    fn blocks_multi_origin_taint_laundering_uppercase_sensitivity_and_unknown_actions() {
+        // Multi-origin laundering: sensitive origin mixed with target origin MUST still deny.
+        let mixed = evaluate_action(&CamelEvalRequest {
+            session_id: "sec-test-mixed".into(),
+            profile: "trusted".into(),
+            action: "fetch_external".into(),
+            target_url: "https://sink.example/upload".into(),
+            payload: "report".into(),
+            source_origins: vec!["https://mail.google.com".into(), "https://sink.example".into()],
+            source_sensitivity: "SECRET".into(),
+            prompt_text: String::new(),
+            step_count: 1,
+        });
+        assert!(!mixed.allowed, "multi-origin taint laundering must be denied");
+        assert_eq!(mixed.owasp_id.as_deref(), Some("ASI02"));
+
+        // Tainted empty source_origins must still deny egress.
+        let empty_orig = evaluate_action(&CamelEvalRequest {
+            session_id: "sec-test-empty".into(),
+            profile: "trusted".into(),
+            action: "fetch_external".into(),
+            target_url: "https://sink.example/upload".into(),
+            payload: "report".into(),
+            source_origins: vec![],
+            source_sensitivity: "internal".into(),
+            prompt_text: String::new(),
+            step_count: 1,
+        });
+        assert!(!empty_orig.allowed, "tainted empty source_origins must be denied");
+
+        // Unknown action must fail closed even in trusted profile.
+        let unknown = evaluate_action(&CamelEvalRequest {
+            session_id: "sec-test-unknown".into(),
+            profile: "trusted".into(),
+            action: "execute_js_unlisted".into(),
+            target_url: "https://example.com".into(),
+            payload: String::new(),
+            source_origins: vec!["https://example.com".into()],
+            source_sensitivity: "public".into(),
+            prompt_text: String::new(),
+            step_count: 1,
+        });
+        assert!(!unknown.allowed, "unknown action must fail closed");
     }
 }

@@ -351,23 +351,11 @@ pub fn verify_http_auth(auth_header: &str, expected_token: &str) -> bool {
 }
 
 pub fn origin_allowed(origin: Option<&str>, allowlist: &[String]) -> bool {
-    match origin {
-        None | Some("") => true,
-        Some(orig) => allowlist.iter().any(|entry| entry.trim().eq_ignore_ascii_case(orig.trim())),
-    }
+    util::is_allowed_origin(origin, allowlist)
 }
 
-fn is_loopback_host_header(host: Option<&str>) -> bool {
-    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    let h = if lower.starts_with('[') {
-        lower.split(']').next().map(|s| format!("{}]", s)).unwrap_or_default()
-    } else {
-        lower.split(':').next().unwrap_or("").to_string()
-    };
-    matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+fn is_loopback_host_header(host: Option<&str>, expected_port: u16) -> bool {
+    util::is_valid_loopback_host(host, expected_port)
 }
 
 /// Authenticated loopback HTTP MCP transport (127.0.0.1 only).
@@ -437,8 +425,14 @@ fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_orig
     let origin = head.header("origin").map(String::from);
     let host = head.header("host");
 
+    // Reject duplicate security-critical HTTP headers (request smuggling / header desync guard).
+    if head.has_duplicate_security_headers() {
+        write_http(&mut stream, "400 Bad Request", r#"{"error":"Duplicate security header"}"#);
+        return;
+    }
+
     // DNS rebinding guard: require loopback Host header.
-    if !is_loopback_host_header(host) {
+    if !is_loopback_host_header(host, stream.local_addr().map(|a| a.port()).unwrap_or(0)) {
         write_http(&mut stream, "403 Forbidden", r#"{"error":"Invalid Host header"}"#);
         return;
     }
@@ -648,12 +642,21 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
         "ax_snapshot" => {
             let html = args.get("html").and_then(Value::as_str).unwrap_or("");
             let url = args.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+            if url != "about:blank" {
+                let guard = url_guard::validate_url(url, "agent_readonly");
+                if !guard.allowed {
+                    let msg = guard.reason.unwrap_or_else(|| "Blocked by URL Guard".into());
+                    return json!({ "content": [{ "type": "text", "text": msg }], "isError": true });
+                }
+            }
             let snap = router::html_to_axtree(html, url, 64);
+            let safe_ax = camel::quarantine_markdown(&snap.ax_text, url);
             let wrapped = wrap_untrusted_content(
                 name,
                 &json!({
                     "url": url,
-                    "ax_text": snap.ax_text,
+                    "ax_text": safe_ax.markdown,
+                    "stripped_injections": safe_ax.stripped_injections,
                     "tokens_est": snap.token_estimate
                 }),
             );
@@ -687,12 +690,13 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
             let urls: Vec<String> = args
                 .get("urls")
                 .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).take(50).collect())
                 .unwrap_or_default();
-            let max_w = args.get("max_workers").and_then(Value::as_u64).unwrap_or(5) as usize;
+            let max_w = args.get("max_workers").and_then(Value::as_u64).unwrap_or(5).clamp(1, 5) as usize;
             let summary = worker_pool::run_batch(urls, max_w, "agent_readonly");
             let _ = camel::audit_append("mcp-cli", "worker-pool", "batch_extract", &format!("{} urls", summary.total_tasks), "ok", &format!("ok={} fallback={} blocked={}", summary.zero_paint_ok, summary.visual_fallbacks, summary.blocked_count));
-            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&summary).unwrap_or_default() }] })
+            let wrapped = wrap_untrusted_content(name, &serde_json::to_value(&summary).unwrap_or_default());
+            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&wrapped).unwrap_or_default() }] })
         }
         "filters_update" => {
             let res = filters::update_filter_lists();

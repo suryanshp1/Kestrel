@@ -86,10 +86,19 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
             .env_remove("http_proxy")
             .env_remove("https_proxy")
             .env_remove("all_proxy")
+            .env_remove("no_proxy")
+            .env_remove("CURL_HOME")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .env_remove("KESTREL_MCP_TOKEN")
+            .env_remove("KESTREL_CDP_TOKEN")
+            .env_remove("KESTREL_VAULT_PASS")
             .args([
+                "-q",
                 "-sS",
                 "--max-time",
                 &max_time,

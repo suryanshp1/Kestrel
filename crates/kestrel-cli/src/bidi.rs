@@ -74,25 +74,12 @@ pub fn run_bidi_server(port: u16) -> std::io::Result<()> {
     Ok(())
 }
 
-fn is_loopback_host(host: Option<&str>) -> bool {
-    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    let h = if lower.starts_with('[') {
-        lower.split(']').next().map(|s| format!("{}]", s)).unwrap_or_default()
-    } else {
-        lower.split(':').next().unwrap_or("").to_string()
-    };
-    matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+fn is_loopback_host(host: Option<&str>, expected_port: u16) -> bool {
+    util::is_valid_loopback_host(host, expected_port)
 }
 
 fn is_allowed_origin(origin: Option<&str>, allowlist: &[String]) -> bool {
-    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true; // Non-browser local CLI/SDK client
-    };
-    // Reject all browser origins unless explicitly allowlisted via KESTREL_BIDI_ALLOWED_ORIGINS.
-    allowlist.iter().any(|entry| entry.eq_ignore_ascii_case(raw))
+    util::is_allowed_origin(origin, allowlist)
 }
 
 fn handle_bidi_client(mut stream: TcpStream, expected_token: &str, allowed_origins: &[String]) {
@@ -114,7 +101,12 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str, allowed_origi
             .map(|b| b.trim().to_string())
     });
 
-    if !is_loopback_host(host) || !is_allowed_origin(origin.as_deref(), allowed_origins) {
+    if head.has_duplicate_security_headers() {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let bound_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+    if !is_loopback_host(host, bound_port) || !is_allowed_origin(origin.as_deref(), allowed_origins) {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -138,7 +130,7 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str, allowed_origi
             return;
         }
         let _ = stream.flush();
-        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
 
         loop {
             match ws::read_server_frame(&mut reader, 1024 * 1024) {
@@ -221,11 +213,13 @@ mod tests {
         assert!(!is_allowed_origin(Some("http://127.0.0.1.evil.com:8080"), &[]));
         assert!(!is_allowed_origin(Some("http://127.0.0.1:8080"), &[]));
         assert!(!is_allowed_origin(Some("http://localhost:3000"), &[]));
+        assert!(!is_allowed_origin(Some(""), &[]));
         assert!(is_allowed_origin(None, &[]));
-        assert!(is_loopback_host(Some("127.0.0.1:9222")));
-        assert!(is_loopback_host(Some("localhost:9222")));
-        assert!(is_loopback_host(Some("[::1]:9222")));
-        assert!(!is_loopback_host(Some("evil.example:9222")));
+        assert!(is_loopback_host(Some("127.0.0.1:9222"), 9222));
+        assert!(is_loopback_host(Some("localhost:9222"), 9222));
+        assert!(is_loopback_host(Some("[::1]:9222"), 9222));
+        assert!(!is_loopback_host(Some("[::1]evil.example"), 9222));
+        assert!(!is_loopback_host(Some("evil.example:9222"), 9222));
     }
 
     #[test]

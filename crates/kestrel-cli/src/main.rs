@@ -127,8 +127,27 @@ fn main() {
                     let bearer_token = if let Some(tok) = env_token {
                         Some(tok)
                     } else if require_token {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
                         let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-                        eprintln!("Generated ephemeral KESTREL_CDP_TOKEN={}", tok);
+                        let tok_dir = env::var_os("KESTREL_DATA_DIR")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp")).join("Kestrel"));
+                        let _ = std::fs::create_dir_all(&tok_dir);
+                        let tok_path = tok_dir.join("cdp.token");
+                        let _ = std::fs::remove_file(&tok_path);
+                        let wrote = std::fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .open(&tok_path)
+                            .and_then(|mut f| f.write_all(tok.as_bytes()));
+                        if wrote.is_ok() {
+                            eprintln!("Generated ephemeral CDP token at {} (mode 0600)", tok_path.display());
+                        } else {
+                            eprintln!("kestrel cdp error: failed to write 0600 ephemeral token file; set KESTREL_CDP_TOKEN");
+                            std::process::exit(1);
+                        }
                         Some(tok)
                     } else {
                         None

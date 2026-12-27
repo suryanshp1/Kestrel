@@ -164,10 +164,14 @@ pub extern "C" fn kestrel_proxy_start(
     allowlist_json: *const c_char,
     profile: *const c_char,
 ) -> *mut c_char {
+    if allowlist_json.is_null() {
+        return to_c_string(json!({ "ok": false, "error": "allowlist_json must not be null" }).to_string());
+    }
     let allow_raw = from_c_str(allowlist_json);
     let prof = from_c_str(profile);
     ffi_json_call(move || {
-        let allowlist: Vec<String> = serde_json::from_str(&allow_raw).unwrap_or_default();
+        let allowlist: Vec<String> = serde_json::from_str(&allow_raw)
+            .map_err(|e| format!("invalid allowlist_json: {}", e))?;
         proxy::try_start_proxy(allowlist, &prof)
     })
 }
@@ -185,12 +189,16 @@ pub extern "C" fn kestrel_proxy_configure(
     allowlist_json: *const c_char,
     profile: *const c_char,
 ) -> *mut c_char {
+    if allowlist_json.is_null() {
+        return to_c_string(json!({ "ok": false, "error": "allowlist_json must not be null" }).to_string());
+    }
     let allow_raw = from_c_str(allowlist_json);
     let prof = from_c_str(profile);
-    ffi_guard_string(move || {
-        let allowlist: Vec<String> = serde_json::from_str(&allow_raw).unwrap_or_default();
+    ffi_json_call(move || {
+        let allowlist: Vec<String> = serde_json::from_str(&allow_raw)
+            .map_err(|e| format!("invalid allowlist_json: {}", e))?;
         proxy::configure_proxy(allowlist, &prof);
-        serde_json::to_string(&proxy::proxy_stats()).unwrap_or_else(|_| "{}".into())
+        Ok(serde_json::to_value(proxy::proxy_stats()).unwrap_or_else(|_| json!({})))
     })
 }
 
@@ -528,5 +536,26 @@ mod tests {
 
         assert_eq!(ffi_guard_u32(|| panic!("boom u32"), 42), 42);
         ffi_guard_void(|| panic!("boom void"));
+    }
+
+    #[test]
+    fn proxy_ffi_rejects_null_and_malformed_allowlist() {
+        let prof = CString::new("agent_readonly").unwrap();
+        let bad = CString::new("not-json").unwrap();
+
+        let p1 = kestrel_proxy_start(std::ptr::null(), prof.as_ptr());
+        let s1 = unsafe { CStr::from_ptr(p1).to_string_lossy().into_owned() };
+        unsafe { kestrel_free_string(p1) };
+        assert!(s1.contains("error"), "expected error on null allowlist, got: {}", s1);
+
+        let p2 = kestrel_proxy_start(bad.as_ptr(), prof.as_ptr());
+        let s2 = unsafe { CStr::from_ptr(p2).to_string_lossy().into_owned() };
+        unsafe { kestrel_free_string(p2) };
+        assert!(s2.contains("invalid allowlist_json"), "expected JSON error, got: {}", s2);
+
+        let p3 = kestrel_proxy_configure(bad.as_ptr(), prof.as_ptr());
+        let s3 = unsafe { CStr::from_ptr(p3).to_string_lossy().into_owned() };
+        unsafe { kestrel_free_string(p3) };
+        assert!(s3.contains("invalid allowlist_json"), "expected JSON error, got: {}", s3);
     }
 }

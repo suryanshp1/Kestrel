@@ -1,15 +1,19 @@
 import AppKit
 import LocalAuthentication
+import Security
 import WebKit
 
-/// Helper awaiting WKWebView navigation completion with a bounded timeout (replaces fixed sleeps).
+/// Helper awaiting WKWebView navigation completion with a bounded timeout (replaces fixed sleeps)
+/// and strict per-hop SSRF / scheme / TLS validation on offscreen visual fallback navigations.
 @MainActor
 private final class NavigationWaiter: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var finished = false
+    private var profile: String = "agent_readonly"
 
-    func wait(on webView: WKWebView, url: URL, timeoutSeconds: Double = 5.0) async {
+    func wait(on webView: WKWebView, url: URL, profile: String = "agent_readonly", timeoutSeconds: Double = 5.0) async {
+        self.profile = profile
         webView.navigationDelegate = self
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             self.continuation = cont
@@ -29,6 +33,34 @@ private final class NavigationWaiter: NSObject, WKNavigationDelegate {
         timeoutTask = nil
         continuation?.resume()
         continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel); return
+        }
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "about" && url.absoluteString == "about:blank" {
+            decisionHandler(.allow); return
+        }
+        guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel); return
+        }
+        let check = KestrelCoreBridge.validateURL(url.absoluteString, profile: profile)
+        decisionHandler(check.allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil); return
+        }
+        var err: CFError?
+        if SecTrustEvaluateWithError(trust, &err) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { complete() }
@@ -114,6 +146,10 @@ final class AgentEngine {
     }
 
     func startCDPServer(port: UInt16 = 9222) -> Bool {
+        if store?.mdm.disableAgentMode == true {
+            store?.recordEvent(actor: "cdp", action: "serve_blocked", target: "127.0.0.1:\(port)", status: "blocked", detail: "CDP server disabled by MDM policy (KestrelDisableAgentMode)", tokens: 0, owasp: "ASI03")
+            return false
+        }
         if let proc = cdpServerProcess, proc.isRunning { return true }
         guard let cli = resolveBundledKestrelCLI() else {
             store?.recordEvent(actor: "cdp", action: "serve_error", target: "kestrel", status: "blocked", detail: "Built-in kestrel CLI binary not found", tokens: 0, owasp: nil)
@@ -198,6 +234,7 @@ final class AgentEngine {
             completion: { [weak self] approved in
                 if approved {
                     let ctx = LAContext()
+                    ctx.touchIDAuthenticationAllowableReuseDuration = 0
                     var err: NSError?
                     if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
                         ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Approve Kestrel agent action: \(sheet.action) on \(sheet.target_domain)") { success, _ in
@@ -224,7 +261,12 @@ final class AgentEngine {
                 completion(false)
             }
         )
-        pendingApprovalHandler?(req)
+        guard let handler = pendingApprovalHandler else {
+            store?.recordEvent(actor: "hitl", action: sheet.action, target: sheet.target_domain, status: "blocked", detail: "Denied: no approval UI presenter attached", tokens: 0, owasp: "ASI09")
+            completion(false)
+            return
+        }
+        handler(req)
     }
 
     private func startLocalMCPSocket() {
@@ -595,7 +637,11 @@ final class AgentEngine {
                 let items = store.consoleLog.prefix(50).map { ["level": $0.level, "message": $0.message, "source": $0.source] }
                 finish(["ok": true, "messages": items])
             case "click_ref", "fill_ref":
-                let url = store.activeTab?.urlString ?? ""
+                guard let wv = self.windowController?.activeWebView(), let r = refID else {
+                    finish(["ok": false, "error": "Missing webview or ref_id"]); return
+                }
+                let url = wv.url?.absoluteString ?? store.activeTab?.urlString ?? ""
+                let approvedOrigin = KeychainAutofill.normalizeOrigin(url, allowLoopbackHTTP: true)
                 let readOrigins = store.currentRunAccess.originsRead.isEmpty
                     ? [url]
                     : Array(store.currentRunAccess.originsRead).map { "https://\($0)" }
@@ -609,9 +655,6 @@ final class AgentEngine {
                     targetURL: url, payload: valueStr ?? refID ?? "",
                     sourceOrigins: readOrigins, sensitivity: sensitivity
                 )
-                guard let wv = self.windowController?.activeWebView(), let r = refID else {
-                    finish(["ok": false, "error": "Missing webview or ref_id"]); return
-                }
                 let expectedEpoch = AgentEngine.parseEpochArg(args["epoch"])
                 let expectedLabel = args["expected_label"] as? String
                 let isFill = tool == "fill_ref"
@@ -660,7 +703,21 @@ final class AgentEngine {
                                     finish(["ok": false, "verdict": "denied_by_user", "reason": "User denied HITL approval", "requires_hitl": true, "owasp": decision.owasp_id ?? "ASI09"])
                                     return
                                 }
-                                executeRefAction(true)
+                                let currentOrigin = KeychainAutofill.normalizeOrigin(wv.url?.absoluteString ?? "", allowLoopbackHTTP: true)
+                                guard currentOrigin == approvedOrigin, (wv.url?.absoluteString ?? "") == url else {
+                                    store.recordDataAccess(origin: wv.url?.absoluteString ?? url, cookiesSpace: nil, blocked: true)
+                                    finish(["ok": false, "verdict": "origin_changed", "reason": "Page navigated during Touch ID approval; action aborted", "owasp": "ASI09"])
+                                    return
+                                }
+                                Task { @MainActor in
+                                    let recheckRes = try? await wv.evaluateJavaScript(preflightJS)
+                                    let recheckParsed = AgentEngine.parseActionResult(recheckRes)
+                                    guard (recheckParsed["ok"] as? Bool) == true else {
+                                        finish(recheckParsed)
+                                        return
+                                    }
+                                    executeRefAction(true)
+                                }
                             }
                         }
                         return
@@ -718,6 +775,12 @@ final class AgentEngine {
                             guard approved else {
                                 store.recordDataAccess(origin: targetURL, cookiesSpace: nil, blocked: true)
                                 finish(["ok": false, "verdict": "denied_by_user", "reason": "User denied HITL approval", "requires_hitl": true, "owasp": decision.owasp_id ?? "ASI09"])
+                                return
+                            }
+                            let liveURL = wv.url?.absoluteString ?? ""
+                            guard liveURL == targetURL else {
+                                store.recordDataAccess(origin: liveURL, cookiesSpace: nil, blocked: true)
+                                finish(["ok": false, "verdict": "origin_changed", "reason": "Page navigated during Touch ID approval; WebMCP invocation aborted", "owasp": "ASI09"])
                                 return
                             }
                             runInvoke()
@@ -812,9 +875,13 @@ final class AgentEngine {
                     finish(["ok": false, "error": "No active WKWebView"]); return
                 }
                 let targetOrigin = KeychainAutofill.normalizeOrigin(wv.url?.absoluteString ?? "")
+                guard !targetOrigin.isEmpty else {
+                    finish(["ok": false, "injected": false, "reason": "Autofill restricted to https:// origins", "secret_exposed_to_llm": false])
+                    return
+                }
                 let sheet = HitlSheetDTO(
                     action: "autofill_login",
-                    target_domain: targetOrigin.isEmpty ? "unknown" : targetOrigin,
+                    target_domain: targetOrigin,
                     payload_preview: "(Keychain credential injected directly — secret hidden from LLM)",
                     data_origin: "macOS Keychain",
                     risk_level: "high"
@@ -827,7 +894,7 @@ final class AgentEngine {
                     }
                     let approvedTs = KestrelCoreBridge.isoTimestamp()
                     Task { @MainActor in
-                        let res = await KeychainAutofill.fillActivePage(webView: wv)
+                        let res = await KeychainAutofill.fillActivePage(webView: wv, expectedOrigin: targetOrigin)
                         let succeeded = (res["ok"] as? Bool) == true
                         store.recordEvent(
                             actor: "keychain", action: "autofill_login", target: targetOrigin,
@@ -971,17 +1038,20 @@ final class AgentEngine {
                     }
                     self.onLiveFrameUpdated?(nil, "LIVE · VISUAL LANE", norm, true)
                     let waiter = NavigationWaiter()
-                    await waiter.wait(on: wv, url: url, timeoutSeconds: 5.0)
+                    await waiter.wait(on: wv, url: url, profile: profile, timeoutSeconds: 5.0)
                     let snapImage = try? await wv.takeSnapshot(configuration: nil)
                     self.onLiveFrameUpdated?(snapImage, "CAPTURED · VISUAL LANE", norm, true)
                     if let snap = try? await wv.evaluateJavaScript(KestrelWebScripts.axSnapshotJS) as? String,
                        let sd = snap.data(using: .utf8),
                        let sobj = try? JSONSerialization.jsonObject(with: sd) as? [String: Any] {
+                        let rawAX = (sobj["ax_text"] as? String) ?? (results[i]["ax_text"] as? String) ?? ""
+                        let safeAX = KestrelCoreBridge.quarantineMarkdown(rawAX, sourceOrigin: norm)
                         results[i]["visual_promoted"] = true
                         results[i]["proxy_isolated"] = store.isProxyActive
                         results[i]["shield_slots"] = ruleLists.count
                         results[i]["lane"] = "authenticated_visual"
-                        results[i]["ax_text"] = sobj["ax_text"] ?? results[i]["ax_text"] ?? ""
+                        results[i]["ax_text"] = safeAX.markdown
+                        results[i]["stripped_injections"] = ((results[i]["stripped_injections"] as? Int) ?? 0) + safeAX.stripped_injections
                         results[i]["token_estimate"] = sobj["token_estimate"] ?? results[i]["token_estimate"] ?? 0
                     }
                 }

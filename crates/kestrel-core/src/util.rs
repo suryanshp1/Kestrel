@@ -78,6 +78,75 @@ impl HttpRequestHead {
             .find(|(k, _)| k == name_lower)
             .map(|(_, v)| v.as_str())
     }
+
+    pub fn has_duplicate_header(&self, name_lower: &str) -> bool {
+        self.headers.iter().filter(|(k, _)| k == name_lower).count() > 1
+    }
+
+    pub fn has_duplicate_security_headers(&self) -> bool {
+        const SENSITIVE: &[&str] = &[
+            "host",
+            "origin",
+            "authorization",
+            "proxy-authorization",
+            "transfer-encoding",
+            "sec-websocket-key",
+            "upgrade",
+        ];
+        SENSITIVE.iter().any(|h| self.has_duplicate_header(h))
+    }
+}
+
+/// Validates a loopback `Host` header strictly: exact `127.0.0.1`, `localhost`, or `[::1]`
+/// with an optional numeric port matching `expected_port` (rejects trailing garbage like `[::1]evil.example`).
+pub fn is_valid_loopback_host(host: Option<&str>, expected_port: u16) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let (h, port_str) = if let Some(rest) = lower.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        if after.is_empty() {
+            ("[::1]", None)
+        } else if let Some(p) = after.strip_prefix(':') {
+            ("[::1]", Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((addr, p)) = lower.split_once(':') {
+        (addr, Some(p))
+    } else {
+        (lower.as_str(), None)
+    };
+    if !matches!(h, "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    if let Some(p) = port_str {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        return p.parse::<u16>().ok() == Some(expected_port);
+    }
+    true
+}
+
+/// Validates an HTTP `Origin` header against an allowlist.
+/// Absent `Origin` (`None`) is permitted for non-browser CLI/local clients; explicit empty `Origin: ""`
+/// or `"null"` is rejected unless explicitly listed in `allowlist`.
+pub fn is_allowed_origin(origin: Option<&str>, allowlist: &[String]) -> bool {
+    let Some(raw) = origin else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|entry| entry.eq_ignore_ascii_case(trimmed))
 }
 
 /// Parses an HTTP/1.x request line and up to `max_headers` header lines safely (bounded line length).
@@ -96,17 +165,34 @@ pub fn parse_http_request_head<R: BufRead>(
 
     let mut headers = Vec::new();
     let mut line = String::new();
+    let mut saw_end = false;
     for _ in 0..max_headers {
         match read_bounded_line(reader, &mut line, MAX_HTTP_HEADER_LINE_BYTES) {
-            Ok(0) => break,
-            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(0) => {
+                saw_end = true;
+                break;
+            }
+            Ok(_) if line == "\r\n" || line == "\n" => {
+                saw_end = true;
+                break;
+            }
             Ok(_) => {
+                if line.trim_end_matches(&['\r', '\n'][..]).contains('\r') {
+                    return None;
+                }
                 if let Some((k, v)) = line.split_once(':') {
-                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                    // Reject whitespace before ':' (RFC 9112 §5.1 header smuggling guard).
+                    if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace()) {
+                        return None;
+                    }
+                    headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
                 }
             }
             Err(_) => return None,
         }
+    }
+    if !saw_end {
+        return None;
     }
 
     Some(HttpRequestHead {

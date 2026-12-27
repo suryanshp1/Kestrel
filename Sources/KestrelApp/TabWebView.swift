@@ -1153,8 +1153,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if s.hasPrefix("about:") { decisionHandler(.allow); return }
         if url.scheme?.lowercased() == "kestrel" {
             let srcScheme = webView.url?.scheme?.lowercased()
-            // Prevent external web pages from navigating or framing privileged kestrel:// routes.
-            if srcScheme == nil || srcScheme == "kestrel" || navigationAction.navigationType == .other && (webView.url == nil || webView.url?.absoluteString == "about:blank") {
+            let initiatorProto = navigationAction.sourceFrame.securityOrigin.protocol.lowercased()
+            let isExternalInitiator = !initiatorProto.isEmpty && initiatorProto != "kestrel"
+            // Prevent external web pages (including via about:blank popups) from navigating or framing privileged kestrel:// routes.
+            if !isExternalInitiator && (srcScheme == nil || srcScheme == "kestrel") {
                 if isBackgroundTabClick && srcScheme == "kestrel" {
                     actionHandler?.requestOpenBackgroundTab(url: s, parentID: tabID)
                     decisionHandler(.cancel)

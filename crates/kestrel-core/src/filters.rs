@@ -177,9 +177,23 @@ pub fn update_filter_lists() -> FilterUpdateSummary {
         let dest = dir.join(filename);
         let tmp = dir.join(format!("{}.{}.tmp", filename, uuid::Uuid::new_v4().simple()));
         let status = Command::new("/usr/bin/curl")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env_remove("no_proxy")
+            .env_remove("KESTREL_MCP_TOKEN")
+            .env_remove("KESTREL_CDP_TOKEN")
+            .env_remove("KESTREL_VAULT_PASS")
             .args([
+                "-q",
                 "-fsSL",
                 "--proto",
+                "=https",
+                "--proto-redir",
                 "=https",
                 "--max-time",
                 "20",

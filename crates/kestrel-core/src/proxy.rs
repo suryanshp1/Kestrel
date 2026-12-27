@@ -274,20 +274,24 @@ fn verify_proxy_auth(headers: &[String], expected_token: &str) -> bool {
         return false;
     }
     for h in headers {
-        let lower = h.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("proxy-authorization:") {
-            let trimmed_orig = h[h.len() - rest.len()..].trim();
-            if let Some(b64) = trimmed_orig.strip_prefix("Basic ").or_else(|| trimmed_orig.strip_prefix("basic ")) {
-                if let Ok(decoded) = B64.decode(b64.trim()) {
-                    if let Ok(creds) = std::str::from_utf8(&decoded) {
-                        let pass = creds.split_once(':').map(|(_, p)| p).unwrap_or(creds);
-                        if constant_time_eq(pass.as_bytes(), expected_token.as_bytes()) {
-                            return true;
+        if let Some((name, val)) = h.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+                let trimmed_orig = val.trim();
+                let mut parts = trimmed_orig.splitn(2, |c: char| c.is_ascii_whitespace());
+                let scheme = parts.next().unwrap_or("");
+                let param = parts.next().unwrap_or("").trim();
+                if scheme.eq_ignore_ascii_case("basic") {
+                    if let Ok(decoded) = B64.decode(param) {
+                        if let Ok(creds) = std::str::from_utf8(&decoded) {
+                            let pass = creds.split_once(':').map(|(_, p)| p).unwrap_or(creds);
+                            if constant_time_eq(pass.as_bytes(), expected_token.as_bytes()) {
+                                return true;
+                            }
                         }
                     }
-                }
-            } else if let Some(bearer) = trimmed_orig.strip_prefix("Bearer ").or_else(|| trimmed_orig.strip_prefix("bearer ")) {
-                if constant_time_eq(bearer.trim().as_bytes(), expected_token.as_bytes()) {
+                } else if scheme.eq_ignore_ascii_case("bearer")
+                    && constant_time_eq(param.as_bytes(), expected_token.as_bytes())
+                {
                     return true;
                 }
             }
@@ -342,19 +346,46 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     let method = parts[0];
     let target = parts[1];
 
-    // Drain headers with strict count and line-size limits to avoid memory abuse.
+    // Drain headers with strict count and line-size limits to avoid memory abuse and smuggling.
     let mut headers = Vec::new();
     let mut line = String::new();
+    let mut saw_end = false;
     for _ in 0..64 {
         match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
-            Ok(0) => break,
-            Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => headers.push(std::mem::take(&mut line)),
+            Ok(0) => {
+                saw_end = true;
+                break;
+            }
+            Ok(_) if line == "\r\n" || line == "\n" => {
+                saw_end = true;
+                break;
+            }
+            Ok(_) => {
+                let raw_no_eol = line.trim_end_matches(&['\r', '\n'][..]);
+                if raw_no_eol.contains('\r') {
+                    let _ = write_forbidden(&mut client, "Invalid header line ending");
+                    return;
+                }
+                if let Some((k, _)) = raw_no_eol.split_once(':') {
+                    if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace()) {
+                        let _ = write_forbidden(&mut client, "Malformed header name");
+                        return;
+                    }
+                } else {
+                    let _ = write_forbidden(&mut client, "Malformed header line");
+                    return;
+                }
+                headers.push(std::mem::take(&mut line));
+            }
             Err(_) => {
                 let _ = write_forbidden(&mut client, "Header line too large");
                 return;
             }
         }
+    }
+    if !saw_end {
+        let _ = write_forbidden(&mut client, "Too many request headers");
+        return;
     }
 
     let (allowlist, profile, expected_token) = {
@@ -489,41 +520,123 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         return;
     }
 
-    // Reject Transfer-Encoding: chunked and conflicting/duplicate Content-Length (request smuggling guard).
-    if headers.iter().any(|h| h.to_ascii_lowercase().starts_with("transfer-encoding:")) {
-        let _ = write_forbidden(&mut client, "Transfer-Encoding is not permitted through proxy");
+    // Validate HTTP method token characters (RFC 9110 §5.6.2).
+    if method.is_empty()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    {
+        let _ = write_forbidden(&mut client, "Invalid HTTP method");
         return;
     }
-    let cl_values: Vec<usize> = headers
-        .iter()
-        .filter_map(|h| {
-            let lower = h.to_ascii_lowercase();
-            lower
-                .strip_prefix("content-length:")
-                .and_then(|v| v.trim().parse::<usize>().ok())
-        })
-        .collect();
-    if cl_values.len() > 1 && cl_values.windows(2).any(|w| w[0] != w[1]) {
-        let _ = write_forbidden(&mut client, "Conflicting Content-Length headers rejected");
-        return;
+
+    // Reject Transfer-Encoding: chunked and any invalid/duplicate Content-Length (request smuggling guard).
+    let mut content_length: usize = 0;
+    let mut seen_cl = false;
+    let mut content_encoding_present = false;
+    let mut is_form_encoded = false;
+    let mut connection_nominated: Vec<String> = Vec::new();
+    for h in &headers {
+        if let Some((k_raw, v_raw)) = h.split_once(':') {
+            let k = k_raw.trim().to_ascii_lowercase();
+            let v = v_raw.trim();
+            if k == "transfer-encoding" || k == "te" || k == "trailer" {
+                let _ = write_forbidden(&mut client, "Transfer-Encoding is not permitted through proxy");
+                return;
+            }
+            if k == "content-length" {
+                if seen_cl || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = write_forbidden(&mut client, "Invalid or duplicate Content-Length rejected");
+                    return;
+                }
+                let Ok(parsed_len) = v.parse::<usize>() else {
+                    let _ = write_forbidden(&mut client, "Content-Length overflow");
+                    return;
+                };
+                content_length = parsed_len;
+                seen_cl = true;
+            }
+            if k == "content-encoding" && !v.eq_ignore_ascii_case("identity") && !v.is_empty() {
+                content_encoding_present = true;
+            }
+            if k == "content-type" && v.to_ascii_lowercase().contains("application/x-www-form-urlencoded") {
+                is_form_encoded = true;
+            }
+            if k == "connection" {
+                for tok in v.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        connection_nominated.push(t);
+                    }
+                }
+            }
+        }
     }
-    let content_length: usize = cl_values.first().copied().unwrap_or(0);
     if content_length > MAX_HTTP_BODY_BYTES {
         let _ = write_forbidden(&mut client, "Request body exceeds proxy limit");
         return;
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        let _ = write_forbidden(&mut client, "Incomplete HTTP request body");
+    if profile != "human" && content_encoding_present && content_length > 0 {
+        record_block(&cfg, target, "Compressed HTTP request body rejected by DLP proxy", "ASI02");
+        let _ = write_forbidden(&mut client, "Compressed outbound request bodies are blocked by DLP proxy");
         return;
     }
-    // Scan plain HTTP request body for secret/token exfiltration when not in human mode.
-    if profile != "human" && !body.is_empty() {
-        let body_text = String::from_utf8_lossy(&body);
-        if !camel::scan_text(&body_text, &host_only).clean {
-            record_block(&cfg, target, "Secret/exfiltration payload blocked in HTTP request body", "ASI02");
-            let _ = write_forbidden(&mut client, "Blocked by Kestrel DLP Proxy");
-            return;
+    // Read body incrementally in bounded chunks rather than upfront MAX_HTTP_BODY_BYTES allocation.
+    let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+    if content_length > 0 {
+        let mut remaining = content_length;
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            match reader.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    let _ = write_forbidden(&mut client, "Incomplete HTTP request body");
+                    return;
+                }
+                Ok(n) => {
+                    body.extend_from_slice(&chunk[..n]);
+                    remaining -= n;
+                }
+                Err(_) => {
+                    let _ = write_forbidden(&mut client, "Incomplete HTTP request body");
+                    return;
+                }
+            }
+        }
+    }
+    // Scan plain HTTP request headers and body (plus percent-decoded form data) when not in human mode.
+    if profile != "human" {
+        for h in &headers {
+            if let Some((k_raw, v_raw)) = h.split_once(':') {
+                let k = k_raw.trim().to_ascii_lowercase();
+                if matches!(k.as_str(), "proxy-authorization" | "proxy-connection" | "connection" | "host" | "user-agent" | "accept" | "accept-encoding" | "accept-language" | "content-type" | "content-length") {
+                    continue;
+                }
+                if !camel::scan_text(v_raw.trim(), &host_only).clean {
+                    record_block(&cfg, target, "Secret/exfiltration payload blocked in HTTP request header", "ASI02");
+                    let _ = write_forbidden(&mut client, "Blocked by Kestrel DLP Proxy");
+                    return;
+                }
+            }
+        }
+        if !body.is_empty() {
+            let body_text = String::from_utf8_lossy(&body);
+            let form_decoded = if is_form_encoded {
+                let plus_spaced = body_text.replace('+', " ");
+                Url::parse(&format!("http://x/?{}", plus_spaced))
+                    .ok()
+                    .map(|u| u.query_pairs().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("&"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !camel::scan_text(&body_text, &host_only).clean
+                || (!form_decoded.is_empty() && !camel::scan_text(&form_decoded, &host_only).clean)
+            {
+                record_block(&cfg, target, "Secret/exfiltration payload blocked in HTTP request body", "ASI02");
+                let _ = write_forbidden(&mut client, "Blocked by Kestrel DLP Proxy");
+                return;
+            }
         }
     }
 
@@ -532,8 +645,18 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         let _ = write_forbidden(&mut client, "Invalid URL");
         return;
     };
+    if parsed.scheme() != "http" {
+        let _ = write_forbidden(&mut client, "Non-CONNECT proxy forwarding permits http:// only");
+        return;
+    }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addr = format!("{}:{}", parsed.host_str().unwrap_or(""), port);
+    let target_host_str = parsed.host_str().unwrap_or("");
+    let canonical_host_header = if port == 80 {
+        target_host_str.to_string()
+    } else {
+        format!("{}:{}", target_host_str, port)
+    };
+    let addr = format!("{}:{}", target_host_str, port);
     let resolved_http: Vec<SocketAddr> = addr
         .to_socket_addrs()
         .map(|it| it.collect())
@@ -554,15 +677,17 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     if let Ok(mut upstream) = TcpStream::connect_timeout(&resolved_http[0], Duration::from_secs(10)) {
         let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
-        let _ = write!(upstream, "{} {} HTTP/1.1\r\n", method, path_q);
+        let _ = write!(upstream, "{} {} HTTP/1.1\r\nHost: {}\r\n", method, path_q, canonical_host_header);
         for h in &headers {
-            let hl = h.to_ascii_lowercase();
-            if !hl.starts_with("proxy-connection:")
-                && !hl.starts_with("proxy-authorization:")
-                && !hl.starts_with("connection:")
+            let name = h.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase()).unwrap_or_default();
+            if matches!(
+                name.as_str(),
+                "host" | "proxy-connection" | "proxy-authorization" | "connection" | "keep-alive" | "upgrade" | "te" | "trailer"
+            ) || connection_nominated.iter().any(|c| c == &name)
             {
-                let _ = upstream.write_all(h.as_bytes());
+                continue;
             }
+            let _ = upstream.write_all(h.as_bytes());
         }
         let _ = upstream.write_all(b"Connection: close\r\n\r\n");
         if !body.is_empty() {

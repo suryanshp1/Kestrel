@@ -369,10 +369,16 @@ extension TabWebViewHost {
         case "zapRule":
             guard message.frameInfo.isMainFrame,
                   let rule = body["rule"] as? String,
+                  rule.count <= 512,
                   !rule.contains("\n"), !rule.contains("\r"), !rule.contains("\0") else { return }
+            let isInternal = Self.isTrustedInternalMessage(message)
+            // Block untrusted pages from injecting exception rules (#@#) or scriptlets (#+js / script:inject).
+            if !isInternal && (rule.contains("#@#") || rule.contains("#+js(") || rule.contains("script:inject")) {
+                return
+            }
             let frameHost = message.frameInfo.securityOrigin.host.lowercased()
             let ruleHost = rule.split(separator: "#", maxSplits: 1).first.map { String($0).lowercased() } ?? ""
-            if Self.isTrustedInternalMessage(message) || (!frameHost.isEmpty && ruleHost == frameHost) {
+            if isInternal || (!frameHost.isEmpty && ruleHost == frameHost) {
                 let s = store
                 Task.detached(priority: .utility) {
                     _ = KestrelCoreBridge.filtersAppendCustom(rule)

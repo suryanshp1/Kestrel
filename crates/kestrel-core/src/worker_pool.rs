@@ -50,8 +50,10 @@ pub struct WorkerPoolSummary {
 /// Applies strict RFC URL validation, adblock-rust pre-check, Q-LLM injection stripping,
 /// and deterministic Adaptive Fallback classification promoting protected/SPA URLs to WKWebView.
 pub fn run_batch(urls: Vec<String>, max_workers: usize, profile: &str) -> WorkerPoolSummary {
+    const MAX_BATCH_URLS: usize = 50;
     let t0 = Instant::now();
-    let cap = max_workers.clamp(1, 10);
+    let cap = max_workers.clamp(1, 5);
+    let urls: Vec<String> = urls.into_iter().take(MAX_BATCH_URLS).collect();
     let lightpanda_session: Option<Arc<Mutex<LightpandaSession>>> =
         LightpandaSession::try_spawn().map(|s| Arc::new(Mutex::new(s)));
     let lightpanda_available = lightpanda_session.is_some();
@@ -217,6 +219,9 @@ fn execute_single(
         "error"
     };
 
+    let safe_ax = camel::quarantine_markdown(&decision.snapshot.ax_text, &url);
+    stripped_injections += safe_ax.stripped_injections;
+
     WorkerTaskResult {
         url,
         status: status.into(),
@@ -232,7 +237,7 @@ fn execute_single(
         } else {
             None
         },
-        ax_text: decision.snapshot.ax_text,
+        ax_text: safe_ax.markdown,
         markdown: safe_md,
         stripped_injections,
     }
@@ -251,6 +256,9 @@ impl LightpandaSession {
         let bin = router::lightpanda_path()?;
         let port = TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
         let mut child = Command::new(bin)
+            .env_remove("KESTREL_MCP_TOKEN")
+            .env_remove("KESTREL_CDP_TOKEN")
+            .env_remove("KESTREL_VAULT_PASS")
             .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

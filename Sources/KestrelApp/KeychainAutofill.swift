@@ -71,13 +71,16 @@ enum KeychainAutofill {
     /// Injects stored credentials strictly into visible same-origin HTTPS inputs inside an isolated
     /// WKContentWorld so page JS cannot hook DOM setters/querySelector to intercept secrets.
     @MainActor
-    static func fillActivePage(webView: WKWebView) async -> [String: Any] {
+    static func fillActivePage(webView: WKWebView, expectedOrigin: String? = nil) async -> [String: Any] {
         guard let currentURL = webView.url?.absoluteString else {
             return ["ok": false, "injected": false, "reason": "No active URL", "secret_exposed_to_llm": false]
         }
         let origin = normalizeOrigin(currentURL)
         guard !origin.isEmpty else {
             return ["ok": false, "injected": false, "reason": "Autofill restricted to https:// origins", "secret_exposed_to_llm": false]
+        }
+        if let expected = expectedOrigin, origin != expected {
+            return ["ok": false, "injected": false, "origin": origin, "reason": "Origin changed after approval; autofill aborted", "secret_exposed_to_llm": false]
         }
         guard let cred = load(origin: origin) else {
             return ["ok": false, "injected": false, "origin": origin, "reason": "No Keychain credential stored for \(origin)", "secret_exposed_to_llm": false]

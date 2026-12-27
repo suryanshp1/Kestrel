@@ -212,24 +212,12 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn is_loopback_host(host: Option<&str>) -> bool {
-    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    let h = if lower.starts_with('[') {
-        lower.split(']').next().map(|s| format!("{}]", s)).unwrap_or_default()
-    } else {
-        lower.split(':').next().unwrap_or("").to_string()
-    };
-    matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+fn is_loopback_host(host: Option<&str>, expected_port: u16) -> bool {
+    util::is_valid_loopback_host(host, expected_port)
 }
 
 fn is_allowed_origin(origin: Option<&str>, allowlist: &[String]) -> bool {
-    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    allowlist.iter().any(|entry| entry.eq_ignore_ascii_case(raw))
+    util::is_allowed_origin(origin, allowlist)
 }
 
 fn verify_bearer(head: &util::HttpRequestHead, expected: Option<&str>) -> bool {
@@ -380,6 +368,7 @@ pub fn run_cdp_serve(opts: CdpServerOptions) -> io::Result<()> {
     let bound_port = listener.local_addr()?.port();
     let gui_live = mcp::is_socket_live();
 
+    let auth_required = opts.bearer_token.as_ref().is_some_and(|t| t.len() >= 32);
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -387,8 +376,12 @@ pub fn run_cdp_serve(opts: CdpServerOptions) -> io::Result<()> {
             "http_endpoint": format!("http://127.0.0.1:{}", bound_port),
             "ws_endpoint": format!("ws://127.0.0.1:{}/devtools/browser", bound_port),
             "gui_connected": gui_live,
-            "auth_required": opts.bearer_token.as_ref().is_some_and(|t| !t.is_empty()),
-            "exposure": "loopback-only + origin-guard (ASI07 compliant)",
+            "auth_required": auth_required,
+            "exposure": if auth_required {
+                "loopback-only + origin-guard + bearer-auth (ASI07 compliant)"
+            } else {
+                "loopback-only + origin-guard (no bearer token; pass --require-token or KESTREL_CDP_TOKEN)"
+            },
             "playwright": format!("chromium.connectOverCDP('ws://127.0.0.1:{}/devtools/browser')", bound_port),
             "puppeteer": format!("puppeteer.connect({{ browserWSEndpoint: 'ws://127.0.0.1:{}/devtools/browser' }})", bound_port)
         }))
@@ -435,7 +428,12 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
         return;
     };
 
-    if !is_loopback_host(head.header("host"))
+    if head.has_duplicate_security_headers() {
+        write_empty(&mut stream, "400 Bad Request");
+        return;
+    }
+
+    if !is_loopback_host(head.header("host"), bound_port)
         || !is_allowed_origin(head.header("origin"), &opts.allowed_origins)
     {
         write_empty(&mut stream, "403 Forbidden");
@@ -471,7 +469,7 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
         if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
             return;
         }
-        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
         let mut state = CdpConnState::new(bound_port, default_target);
         loop {
             match ws::read_server_frame(&mut reader, 8 * 1024 * 1024) {
@@ -527,6 +525,15 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
         ("PUT", "/json/new") | ("GET", "/json/new") => {
             let qs = query_string(&head.target);
             let target_url = if qs.is_empty() { "about:blank" } else { qs };
+            if target_url != "about:blank" {
+                let guard = url_guard::validate_url(target_url, "agent_readonly");
+                if !guard.allowed {
+                    let reason = guard.reason.unwrap_or_else(|| "Blocked by Kestrel URL Guard".into());
+                    let _ = camel::audit_append("cdp", "http", "create_target", target_url, "blocked", &reason);
+                    write_json(&mut stream, "403 Forbidden", &json!({ "error": reason }));
+                    return;
+                }
+            }
             match call_gui("cdp_create_target", json!({ "url": target_url })) {
                 Ok(res) => {
                     let id = res.get("targetId").and_then(Value::as_str).unwrap_or("");
@@ -766,12 +773,20 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         "Target.createTarget" => {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("about:blank");
             let bg = params.get("background").and_then(Value::as_bool).unwrap_or(false);
-            let _ = camel::audit_append("cdp", "playwright", "create_target", url, "ok", "Native WKWebView CDP target");
+            if url != "about:blank" {
+                let guard = url_guard::validate_url(url, "agent_readonly");
+                if !guard.allowed {
+                    let reason = guard.reason.unwrap_or_else(|| "Blocked by Kestrel URL Guard".into());
+                    let _ = camel::audit_append("cdp", "playwright", "create_target", url, "blocked", &reason);
+                    return cdp_err(id, session_id, -32000, &reason);
+                }
+            }
             match call_gui("cdp_create_target", json!({ "url": url, "background": bg })) {
                 Ok(res) => {
                     let tid = res.get("targetId").and_then(Value::as_str).unwrap_or("").to_string();
                     let live_url = res.get("url").and_then(Value::as_str).unwrap_or(url).to_string();
                     let title = res.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                    let _ = camel::audit_append("cdp", "playwright", "create_target", &live_url, "ok", "Native WKWebView CDP target");
                     state.default_target_id = Some(tid.clone());
                     state.target_urls.insert(tid.clone(), live_url.clone());
                     let info = target_info_json(&tid, &title, &live_url, state.auto_attach);
@@ -945,8 +960,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         }
         "Page.navigate" => {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-            let is_blank = url == "about:blank" || url.starts_with("kestrel://");
-            if !is_blank {
+            if url != "about:blank" {
                 let guard = url_guard::validate_url(url, "agent_readonly");
                 if !guard.allowed {
                     let reason = guard.reason.unwrap_or_else(|| "Blocked by Kestrel URL Guard".into());
@@ -1369,13 +1383,16 @@ mod tests {
 
     #[test]
     fn enforces_loopback_host_and_origin_guard() {
-        assert!(is_loopback_host(Some("127.0.0.1:9222")));
-        assert!(is_loopback_host(Some("localhost:9222")));
-        assert!(is_loopback_host(Some("[::1]:9222")));
-        assert!(!is_loopback_host(Some("evil.example:9222")));
-        assert!(!is_loopback_host(None));
+        assert!(is_loopback_host(Some("127.0.0.1:9222"), 9222));
+        assert!(is_loopback_host(Some("localhost:9222"), 9222));
+        assert!(is_loopback_host(Some("[::1]:9222"), 9222));
+        assert!(!is_loopback_host(Some("[::1]evil.example"), 9222));
+        assert!(!is_loopback_host(Some("127.0.0.1:9999"), 9222));
+        assert!(!is_loopback_host(Some("evil.example:9222"), 9222));
+        assert!(!is_loopback_host(None, 9222));
 
         assert!(is_allowed_origin(None, &[]));
+        assert!(!is_allowed_origin(Some(""), &[]));
         assert!(!is_allowed_origin(Some("https://evil.example"), &[]));
         assert!(is_allowed_origin(
             Some("http://localhost:3000"),
