@@ -104,7 +104,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 
 - **macOS 15.4+ (Sequoia)** on Apple Silicon (`arm64`)
 - **Rust** stable toolchain (`rustup`, tested with `1.92.0`)
-- **Swift 6.2+** (Xcode or macOS Command Line Tools; `make test-swift` handles CLT-only setups automatically)
+- **Swift 6.1+** (Xcode 16.3+ or macOS Command Line Tools; `make test-swift` handles CLT-only setups automatically)
 
 ## Quick Start
 

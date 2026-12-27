@@ -874,9 +874,7 @@ final class AgentEngine {
                     self.onLiveFrameUpdated?(nil, "LIVE · VISUAL LANE", norm, true)
                     let waiter = NavigationWaiter()
                     await waiter.wait(on: wv, url: url, timeoutSeconds: 5.0)
-                    let snapImage = await withCheckedContinuation { (cont: CheckedContinuation<NSImage?, Never>) in
-                        wv.takeSnapshot(with: nil) { img, _ in cont.resume(returning: img) }
-                    }
+                    let snapImage = try? await wv.takeSnapshot(configuration: nil)
                     self.onLiveFrameUpdated?(snapImage, "CAPTURED · VISUAL LANE", norm, true)
                     if let snap = try? await wv.evaluateJavaScript(KestrelWebScripts.axSnapshotJS) as? String,
                        let sd = snap.data(using: .utf8),
