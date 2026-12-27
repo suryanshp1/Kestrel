@@ -128,6 +128,60 @@ extension TabWebViewHost {
             default: break
             }
             pushDownloadsToInternalPage()
+        case "getStorageUsage":
+            pushStorageUsageToInternalPage()
+        case "setRetentionPolicy":
+            guard let store else { return }
+            if store.isPrivate {
+                sendFeedback(id: "data-feedback", message: "Retention settings apply to normal profiles (Private mode clears itself on close).", kind: "warn")
+                return
+            }
+            var next = store.dataMaintenance.policy
+            if let v = body["autoCleanEnabled"] as? Bool { next.autoCleanEnabled = v }
+            if let v = (body["cacheRetentionDays"] as? NSNumber)?.intValue { next.cacheRetentionDays = v }
+            if let v = (body["downloadHistoryDays"] as? NSNumber)?.intValue { next.downloadHistoryDays = v }
+            if let v = (body["auditRetentionDays"] as? NSNumber)?.intValue { next.auditRetentionDays = v }
+            if let v = (body["auditMaxBytes"] as? NSNumber)?.uint64Value { next.auditMaxBytes = v }
+            if let v = (body["idleSiteDataDays"] as? NSNumber)?.intValue { next.idleSiteDataDays = v }
+            if let v = body["clearLogsOnQuit"] as? Bool { next.clearLogsOnQuit = v }
+            store.dataMaintenance.updatePolicy(next)
+            sendFeedback(id: "data-feedback", message: "Saved retention policy.", kind: "ok")
+            pushStorageUsageToInternalPage()
+        case "runRetentionNow":
+            guard let store else { return }
+            if store.isPrivate {
+                sendFeedback(id: "data-feedback", message: "Private windows already clear automatically on close.", kind: "warn")
+                return
+            }
+            sendFeedback(id: "data-feedback", message: "Running retention cleanup…", kind: "warn")
+            Task { @MainActor [weak self] in
+                let res = await store.dataMaintenance.runAutoRetentionIfDue(force: true)
+                self?.sendFeedback(id: "data-feedback", message: res.formattedSummary(prefix: "Cleaned"), kind: "ok")
+                self?.pushStorageUsageToInternalPage()
+            }
+        case "clearBrowsingData":
+            guard let store else { return }
+            let range = (body["range"] as? String).flatMap(ClearTimeRange.init(rawValue:)) ?? .allTime
+            let req = ClearDataRequest(
+                range: range,
+                allProfiles: (body["allProfiles"] as? Bool) ?? false,
+                caches: (body["caches"] as? Bool) ?? false,
+                runtimeLogsAndClosedTabs: (body["runtimeLogsAndClosedTabs"] as? Bool) ?? false,
+                downloadHistory: (body["downloadHistory"] as? Bool) ?? false,
+                siteDataAndCookies: (body["siteDataAndCookies"] as? Bool) ?? false,
+                auditLog: (body["auditLog"] as? Bool) ?? false,
+                downloadedFilters: (body["downloadedFilters"] as? Bool) ?? false
+            )
+            sendFeedback(id: "data-feedback", message: "Deleting selected browsing data…", kind: "warn")
+            Task { @MainActor [weak self] in
+                let res = await store.dataMaintenance.clear(request: req)
+                self?.sendFeedback(
+                    id: "data-feedback",
+                    message: res.formattedSummary(prefix: "Deleted"),
+                    kind: res.auditBlockedByMDM ? "warn" : "ok"
+                )
+                self?.hydrateInternalDashboard()
+            }
         case "killAllAgents":
             actionHandler?.triggerKillSwitch()
             hydrateInternalDashboard()

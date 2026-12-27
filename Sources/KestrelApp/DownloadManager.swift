@@ -252,6 +252,47 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         notifyChange()
     }
 
+    /// Removes finished download metadata finished strictly before `cutoff`.
+    /// Never removes in-progress downloads or actual files on disk.
+    @discardableResult
+    func pruneFinished(olderThan cutoff: Date) -> Int {
+        let toRemove = items.filter { item in
+            guard item.status != .inProgress else { return false }
+            return (item.finishedAt ?? item.startedAt) < cutoff
+        }
+        guard !toRemove.isEmpty else { return 0 }
+        let removeIDs = Set(toRemove.map(\.id))
+        for id in removeIDs { resumeDataByID.removeValue(forKey: id) }
+        items.removeAll { removeIDs.contains($0.id) }
+        scheduleSave()
+        notifyChange()
+        return toRemove.count
+    }
+
+    /// Removes finished download metadata finished at or after `cutoff` (for manual time-range clears).
+    /// Never removes in-progress downloads or actual files on disk.
+    @discardableResult
+    func clearFinished(since cutoff: Date?) -> Int {
+        let toRemove = items.filter { item in
+            guard item.status != .inProgress else { return false }
+            guard let cutoff else { return true }
+            return (item.finishedAt ?? item.startedAt) >= cutoff
+        }
+        guard !toRemove.isEmpty else { return 0 }
+        let removeIDs = Set(toRemove.map(\.id))
+        for id in removeIDs { resumeDataByID.removeValue(forKey: id) }
+        items.removeAll { removeIDs.contains($0.id) }
+        scheduleSave()
+        notifyChange()
+        return toRemove.count
+    }
+
+    var historyFileBytes: UInt64 {
+        guard !isPrivate else { return 0 }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: Self.historyURL.path)
+        return (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
     func recordExternalDownload(filename: String, destinationURL: URL, bytes: Int64, sourceURL: String = "") {
         let item = DownloadItem(
             id: UUID(),

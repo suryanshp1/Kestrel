@@ -45,6 +45,7 @@ final class BrowserStore {
     var themeAccentHex: String
     var themeAppearance: ThemeAppearance
     let downloadManager: DownloadManager
+    let dataMaintenance: DataMaintenanceService
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -118,6 +119,7 @@ final class BrowserStore {
         self.themeAccentHex = KestrelTheme.currentAccentHex
         self.themeAppearance = KestrelTheme.currentAppearance
         self.downloadManager = DownloadManager(isPrivate: isPrivate)
+        self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate, mdm: mdmPolicy)
 
         if isPrivate {
             let privateID = UUID()
@@ -132,6 +134,7 @@ final class BrowserStore {
             self.spaces = [privateSpace]
             self.activeSpaceID = privateID
             self.downloadManager.store = self
+            self.dataMaintenance.store = self
             self.compiledRuleLists = sharedRuleLists
             if let sharedShieldStats {
                 self.latestShieldStats = sharedShieldStats
@@ -158,6 +161,7 @@ final class BrowserStore {
         self.spaces = [personal, work, sandbox]
         self.activeSpaceID = personalID
         self.downloadManager.store = self
+        self.dataMaintenance.store = self
 
         if let saved = Self.loadState() {
             if !saved.spaces.isEmpty {
@@ -213,6 +217,7 @@ final class BrowserStore {
 
         compileContentRuleLists()
         startHibernationLoop()
+        dataMaintenance.startScheduler()
         refreshShieldStats(force: true)
     }
 
@@ -221,10 +226,43 @@ final class BrowserStore {
         hibernationTimer = nil
         downloadManager.shutdown()
         if isPrivate {
+            dataMaintenance.stopScheduler()
             clearEphemeralData()
             return
         }
+        dataMaintenance.runQuitCleanupIfNeeded()
         saveState(sync: true)
+    }
+
+    var totalRuntimeLogCount: Int {
+        agentEventRing.count + networkRing.count + consoleRing.count + shieldBlockRing.count + workerRunRing.count
+    }
+
+    func clearRuntimeLogs() {
+        agentEventRing.clear()
+        networkRing.clear()
+        consoleRing.clear()
+        shieldBlockRing.clear()
+        workerRunRing.clear()
+        currentRunAccess = RunDataAccessSummary()
+        markDirty([.logs, .agents, .shield, .data])
+    }
+
+    func clearRecentlyClosed() {
+        recentlyClosed.removeAll()
+        markDirty([.tabs, .data])
+    }
+
+    func allPersistentDataStores() -> [WKWebsiteDataStore] {
+        guard !isPrivate else { return Array(ephemeralStoreCache.values) }
+        var seen: Set<UUID> = []
+        var stores: [WKWebsiteDataStore] = []
+        for sp in spaces where !sp.isEphemeral {
+            guard let sid = sp.dataStoreID, !seen.contains(sid) else { continue }
+            seen.insert(sid)
+            stores.append(dataStore(for: sp))
+        }
+        return stores
     }
 
     func clearEphemeralData() {
@@ -696,6 +734,9 @@ final class BrowserStore {
                 tokens: 0, owasp: nil
             )
             self?.notifyChange()
+            Task { @MainActor in
+                await DataMaintenanceService.gcStaleContentRuleLists(keepingHash: hash)
+            }
             completion?()
         }
     }
@@ -877,6 +918,9 @@ final class BrowserStore {
         if let url {
             tabs[idx].urlString = url
             dirty.insert(.tabs)
+            if !isPrivate {
+                dataMaintenance.recordOriginVisit(urlString: url)
+            }
         }
         if let title, !title.isEmpty {
             tabs[idx].title = title
@@ -978,6 +1022,7 @@ final class BrowserStore {
         switch hash {
         case "shields": return "Shields"
         case "downloads": return "Downloads"
+        case "data", "privacy", "storage": return "Data & Privacy"
         case "profiles", "spaces", "settings": return "Profiles"
         case "extensions": return "Extensions"
         case "import": return "Import"

@@ -467,6 +467,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             downloadsPopover?.reload()
             for host in hosts.values { host.pushDownloadsToInternalPage() }
         }
+        if flags.contains(.data) {
+            for host in hosts.values { host.pushStorageUsageToInternalPage() }
+        }
         if flags.contains(.theme) {
             applyThemeUpdate()
         }

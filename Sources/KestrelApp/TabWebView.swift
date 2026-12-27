@@ -58,7 +58,7 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeTask.didReceive(resp)
             urlSchemeTask.didFinish()
             return
-        } else if rel.isEmpty || ["start", "shields", "downloads", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
+        } else if rel.isEmpty || ["start", "shields", "downloads", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
         let fileURL = webRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
@@ -428,11 +428,43 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let dm = self.store?.downloadManager {
                 payload["downloads"] = dm.payloadDictionary()
             }
+            if let s = self.store {
+                payload["storage"] = StorageUsageSnapshot(
+                    downloadsMetaBytes: s.downloadManager.historyFileBytes,
+                    downloadsCount: s.downloadManager.items.count,
+                    recentlyClosedCount: s.recentlyClosed.count,
+                    runtimeLogCount: s.totalRuntimeLogCount,
+                    lastCacheSweepAt: s.dataMaintenance.lastCacheSweepAt,
+                    lastAutoCleanAt: s.dataMaintenance.lastAutoCleanAt
+                ).toPayloadDictionary(
+                    policy: s.dataMaintenance.policy,
+                    disableAuditClear: s.mdm.disableAuditClear,
+                    isPrivate: s.isPrivate
+                )
+            }
 
             if let data = try? JSONSerialization.data(withJSONObject: payload),
                let json = String(data: data, encoding: .utf8) {
                 _ = try? await self.webView.evaluateJavaScript("window.__kestrelHydrate && window.__kestrelHydrate(\(json));")
             }
+            self.pushStorageUsageToInternalPage()
+        }
+    }
+
+    func pushStorageUsageToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let store else { return }
+        Task { @MainActor [weak self] in
+            let usage = await store.dataMaintenance.measureUsage()
+            guard let self, self.webView.url?.absoluteString.hasPrefix("kestrel://") == true else { return }
+            let dict = usage.toPayloadDictionary(
+                policy: store.dataMaintenance.policy,
+                disableAuditClear: store.mdm.disableAuditClear,
+                isPrivate: store.isPrivate
+            )
+            guard let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            _ = try? await self.webView.evaluateJavaScript("window.__kestrelUpdateStorage && window.__kestrelUpdateStorage(\(json));")
         }
     }
 

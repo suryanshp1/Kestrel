@@ -186,6 +186,21 @@ enum KestrelCoreBridge {
             ?? AuditVerifyDTO(valid: false, entry_count: 0, broken_at_id: "decode-error", head_hash: "")
     }
 
+    static func auditPrune(maxAgeDays: UInt32, maxBytes: UInt64) -> AuditPruneDTO {
+        decode(AuditPruneDTO.self, json: takeString(kestrel_audit_log_prune(maxAgeDays, maxBytes)))
+            ?? AuditPruneDTO(pruned_entries: 0, kept_entries: 0, reclaimed_bytes: 0, prior_head_hash: "", new_head_hash: "")
+    }
+
+    static func auditClear() -> AuditPruneDTO {
+        decode(AuditPruneDTO.self, json: takeString(kestrel_audit_log_clear()))
+            ?? AuditPruneDTO(pruned_entries: 0, kept_entries: 0, reclaimed_bytes: 0, prior_head_hash: "", new_head_hash: "GENESIS")
+    }
+
+    static func storageStats() -> RustStorageStatsDTO {
+        decode(RustStorageStatsDTO.self, json: takeString(kestrel_storage_stats()))
+            ?? RustStorageStatsDTO(audit_bytes: 0, filter_cache_bytes: 0, custom_rules_bytes: 0, audit_path: "")
+    }
+
     static func detectBrowsers() -> [DetectedBrowserDTO] {
         decode([DetectedBrowserDTO].self, json: takeString(kestrel_importer_detect())) ?? []
     }
@@ -219,6 +234,11 @@ enum KestrelCoreBridge {
         rule.withCString { cRule in
             takeString(kestrel_filters_append_custom(cRule))
         }
+    }
+
+    static func filtersClearDownloaded() -> FilterClearDTO {
+        decode(FilterClearDTO.self, json: takeString(kestrel_filters_clear_downloaded()))
+            ?? FilterClearDTO(removed_files: 0, reclaimed_bytes: 0)
     }
 
     static func poolRunJSON(urls: [String], maxWorkers: UInt32 = 5, profile: String = "agent_readonly") -> String {

@@ -8,6 +8,8 @@ struct MDMPolicy: Sendable {
     let allowedDomains: [String]
     let minPolicy: AgentPolicy?
     let hibernationMinutes: Int
+    let disableAuditClear: Bool
+    let maxCacheRetentionDays: Int?
 
     static func current() -> MDMPolicy {
         let defaults = UserDefaults.standard
@@ -17,16 +19,20 @@ struct MDMPolicy: Sendable {
         let minPolRaw = defaults.string(forKey: "KestrelMinPolicy")
         let minPol = minPolRaw.flatMap(AgentPolicy.init(rawValue:))
         let hibMin = defaults.object(forKey: "KestrelHibernationMinutes") as? Int ?? 15
+        let disableAuditClear = defaults.bool(forKey: "KestrelDisableAuditClear")
+        let maxCacheDays = (defaults.object(forKey: "KestrelMaxCacheRetentionDays") as? Int).map { max(1, $0) }
         return MDMPolicy(
             disableAgentMode: disableAgent,
             forceDLP: forceDLP,
             allowedDomains: allowed,
             minPolicy: minPol,
-            hibernationMinutes: max(1, hibMin)
+            hibernationMinutes: max(1, hibMin),
+            disableAuditClear: disableAuditClear,
+            maxCacheRetentionDays: maxCacheDays
         )
     }
 
     var isManaged: Bool {
-        disableAgentMode || forceDLP || !allowedDomains.isEmpty || minPolicy != nil
+        disableAgentMode || forceDLP || !allowedDomains.isEmpty || minPolicy != nil || disableAuditClear || maxCacheRetentionDays != nil
     }
 }

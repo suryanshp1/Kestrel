@@ -77,6 +77,32 @@
       askBeforeDownload: false,
       isPrivate: false
     },
+    storage: {
+      webCacheBytes: 0,
+      downloadsMetaBytes: 0,
+      downloadsCount: 0,
+      auditBytes: 0,
+      filterCacheBytes: 0,
+      customRulesBytes: 0,
+      totalReclaimableBytes: 0,
+      staleRuleListCount: 0,
+      recentlyClosedCount: 0,
+      runtimeLogCount: 0,
+      originIndexCount: 0,
+      lastCacheSweepAt: null,
+      lastAutoCleanAt: null,
+      disableAuditClear: false,
+      isPrivate: false,
+      policy: {
+        autoCleanEnabled: true,
+        cacheRetentionDays: 7,
+        downloadHistoryDays: 14,
+        auditRetentionDays: 14,
+        auditMaxBytes: 10485760,
+        idleSiteDataDays: 0,
+        clearLogsOnQuit: false
+      }
+    },
     theme: {
       accentHex: '#1F4B43',
       lightHex: '#1F4B43',
@@ -126,7 +152,8 @@
     if (v === 'spaces') return 'profiles';
     if (v === 'agents') return 'automation';
     if (v === 'settings') return 'profiles';
-    if (['home', 'shields', 'downloads', 'profiles', 'extensions', 'import', 'automation'].includes(v)) return v;
+    if (v === 'privacy' || v === 'storage') return 'data';
+    if (['home', 'shields', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
     return 'home';
   }
 
@@ -135,6 +162,7 @@
     shields: 'Shields',
     downloads: 'Downloads',
     profiles: 'Profiles',
+    data: 'Data & Privacy',
     extensions: 'Extensions',
     import: 'Import',
     automation: 'Automation'
@@ -144,6 +172,7 @@
     shields: 'Blocks ads and trackers privately on this Mac.',
     downloads: 'Track active downloads, open saved files, or choose your save folder.',
     profiles: 'Customize appearance and keep logins, cookies, and history separate.',
+    data: 'Delete caches, logs, and browsing data, or set automatic retention to stay light.',
     extensions: 'Manage browser extensions compatible with macOS WebKit.',
     import: 'Read bookmarks directly from other browsers on this Mac.',
     automation: 'Optional AI tools and safety permissions. Nothing runs without you.'
@@ -176,6 +205,13 @@
     if (incoming.downloads && typeof incoming.downloads === 'object') {
       state.downloads = { ...state.downloads, ...incoming.downloads };
     }
+    if (incoming.storage && typeof incoming.storage === 'object') {
+      state.storage = {
+        ...state.storage,
+        ...incoming.storage,
+        policy: { ...state.storage.policy, ...(incoming.storage.policy || {}) }
+      };
+    }
     if (typeof incoming.hibernationMinutes === 'number') {
       const hm = document.getElementById('hib-minutes');
       if (hm) hm.value = String(incoming.hibernationMinutes);
@@ -194,6 +230,16 @@
     if (!incomingDownloads || typeof incomingDownloads !== 'object') return;
     state.downloads = { ...state.downloads, ...incomingDownloads };
     renderDownloads();
+  };
+
+  window.__kestrelUpdateStorage = (incomingStorage) => {
+    if (!incomingStorage || typeof incomingStorage !== 'object') return;
+    state.storage = {
+      ...state.storage,
+      ...incomingStorage,
+      policy: { ...state.storage.policy, ...(incomingStorage.policy || {}) }
+    };
+    renderStorage();
   };
 
   function isEffectiveDarkMode(appearance) {
@@ -846,11 +892,78 @@
     }
   }
 
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  }
+
+  function renderStorage() {
+    const s = state.storage || {};
+    const p = s.policy || {};
+    const setTxt = (id, text) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = text;
+    };
+    setTxt('data-fact-total', formatBytes(s.totalReclaimableBytes));
+    setTxt('data-fact-cache', formatBytes(s.webCacheBytes));
+    setTxt('data-fact-audit', formatBytes(s.auditBytes));
+    setTxt('data-fact-filters', formatBytes(s.filterCacheBytes));
+
+    const staleNote = s.staleRuleListCount > 0 ? ` · ${s.staleRuleListCount} stale rule slot(s)` : '';
+    setTxt('clr-logs-meta', `${s.recentlyClosedCount || 0} closed tabs, ${s.runtimeLogCount || 0} runtime log entries${staleNote}`);
+    setTxt('clr-downloads-meta', `${s.downloadsCount || 0} entries (${formatBytes(s.downloadsMetaBytes)}) — never deletes saved files`);
+
+    const auditCb = document.getElementById('clr-audit');
+    if (auditCb) {
+      auditCb.disabled = Boolean(s.disableAuditClear);
+      if (s.disableAuditClear) auditCb.checked = false;
+    }
+    setTxt(
+      'clr-audit-meta',
+      s.disableAuditClear
+        ? 'Locked by managed MDM policy'
+        : `Clears the entire hash-chained session audit log (${formatBytes(s.auditBytes)})`
+    );
+
+    const retEnabled = document.getElementById('ret-enabled');
+    const retCache = document.getElementById('ret-cache-days');
+    const retDl = document.getElementById('ret-download-days');
+    const retAudit = document.getElementById('ret-audit-days');
+    const retSite = document.getElementById('ret-site-days');
+    const retQuit = document.getElementById('ret-clear-quit');
+
+    if (retEnabled) retEnabled.checked = Boolean(p.autoCleanEnabled);
+    if (retCache) retCache.value = String(p.cacheRetentionDays ?? 7);
+    if (retDl) retDl.value = String(p.downloadHistoryDays ?? 14);
+    if (retAudit) retAudit.value = String(p.auditRetentionDays ?? 14);
+    if (retSite) retSite.value = String(p.idleSiteDataDays ?? 0);
+    if (retQuit) retQuit.checked = Boolean(p.clearLogsOnQuit);
+
+    const noteParts = [];
+    if (s.lastAutoCleanAt) {
+      const dt = new Date(s.lastAutoCleanAt);
+      if (!Number.isNaN(dt.getTime())) noteParts.push('Last auto-clean: ' + dt.toLocaleString());
+    }
+    if (s.lastCacheSweepAt) {
+      const dt = new Date(s.lastCacheSweepAt);
+      if (!Number.isNaN(dt.getTime())) noteParts.push('Last cache sweep: ' + dt.toLocaleDateString());
+    }
+    if (p.idleSiteDataDays > 0) {
+      noteParts.push(`Tracking ${s.originIndexCount || 0} origin(s) for idle expiry (pinned & active tabs protected)`);
+    }
+    setTxt('ret-status-note', noteParts.length ? noteParts.join(' · ') : 'No automatic cleanup recorded yet.');
+  }
+
   function renderAll() {
     renderNTP();
     renderFacts();
     renderTheme();
     renderDownloads();
+    renderStorage();
     renderSpaces();
     renderShieldLayers();
     renderShieldExceptions();
@@ -1113,6 +1226,61 @@
   document.getElementById('btn-dl-clear')?.addEventListener('click', () => postNative('downloadAction', { action: 'clearFinished' }));
   document.getElementById('dl-ask-before')?.addEventListener('change', (ev) => {
     postNative('downloadAction', { action: 'setAskBefore', enabled: Boolean(ev.target.checked) });
+  });
+
+  // Data & Storage Retention controls
+  function sendRetentionPolicyUpdate() {
+    const payload = {
+      autoCleanEnabled: Boolean(document.getElementById('ret-enabled')?.checked),
+      cacheRetentionDays: Number(document.getElementById('ret-cache-days')?.value || 0),
+      downloadHistoryDays: Number(document.getElementById('ret-download-days')?.value || 0),
+      auditRetentionDays: Number(document.getElementById('ret-audit-days')?.value || 0),
+      idleSiteDataDays: Number(document.getElementById('ret-site-days')?.value || 0),
+      clearLogsOnQuit: Boolean(document.getElementById('ret-clear-quit')?.checked)
+    };
+    state.storage.policy = { ...state.storage.policy, ...payload };
+    if (hasNativeBridge) postNative('setRetentionPolicy', payload);
+    else window.__kestrelFeedback('data-feedback', 'Preview mode: retention policy updated.', 'ok');
+    renderStorage();
+  }
+
+  ['ret-enabled', 'ret-cache-days', 'ret-download-days', 'ret-audit-days', 'ret-site-days', 'ret-clear-quit'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', sendRetentionPolicyUpdate);
+  });
+
+  document.getElementById('btn-data-refresh')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('getStorageUsage');
+    else window.__kestrelFeedback('data-feedback', 'Preview mode: storage usage refreshed.', 'ok');
+  });
+
+  document.getElementById('btn-data-run-retention')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('runRetentionNow');
+    else window.__kestrelFeedback('data-feedback', 'Preview mode: auto-retention sweep complete.', 'ok');
+  });
+
+  document.getElementById('btn-data-clear')?.addEventListener('click', () => {
+    const req = {
+      range: document.getElementById('clear-range')?.value || 'allTime',
+      allProfiles: (document.getElementById('clear-scope')?.value || 'current') === 'all',
+      caches: Boolean(document.getElementById('clr-caches')?.checked),
+      runtimeLogsAndClosedTabs: Boolean(document.getElementById('clr-logs')?.checked),
+      downloadHistory: Boolean(document.getElementById('clr-downloads')?.checked),
+      siteDataAndCookies: Boolean(document.getElementById('clr-sitedata')?.checked),
+      downloadedFilters: Boolean(document.getElementById('clr-filters')?.checked),
+      auditLog: Boolean(document.getElementById('clr-audit')?.checked)
+    };
+    if (!req.caches && !req.runtimeLogsAndClosedTabs && !req.downloadHistory && !req.siteDataAndCookies && !req.downloadedFilters && !req.auditLog) {
+      window.__kestrelFeedback('data-feedback', 'Select at least one category to delete.', 'warn');
+      return;
+    }
+    if ((req.siteDataAndCookies || req.auditLog) && hasNativeBridge) {
+      const warnParts = [];
+      if (req.siteDataAndCookies) warnParts.push('sign you out of websites and clear site storage');
+      if (req.auditLog) warnParts.push('permanently clear the full activity audit log');
+      if (!window.confirm('This will ' + warnParts.join(' and ') + '. Continue?')) return;
+    }
+    if (hasNativeBridge) postNative('clearBrowsingData', req);
+    else window.__kestrelFeedback('data-feedback', 'Preview mode: selected browsing data deleted.', 'ok');
   });
 
   document.getElementById('btn-update-filters')?.addEventListener('click', () => {

@@ -251,6 +251,35 @@ pub extern "C" fn kestrel_audit_log_verify() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn kestrel_audit_log_prune(max_age_days: u32, max_bytes: u64) -> *mut c_char {
+    ffi_guard_string(move || {
+        let res = camel::audit_prune(max_age_days, max_bytes);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kestrel_audit_log_clear() -> *mut c_char {
+    ffi_guard_string(|| {
+        let res = camel::audit_clear();
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kestrel_storage_stats() -> *mut c_char {
+    ffi_guard_string(|| {
+        json!({
+            "audit_bytes": camel::audit_file_bytes(),
+            "filter_cache_bytes": filters::downloaded_cache_bytes(),
+            "custom_rules_bytes": filters::custom_rules_bytes(),
+            "audit_path": camel::audit_log_path().to_string_lossy()
+        })
+        .to_string()
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn kestrel_router_classify(
     url: *const c_char,
     http_status: u32,
@@ -316,6 +345,14 @@ pub extern "C" fn kestrel_filters_append_custom(rule: *const c_char) -> *mut c_c
         Ok(summary) => to_c_string(serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into())),
         Err(e) => to_c_string(json!({ "error": e }).to_string()),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn kestrel_filters_clear_downloaded() -> *mut c_char {
+    ffi_guard_string(|| {
+        let res = filters::clear_downloaded_lists();
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]

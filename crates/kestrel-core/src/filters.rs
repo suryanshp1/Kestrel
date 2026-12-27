@@ -23,6 +23,13 @@ pub struct FilterUpdateSummary {
     pub shield_summary: shield::ShieldInitSummary,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterClearResult {
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+    pub shield_summary: shield::ShieldInitSummary,
+}
+
 pub fn filters_dir() -> PathBuf {
     let base = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -210,5 +217,83 @@ pub fn update_filter_lists() -> FilterUpdateSummary {
         failed_lists,
         total_cached_rules,
         shield_summary,
+    }
+}
+
+pub fn downloaded_cache_bytes() -> u64 {
+    downloaded_cache_bytes_at(&filters_dir())
+}
+
+fn downloaded_cache_bytes_at(dir: &std::path::Path) -> u64 {
+    default_specs()
+        .into_iter()
+        .filter(|(_, _, url, _)| !url.is_empty())
+        .map(|(_, _, _, filename)| fs::metadata(dir.join(filename)).map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+
+pub fn custom_rules_bytes() -> u64 {
+    fs::metadata(filters_dir().join("custom.txt"))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+/// Removes only downloaded third-party filter lists; preserves user-authored `custom.txt`.
+pub fn clear_downloaded_lists() -> FilterClearResult {
+    let (removed_files, reclaimed_bytes) = clear_downloaded_lists_at(&filters_dir());
+    let remaining = load_cached_rules_text();
+    let shield_summary = shield::init_shield(&remaining, true);
+    FilterClearResult {
+        removed_files,
+        reclaimed_bytes,
+        shield_summary,
+    }
+}
+
+fn clear_downloaded_lists_at(dir: &std::path::Path) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut reclaimed = 0u64;
+    for (_, _, url, filename) in default_specs() {
+        // Never delete custom.txt (empty URL marks user-authored rules).
+        if url.is_empty() {
+            continue;
+        }
+        let path = dir.join(filename);
+        if let Ok(meta) = fs::metadata(&path) {
+            let size = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+                reclaimed += size;
+            }
+        }
+    }
+    (removed, reclaimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_downloaded_lists_preserves_custom_rules() {
+        let dir = std::env::temp_dir().join(format!("kestrel-filters-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("easylist.txt"), "||ads.example^\n").unwrap();
+        fs::write(dir.join("easyprivacy.txt"), "||track.example^\n").unwrap();
+        fs::write(dir.join("custom.txt"), "example.com##.banner\n").unwrap();
+
+        assert!(downloaded_cache_bytes_at(&dir) > 0);
+        let (removed, reclaimed) = clear_downloaded_lists_at(&dir);
+        assert_eq!(removed, 2);
+        assert!(reclaimed > 0);
+        assert!(!dir.join("easylist.txt").exists());
+        assert!(!dir.join("easyprivacy.txt").exists());
+        assert_eq!(downloaded_cache_bytes_at(&dir), 0);
+        assert!(dir.join("custom.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("custom.txt")).unwrap(),
+            "example.com##.banner\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

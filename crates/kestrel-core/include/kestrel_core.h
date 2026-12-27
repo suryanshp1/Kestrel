@@ -80,6 +80,15 @@ char *kestrel_audit_log_read(uint32_t limit);
 /* Verifies SHA-256 hash chain integrity across the entire audit log. */
 char *kestrel_audit_log_verify(void);
 
+/* Prunes audit entries older than max_age_days and/or exceeding max_bytes, re-anchoring to GENESIS. */
+char *kestrel_audit_log_prune(uint32_t max_age_days, uint64_t max_bytes);
+
+/* Clears the active audit log file cleanly under cross-process lock. */
+char *kestrel_audit_log_clear(void);
+
+/* Returns disk footprint JSON for Rust-managed files (audit log, downloaded filters, custom rules). */
+char *kestrel_storage_stats(void);
+
 /* --- Zero-Paint Worker Pool & Adaptive Task Router --- */
 /* Runs a public research extraction request with adaptive fallback classification.
  * Returns JSON: { status, lane, needs_visual_fallback, fallback_reason, ax_tree, markdown, token_estimate, latency_ms }
@@ -104,6 +113,7 @@ char *kestrel_extension_audit_manifest(const char *manifest_json);
 char *kestrel_filters_status(void);
 char *kestrel_filters_update(void);
 char *kestrel_filters_append_custom(const char *rule);
+char *kestrel_filters_clear_downloaded(void);
 
 /* --- Zero-Paint Headless Worker Pool (up to 5+ concurrent public research tasks) --- */
 char *kestrel_pool_run(const char *urls_json, uint32_t max_workers, const char *profile);

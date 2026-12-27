@@ -52,6 +52,7 @@
         <button type="button" class="ntp-link" data-goto="shields">Shields</button>
         <button type="button" class="ntp-link" data-goto="downloads">Downloads</button>
         <button type="button" class="ntp-link" data-goto="profiles">Profiles</button>
+        <button type="button" class="ntp-link" data-goto="data">Data</button>
         <button type="button" class="ntp-link" data-goto="import">Import bookmarks</button>
       </nav>
       <span id="sample-indicator" class="k-sample-note" hidden>Preview uses sample data outside Kestrel.app</span>
@@ -80,6 +81,7 @@
         <button type="button" class="k-tab" role="tab" id="tab-shields" aria-controls="panel-shields" aria-selected="true" data-view="shields">Shields</button>
         <button type="button" class="k-tab" role="tab" id="tab-downloads" aria-controls="panel-downloads" aria-selected="false" data-view="downloads">Downloads</button>
         <button type="button" class="k-tab" role="tab" id="tab-profiles" aria-controls="panel-profiles" aria-selected="false" data-view="profiles">Profiles</button>
+        <button type="button" class="k-tab" role="tab" id="tab-data" aria-controls="panel-data" aria-selected="false" data-view="data">Data</button>
         <button type="button" class="k-tab" role="tab" id="tab-extensions" aria-controls="panel-extensions" aria-selected="false" data-view="extensions">Extensions</button>
         <button type="button" class="k-tab" role="tab" id="tab-import" aria-controls="panel-import" aria-selected="false" data-view="import">Import</button>
         <button type="button" class="k-tab" role="tab" id="tab-automation" aria-controls="panel-automation" aria-selected="false" data-view="automation">Automation</button>
@@ -244,6 +246,153 @@
         <div class="k-form-row">
           <label for="hib-minutes" class="k-note">Pause unused tabs after (minutes)</label>
           <input id="hib-minutes" class="k-input" type="number" min="1" max="240" value="15" style="width:4.5rem" aria-label="Pause unused tabs minutes">
+        </div>
+      </section>
+
+      <!-- PANEL 2B: Data & Storage Retention -->
+      <section class="k-panel" id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden>
+        <div class="k-facts" aria-label="Storage breakdown">
+          <div class="k-fact">
+            <span class="k-fact-label">Reclaimable</span>
+            <span class="k-fact-val" id="data-fact-total">0 B</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Web caches</span>
+            <span class="k-fact-val" id="data-fact-cache">0 B</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Audit log</span>
+            <span class="k-fact-val" id="data-fact-audit">0 B</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Filter packs</span>
+            <span class="k-fact-val" id="data-fact-filters">0 B</span>
+          </div>
+        </div>
+
+        <div id="data-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-section-head">
+          <h2>Delete browsing data</h2>
+          <p class="k-note">Remove caches, history metadata, and logs right now. Custom filter rules and downloaded files on disk are always kept.</p>
+        </div>
+
+        <div class="k-theme-card">
+          <div class="k-form-row">
+            <label for="clear-range" class="k-note">Time range</label>
+            <select id="clear-range" class="k-select" aria-label="Delete time range">
+              <option value="lastHour">Last hour</option>
+              <option value="last24Hours">Last 24 hours</option>
+              <option value="last7Days">Last 7 days</option>
+              <option value="allTime" selected>All time</option>
+            </select>
+            <label for="clear-scope" class="k-note">Profile</label>
+            <select id="clear-scope" class="k-select" aria-label="Profile scope">
+              <option value="current">Current profile</option>
+              <option value="all">All profiles</option>
+            </select>
+            <button type="button" class="k-btn" id="btn-data-refresh">Refresh usage</button>
+          </div>
+
+          <div class="k-data-check-list">
+            <label class="k-data-check">
+              <input type="checkbox" id="clr-caches" checked>
+              <span><strong>Web caches &amp; fetched assets</strong><span class="k-note">Disk, memory, fetch caches, and stale shield rule slots</span></span>
+            </label>
+            <label class="k-data-check">
+              <input type="checkbox" id="clr-logs" checked>
+              <span><strong>Closed tabs &amp; session logs</strong><span class="k-note" id="clr-logs-meta">Recently closed tabs, network, console, and shield logs</span></span>
+            </label>
+            <label class="k-data-check">
+              <input type="checkbox" id="clr-downloads">
+              <span><strong>Download history</strong><span class="k-note" id="clr-downloads-meta">Metadata list only (never deletes saved files)</span></span>
+            </label>
+            <label class="k-data-check">
+              <input type="checkbox" id="clr-sitedata">
+              <span><strong>Cookies &amp; site data</strong><span class="k-note k-data-warn">Signs you out of sites and clears localStorage / IndexedDB</span></span>
+            </label>
+            <label class="k-data-check">
+              <input type="checkbox" id="clr-filters">
+              <span><strong>Downloaded filter packs</strong><span class="k-note">Re-downloadable lists (keeps your custom rules)</span></span>
+            </label>
+            <label class="k-data-check">
+              <input type="checkbox" id="clr-audit">
+              <span><strong>Activity audit log</strong><span class="k-note k-data-warn" id="clr-audit-meta">Clears the entire hash-chained session audit log</span></span>
+            </label>
+          </div>
+
+          <div class="k-form-row">
+            <button type="button" class="k-btn k-btn-danger" id="btn-data-clear">Delete selected data</button>
+          </div>
+        </div>
+
+        <div class="k-section-head">
+          <h2>Automatic retention</h2>
+          <p class="k-note">Runs lightly once a day on a coalesced timer to keep Kestrel fast and small over time.</p>
+        </div>
+
+        <div class="k-theme-card">
+          <div class="k-data-row">
+            <label class="k-check-label">
+              <input type="checkbox" id="ret-enabled" checked>
+              <span><strong>Auto-clean old data</strong></span>
+            </label>
+            <button type="button" class="k-btn" id="btn-data-run-retention">Clean now</button>
+          </div>
+
+          <div class="k-data-grid">
+            <label class="k-data-row" for="ret-cache-days">
+              <span>Web &amp; HTTP caches</span>
+              <select id="ret-cache-days" class="k-select">
+                <option value="0">Off</option>
+                <option value="1">1 day</option>
+                <option value="3">3 days</option>
+                <option value="7" selected>7 days</option>
+                <option value="14">14 days</option>
+                <option value="30">30 days</option>
+              </select>
+            </label>
+            <label class="k-data-row" for="ret-download-days">
+              <span>Download history (metadata)</span>
+              <select id="ret-download-days" class="k-select">
+                <option value="0">Off</option>
+                <option value="3">3 days</option>
+                <option value="7">7 days</option>
+                <option value="14" selected>14 days</option>
+                <option value="30">30 days</option>
+                <option value="90">90 days</option>
+              </select>
+            </label>
+            <label class="k-data-row" for="ret-audit-days">
+              <span>Audit log (10 MB cap, re-anchored)</span>
+              <select id="ret-audit-days" class="k-select">
+                <option value="0">Size cap only</option>
+                <option value="3">3 days</option>
+                <option value="7">7 days</option>
+                <option value="14" selected>14 days</option>
+                <option value="30">30 days</option>
+                <option value="90">90 days</option>
+              </select>
+            </label>
+            <label class="k-data-row" for="ret-site-days">
+              <span>Idle site cookies &amp; storage</span>
+              <select id="ret-site-days" class="k-select">
+                <option value="0" selected>Off (keep logins)</option>
+                <option value="7">7 days idle</option>
+                <option value="14">14 days idle</option>
+                <option value="30">30 days idle</option>
+                <option value="90">90 days idle</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="k-data-row">
+            <label class="k-check-label">
+              <input type="checkbox" id="ret-clear-quit">
+              <span>Clear closed tabs &amp; session logs when Kestrel quits</span>
+            </label>
+          </div>
+          <p class="k-note" id="ret-status-note">No automatic cleanup recorded yet.</p>
         </div>
       </section>
 
