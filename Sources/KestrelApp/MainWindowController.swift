@@ -502,6 +502,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             self?.store.openTab(urlString: "kestrel://start")
             self?.focusAddressBar()
         }
+        sidebar.onOpenURLInNewTab = { [weak self] urlString in
+            guard let self else { return }
+            self.store.openTab(urlString: urlString)
+            self.refreshAll()
+        }
+        sidebar.onReopenClosedTab = { [weak self] in
+            self?.store.reopenLastClosed()
+        }
+        sidebar.onNewPrivateWindow = { [weak self] in
+            self?.onNewPrivateWindow?()
+        }
+        sidebar.onOpenCommandPalette = { [weak self] in
+            self?.showCommandPalette()
+        }
         sidebar.onNewSpace = { [weak self] in self?.promptNewSpace() }
         sidebar.onEditSpace = { [weak self] sp in self?.requestEditSpaceIdentity(space: sp) }
         sidebar.onSwitchSpace = { [weak self] sid in self?.store.switchSpace(id: sid) }

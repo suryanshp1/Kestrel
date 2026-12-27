@@ -45,6 +45,13 @@ final class HoverPillButton: NSButton {
     private var isHovered = false
     private var isPressed = false
     var hoverCornerRadius: CGFloat = 6
+    var horizontalPadding: CGFloat = 0
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        guard horizontalPadding > 0, base.width != NSView.noIntrinsicMetric else { return base }
+        return NSSize(width: base.width + horizontalPadding * 2, height: base.height)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -269,23 +276,115 @@ final class SidebarView: NSView {
         }
     }
 
+    nonisolated static let tabRowHeight: CGFloat = 30
+    nonisolated static let tabRowSpacing: CGFloat = 2
+    nonisolated static let newTabRowHeight: CGFloat = 30
+    nonisolated static let newTabTopGap: CGFloat = 4
+    nonisolated static let stickyChromeHeight: CGFloat = 1 + 6 + newTabRowHeight + 6
+
+    nonisolated static let pinnedTileSpacing: CGFloat = 5
+    nonisolated static let pinnedOverflowSlotWidth: CGFloat = 32
+
+    /// Reserves a dedicated trailing gutter for macOS vertical scrollbars so overlay or legacy
+    /// scrollers never cover a tab row's close (`×`) button.
+    nonisolated static func tabListTrailingInset(
+        compact: Bool,
+        scrollerStyle: NSScroller.Style,
+        isOverflowing: Bool
+    ) -> CGFloat {
+        guard isOverflowing else {
+            return compact ? 5 : 8
+        }
+        switch scrollerStyle {
+        case .overlay:
+            return compact ? 15 : 17
+        case .legacy:
+            return compact ? 4 : 6
+        @unknown default:
+            return compact ? 15 : 17
+        }
+    }
+
+    nonisolated static func shouldPinNewTabButton(tabCount: Int, availableHeight: CGFloat) -> Bool {
+        guard tabCount > 0, availableHeight > 0 else { return false }
+        let stackHeight = CGFloat(tabCount) * tabRowHeight + CGFloat(max(0, tabCount - 1)) * tabRowSpacing
+        let requiredInlineHeight = 4 + stackHeight + newTabTopGap + newTabRowHeight + 6
+        return requiredInlineHeight > availableHeight
+    }
+
+    nonisolated static func pinnedOverflowCount(tileWidths: [CGFloat], spacing: CGFloat = pinnedTileSpacing, availableWidth: CGFloat) -> Int {
+        guard !tileWidths.isEmpty, availableWidth > 0 else { return 0 }
+        var usedWidth: CGFloat = 0
+        var visibleCount = 0
+        for (idx, w) in tileWidths.enumerated() {
+            let needed = (idx == 0 ? 0 : spacing) + max(0, w)
+            if usedWidth + needed <= availableWidth + 0.5 {
+                usedWidth += needed
+                visibleCount += 1
+            } else {
+                break
+            }
+        }
+        return max(0, tileWidths.count - visibleCount)
+    }
+
+    nonisolated static func validatedClipboardWebURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 4096 else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty,
+              let url = components.url else {
+            return nil
+        }
+        return url
+    }
+
     private let store: BrowserStore
     private let tabCountLabel = NSTextField(labelWithString: "")
+    private let profileContainer = ProfileSwitcherContainerView()
     private let profilePopup = NSPopUpButton()
+    private let profileChevron = PassThroughImageView()
     private let privateBadge = NSView()
+    private let pinnedRow = NSView()
     private let pinnedScroll = NSScrollView()
     private let pinnedStack = NSStackView()
+    private let pinnedOverflowBtn = HoverPillButton()
     private let listDivider = NSBox()
     private var pinnedHeightConstraint: NSLayoutConstraint!
     private var pinnedTopConstraint: NSLayoutConstraint!
+    private var pinnedOverflowWidthConstraint: NSLayoutConstraint!
+    private var pinnedOverflowGapConstraint: NSLayoutConstraint!
     private var dividerTopConstraint: NSLayoutConstraint!
+    private var isPinnedOverflowVisible = false
+    private var pinnedTileWidths: [CGFloat] = []
+    private var pinnedTabsSnapshot: [BrowserTabModel] = []
     private var topRowLeadingConstraint: NSLayoutConstraint!
     private var topRowTrailingConstraint: NSLayoutConstraint!
-    private var scrollLeadingConstraint: NSLayoutConstraint!
-    private var scrollTrailingConstraint: NSLayoutConstraint!
+    private var tabsStackLeadingConstraint: NSLayoutConstraint!
+    private var tabsStackTrailingConstraint: NSLayoutConstraint!
+    private var inlineNewTabLeadingConstraint: NSLayoutConstraint!
+    private var inlineNewTabTrailingConstraint: NSLayoutConstraint!
+    private var inlineNewTabTopConstraint: NSLayoutConstraint!
+    private var inlineNewTabHeightConstraint: NSLayoutConstraint!
+    private var stickyHeightConstraint: NSLayoutConstraint!
+    private var stickyLeadingConstraint: NSLayoutConstraint!
+    private var stickyTrailingConstraint: NSLayoutConstraint!
+    private let scroll = NSScrollView()
     private let tabsStack = NSStackView()
     private let tabsDropContainer = TabListDropContainerView()
-    private let shieldFooterBtn = NSButton()
+    private let inlineNewTabRow = NewTabRowView()
+    private let stickyNewTabContainer = NSView()
+    private let stickyNewTabRow = NewTabRowView()
+    private let shieldFooterBtn = HoverPillButton()
+    private let settingsBtn = HoverPillButton()
+    private var isStickyNewTabActive = false
     private var lastRenderSignature = ""
     private var profileSpaceIDs: [UUID] = []
     private var currentSidebarWidth: CGFloat = SidebarResizePolicy.defaultWidth
@@ -296,6 +395,10 @@ final class SidebarView: NSView {
     var onToggleMute: ((UUID) -> Void)?
     var onPauseAllMedia: ((UUID) -> Void)?
     var onNewTab: (() -> Void)?
+    var onOpenURLInNewTab: ((String) -> Void)?
+    var onReopenClosedTab: (() -> Void)?
+    var onNewPrivateWindow: (() -> Void)?
+    var onOpenCommandPalette: (() -> Void)?
     var onNewSpace: (() -> Void)?
     var onEditSpace: ((SpaceModel) -> Void)?
     var onSwitchSpace: ((UUID) -> Void)?
@@ -311,8 +414,15 @@ final class SidebarView: NSView {
 
     func refreshTheme() {
         layer?.backgroundColor = KestrelTheme.sidebar.cgColor
+        profileContainer.refreshTheme()
+        profileChevron.contentTintColor = KestrelTheme.inkMuted
         privateBadge.layer?.backgroundColor = KestrelTheme.surface.cgColor
         privateBadge.layer?.borderColor = KestrelTheme.hairline.cgColor
+        pinnedOverflowBtn.layer?.backgroundColor = KestrelTheme.surface.withAlphaComponent(0.7).cgColor
+        pinnedOverflowBtn.layer?.borderColor = KestrelTheme.hairline.cgColor
+        pinnedOverflowBtn.contentTintColor = KestrelTheme.inkMuted
+        inlineNewTabRow.refreshTheme()
+        stickyNewTabRow.refreshTheme()
         tabsDropContainer.refreshTheme()
         lastRenderSignature = ""
         reload()
@@ -321,6 +431,13 @@ final class SidebarView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshTheme()
+    }
+
+    override func layout() {
+        super.layout()
+        updatePinnedOverflow()
+        updateNewTabPlacement()
+        updateTabListInsets()
     }
 
     private func buildUI() {
@@ -347,30 +464,51 @@ final class SidebarView: NSView {
         brandGroup.alignment = .firstBaseline
         brandGroup.spacing = 6
 
-        let newTabBtn = HoverPillButton()
-        newTabBtn.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New Tab")
-        newTabBtn.contentTintColor = KestrelTheme.ink
-        newTabBtn.toolTip = "New Tab (⌘T)"
-        newTabBtn.target = self
-        newTabBtn.action = #selector(newTabTapped)
-        newTabBtn.translatesAutoresizingMaskIntoConstraints = false
-        newTabBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        newTabBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        let searchBtn = HoverPillButton()
+        searchBtn.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Quick Search & Commands")
+        searchBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        searchBtn.contentTintColor = KestrelTheme.inkMuted
+        searchBtn.toolTip = "Quick Search & Commands (⌘K)"
+        searchBtn.target = self
+        searchBtn.action = #selector(searchTapped)
+        searchBtn.translatesAutoresizingMaskIntoConstraints = false
+        searchBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        searchBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        let topRow = NSStackView(views: [brandGroup, newTabBtn])
+        let topRow = NSStackView(views: [brandGroup, searchBtn])
         topRow.orientation = .horizontal
         topRow.distribution = .equalSpacing
         topRow.alignment = .centerY
         topRow.translatesAutoresizingMaskIntoConstraints = false
 
-        profilePopup.bezelStyle = .recessed
-        profilePopup.controlSize = .small
+        profileContainer.translatesAutoresizingMaskIntoConstraints = false
+        profileContainer.isHidden = store.isPrivate
+
+        profilePopup.isBordered = false
         profilePopup.font = KestrelTheme.uiFont(size: 12, weight: .medium)
         profilePopup.toolTip = "Switch profile or customize cookies, proxy, and safety rules"
         profilePopup.target = self
         profilePopup.action = #selector(profilePopupChanged)
         profilePopup.translatesAutoresizingMaskIntoConstraints = false
-        profilePopup.isHidden = store.isPrivate
+
+        profileChevron.image = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil)
+        profileChevron.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        profileChevron.contentTintColor = KestrelTheme.inkMuted
+        profileChevron.translatesAutoresizingMaskIntoConstraints = false
+
+        profileContainer.addSubview(profilePopup)
+        profileContainer.addSubview(profileChevron)
+        NSLayoutConstraint.activate([
+            profilePopup.leadingAnchor.constraint(equalTo: profileContainer.leadingAnchor, constant: 4),
+            profilePopup.trailingAnchor.constraint(equalTo: profileContainer.trailingAnchor, constant: -20),
+            profilePopup.topAnchor.constraint(equalTo: profileContainer.topAnchor),
+            profilePopup.bottomAnchor.constraint(equalTo: profileContainer.bottomAnchor),
+
+            profileChevron.trailingAnchor.constraint(equalTo: profileContainer.trailingAnchor, constant: -8),
+            profileChevron.centerYAnchor.constraint(equalTo: profileContainer.centerYAnchor),
+            profileChevron.widthAnchor.constraint(equalToConstant: 11),
+            profileChevron.heightAnchor.constraint(equalToConstant: 11),
+        ])
 
         privateBadge.wantsLayer = true
         privateBadge.layer?.cornerRadius = 6
@@ -401,7 +539,7 @@ final class SidebarView: NSView {
         ])
 
         pinnedStack.orientation = .horizontal
-        pinnedStack.spacing = 5
+        pinnedStack.spacing = Self.pinnedTileSpacing
         pinnedStack.alignment = .centerY
         pinnedStack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -412,13 +550,45 @@ final class SidebarView: NSView {
         pinnedScroll.translatesAutoresizingMaskIntoConstraints = false
         pinnedStack.heightAnchor.constraint(equalTo: pinnedScroll.heightAnchor).isActive = true
 
+        pinnedOverflowBtn.hoverCornerRadius = 6
+        pinnedOverflowBtn.font = KestrelTheme.monoFont(size: 9.5, weight: .medium)
+        pinnedOverflowBtn.contentTintColor = KestrelTheme.inkMuted
+        pinnedOverflowBtn.layer?.backgroundColor = KestrelTheme.surface.withAlphaComponent(0.7).cgColor
+        pinnedOverflowBtn.layer?.borderWidth = 1
+        pinnedOverflowBtn.layer?.borderColor = KestrelTheme.hairline.cgColor
+        pinnedOverflowBtn.target = self
+        pinnedOverflowBtn.action = #selector(showPinnedOverflowMenu)
+        pinnedOverflowBtn.isHidden = true
+        pinnedOverflowBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        pinnedRow.translatesAutoresizingMaskIntoConstraints = false
+        pinnedRow.isHidden = true
+        pinnedRow.addSubview(pinnedScroll)
+        pinnedRow.addSubview(pinnedOverflowBtn)
+        pinnedOverflowWidthConstraint = pinnedOverflowBtn.widthAnchor.constraint(equalToConstant: 0)
+        pinnedOverflowGapConstraint = pinnedOverflowBtn.leadingAnchor.constraint(equalTo: pinnedScroll.trailingAnchor, constant: 0)
+        NSLayoutConstraint.activate([
+            pinnedScroll.leadingAnchor.constraint(equalTo: pinnedRow.leadingAnchor),
+            pinnedScroll.topAnchor.constraint(equalTo: pinnedRow.topAnchor),
+            pinnedScroll.bottomAnchor.constraint(equalTo: pinnedRow.bottomAnchor),
+
+            pinnedOverflowGapConstraint,
+            pinnedOverflowBtn.trailingAnchor.constraint(equalTo: pinnedRow.trailingAnchor),
+            pinnedOverflowBtn.centerYAnchor.constraint(equalTo: pinnedRow.centerYAnchor),
+            pinnedOverflowBtn.heightAnchor.constraint(equalToConstant: 28),
+            pinnedOverflowWidthConstraint,
+        ])
+
         listDivider.boxType = .separator
         listDivider.translatesAutoresizingMaskIntoConstraints = false
 
         tabsStack.orientation = .vertical
         tabsStack.alignment = .leading
-        tabsStack.spacing = 2
+        tabsStack.spacing = Self.tabRowSpacing
         tabsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        configureNewTabRow(inlineNewTabRow)
+        configureNewTabRow(stickyNewTabRow)
 
         tabsDropContainer.translatesAutoresizingMaskIntoConstraints = false
         tabsDropContainer.attach(tabsStack: tabsStack)
@@ -428,22 +598,68 @@ final class SidebarView: NSView {
         tabsDropContainer.onMoveTab = { [weak self] id, destIdx in
             self?.onMoveTab?(id, destIdx)
         }
+        tabsDropContainer.onEmptyAreaDoubleClick = { [weak self] in
+            self?.onNewTab?()
+        }
         tabsDropContainer.addSubview(tabsStack)
+        tabsDropContainer.addSubview(inlineNewTabRow)
         tabsDropContainer.bringDropIndicatorToFront()
+
+        inlineNewTabTopConstraint = inlineNewTabRow.topAnchor.constraint(equalTo: tabsStack.bottomAnchor, constant: Self.newTabTopGap)
+        inlineNewTabHeightConstraint = inlineNewTabRow.heightAnchor.constraint(equalToConstant: Self.newTabRowHeight)
+        tabsStackLeadingConstraint = tabsStack.leadingAnchor.constraint(equalTo: tabsDropContainer.leadingAnchor, constant: 8)
+        tabsStackTrailingConstraint = tabsStack.trailingAnchor.constraint(equalTo: tabsDropContainer.trailingAnchor, constant: -8)
+        inlineNewTabLeadingConstraint = inlineNewTabRow.leadingAnchor.constraint(equalTo: tabsDropContainer.leadingAnchor, constant: 8)
+        inlineNewTabTrailingConstraint = inlineNewTabRow.trailingAnchor.constraint(equalTo: tabsDropContainer.trailingAnchor, constant: -8)
         NSLayoutConstraint.activate([
             tabsStack.topAnchor.constraint(equalTo: tabsDropContainer.topAnchor, constant: 4),
-            tabsStack.leadingAnchor.constraint(equalTo: tabsDropContainer.leadingAnchor),
-            tabsStack.trailingAnchor.constraint(equalTo: tabsDropContainer.trailingAnchor),
-            tabsStack.bottomAnchor.constraint(lessThanOrEqualTo: tabsDropContainer.bottomAnchor, constant: -4),
+            tabsStackLeadingConstraint,
+            tabsStackTrailingConstraint,
+
+            inlineNewTabTopConstraint,
+            inlineNewTabLeadingConstraint,
+            inlineNewTabTrailingConstraint,
+            inlineNewTabHeightConstraint,
+            inlineNewTabRow.bottomAnchor.constraint(lessThanOrEqualTo: tabsDropContainer.bottomAnchor, constant: -6),
         ])
 
-        let scroll = NSScrollView()
         scroll.documentView = tabsDropContainer
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        tabsDropContainer.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        // Constrain to contentView (not scroll) so legacy/persistent scrollers never cover row close buttons.
+        tabsDropContainer.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
         tabsDropContainer.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor).isActive = true
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLiveScroll),
+            name: NSScrollView.willStartLiveScrollNotification,
+            object: scroll
+        )
+
+        stickyNewTabContainer.translatesAutoresizingMaskIntoConstraints = false
+        stickyNewTabContainer.isHidden = true
+        let stickyDivider = NSBox()
+        stickyDivider.boxType = .separator
+        stickyDivider.translatesAutoresizingMaskIntoConstraints = false
+        stickyNewTabContainer.addSubview(stickyDivider)
+        stickyNewTabContainer.addSubview(stickyNewTabRow)
+
+        stickyHeightConstraint = stickyNewTabContainer.heightAnchor.constraint(equalToConstant: 0)
+        stickyLeadingConstraint = stickyNewTabRow.leadingAnchor.constraint(equalTo: stickyNewTabContainer.leadingAnchor, constant: 8)
+        stickyTrailingConstraint = stickyNewTabRow.trailingAnchor.constraint(equalTo: stickyNewTabContainer.trailingAnchor, constant: -8)
+        NSLayoutConstraint.activate([
+            stickyHeightConstraint,
+            stickyDivider.topAnchor.constraint(equalTo: stickyNewTabContainer.topAnchor),
+            stickyDivider.leadingAnchor.constraint(equalTo: stickyNewTabContainer.leadingAnchor, constant: 10),
+            stickyDivider.trailingAnchor.constraint(equalTo: stickyNewTabContainer.trailingAnchor, constant: -10),
+            stickyNewTabRow.topAnchor.constraint(equalTo: stickyDivider.bottomAnchor, constant: 6),
+            stickyLeadingConstraint,
+            stickyTrailingConstraint,
+            stickyNewTabRow.heightAnchor.constraint(equalToConstant: Self.newTabRowHeight),
+        ])
 
         let footerDivider = NSBox()
         footerDivider.boxType = .separator
@@ -453,24 +669,27 @@ final class SidebarView: NSView {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
         shieldFooterBtn.imagePosition = .imageLeading
         shieldFooterBtn.title = " Shields on"
-        shieldFooterBtn.isBordered = false
+        shieldFooterBtn.hoverCornerRadius = 5
+        shieldFooterBtn.horizontalPadding = 5
         shieldFooterBtn.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
         shieldFooterBtn.contentTintColor = KestrelTheme.inkMuted
         shieldFooterBtn.toolTip = "Open privacy & ad blocking settings"
         shieldFooterBtn.target = self
         shieldFooterBtn.action = #selector(openShields)
+        shieldFooterBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        let settingsBtn = NSButton()
         settingsBtn.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         settingsBtn.imagePosition = .imageLeading
         settingsBtn.title = " Settings"
-        settingsBtn.isBordered = false
+        settingsBtn.hoverCornerRadius = 5
+        settingsBtn.horizontalPadding = 5
         settingsBtn.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
         settingsBtn.contentTintColor = KestrelTheme.inkMuted
         settingsBtn.toolTip = "Open Settings (Profiles, Shields, Import)"
         settingsBtn.target = self
         settingsBtn.action = #selector(openSettings)
+        settingsBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
         settingsBtn.isHidden = store.isPrivate
         let footerRow = NSStackView(views: [shieldFooterBtn, settingsBtn])
@@ -480,22 +699,21 @@ final class SidebarView: NSView {
         footerRow.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(topRow)
-        addSubview(profilePopup)
+        addSubview(profileContainer)
         addSubview(privateBadge)
-        addSubview(pinnedScroll)
+        addSubview(pinnedRow)
         addSubview(listDivider)
         addSubview(scroll)
+        addSubview(stickyNewTabContainer)
         addSubview(footerDivider)
         addSubview(footerRow)
         addSubview(rightLine)
 
-        pinnedTopConstraint = pinnedScroll.topAnchor.constraint(equalTo: profilePopup.bottomAnchor, constant: 0)
-        pinnedHeightConstraint = pinnedScroll.heightAnchor.constraint(equalToConstant: 0)
-        dividerTopConstraint = listDivider.topAnchor.constraint(equalTo: pinnedScroll.bottomAnchor, constant: 8)
+        pinnedTopConstraint = pinnedRow.topAnchor.constraint(equalTo: profileContainer.bottomAnchor, constant: 0)
+        pinnedHeightConstraint = pinnedRow.heightAnchor.constraint(equalToConstant: 0)
+        dividerTopConstraint = listDivider.topAnchor.constraint(equalTo: pinnedRow.bottomAnchor, constant: 8)
         topRowLeadingConstraint = topRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12)
         topRowTrailingConstraint = topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
-        scrollLeadingConstraint = scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
-        scrollTrailingConstraint = scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
 
         NSLayoutConstraint.activate([
             rightLine.topAnchor.constraint(equalTo: topAnchor),
@@ -507,19 +725,19 @@ final class SidebarView: NSView {
             topRowLeadingConstraint,
             topRowTrailingConstraint,
 
-            profilePopup.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
-            profilePopup.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            profilePopup.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            profilePopup.heightAnchor.constraint(equalToConstant: 26),
+            profileContainer.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
+            profileContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            profileContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            profileContainer.heightAnchor.constraint(equalToConstant: 28),
 
             privateBadge.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
             privateBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             privateBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            privateBadge.heightAnchor.constraint(equalToConstant: 26),
+            privateBadge.heightAnchor.constraint(equalToConstant: 28),
 
             pinnedTopConstraint,
-            pinnedScroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            pinnedScroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            pinnedRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            pinnedRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             pinnedHeightConstraint,
 
             dividerTopConstraint,
@@ -527,18 +745,116 @@ final class SidebarView: NSView {
             listDivider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
 
             scroll.topAnchor.constraint(equalTo: listDivider.bottomAnchor, constant: 6),
-            scrollLeadingConstraint,
-            scrollTrailingConstraint,
-            scroll.bottomAnchor.constraint(equalTo: footerDivider.topAnchor, constant: -8),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
+            scroll.bottomAnchor.constraint(equalTo: stickyNewTabContainer.topAnchor),
+
+            stickyNewTabContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stickyNewTabContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stickyNewTabContainer.bottomAnchor.constraint(equalTo: footerDivider.topAnchor),
 
             footerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
             footerDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            footerDivider.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -8),
+            footerDivider.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -7),
 
-            footerRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            footerRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            footerRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -11),
+            footerRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            footerRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            footerRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
         ])
+    }
+
+    private func configureNewTabRow(_ row: NewTabRowView) {
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.onNewTab = { [weak self] in self?.onNewTab?() }
+        row.onOpenURLInNewTab = { [weak self] urlString in self?.onOpenURLInNewTab?(urlString) }
+        row.onReopenClosedTab = { [weak self] in self?.onReopenClosedTab?() }
+        row.onNewPrivateWindow = { [weak self] in self?.onNewPrivateWindow?() }
+        row.onNewSpace = { [weak self] in self?.onNewSpace?() }
+        row.canReopenClosedTabProvider = { [weak self] in
+            !(self?.store.recentlyClosed.isEmpty ?? true)
+        }
+        row.isPrivateWindow = store.isPrivate
+    }
+
+    private func updatePinnedOverflow() {
+        guard !pinnedTabsSnapshot.isEmpty else {
+            if isPinnedOverflowVisible {
+                isPinnedOverflowVisible = false
+                pinnedOverflowBtn.isHidden = true
+                pinnedOverflowWidthConstraint.constant = 0
+                pinnedOverflowGapConstraint.constant = 0
+            }
+            return
+        }
+        let availableWidth = pinnedScroll.bounds.width + (isPinnedOverflowVisible ? Self.pinnedOverflowSlotWidth : 0)
+        let overflowCount = Self.pinnedOverflowCount(
+            tileWidths: pinnedTileWidths,
+            spacing: Self.pinnedTileSpacing,
+            availableWidth: availableWidth
+        )
+        let shouldShow = overflowCount > 0
+        if shouldShow {
+            let tip = "Pinned (\(pinnedTabsSnapshot.count)) · \(overflowCount) more off-screen — click to jump or scroll horizontally"
+            pinnedOverflowBtn.title = "+\(overflowCount)"
+            pinnedOverflowBtn.toolTip = tip
+            pinnedOverflowBtn.setAccessibilityLabel("Show all \(pinnedTabsSnapshot.count) pinned tabs (\(overflowCount) hidden)")
+            pinnedScroll.toolTip = tip
+        } else {
+            pinnedScroll.toolTip = "Pinned (\(pinnedTabsSnapshot.count))"
+        }
+        guard shouldShow != isPinnedOverflowVisible else { return }
+        isPinnedOverflowVisible = shouldShow
+        pinnedOverflowBtn.isHidden = !shouldShow
+        pinnedOverflowWidthConstraint.constant = shouldShow ? 28 : 0
+        pinnedOverflowGapConstraint.constant = shouldShow ? 4 : 0
+    }
+
+    private func updateNewTabPlacement() {
+        let tabCount = tabsStack.arrangedSubviews.count
+        let availableHeight = scroll.bounds.height + (isStickyNewTabActive ? Self.stickyChromeHeight : 0)
+        let shouldPin = Self.shouldPinNewTabButton(tabCount: tabCount, availableHeight: availableHeight)
+        guard shouldPin != isStickyNewTabActive else { return }
+        isStickyNewTabActive = shouldPin
+
+        inlineNewTabRow.isHidden = shouldPin
+        inlineNewTabTopConstraint.constant = shouldPin ? 0 : Self.newTabTopGap
+        inlineNewTabHeightConstraint.constant = shouldPin ? 0 : Self.newTabRowHeight
+
+        stickyNewTabContainer.isHidden = !shouldPin
+        stickyHeightConstraint.constant = shouldPin ? Self.stickyChromeHeight : 0
+    }
+
+    private func updateTabListInsets() {
+        let compact = currentSidebarWidth < 200
+        let leading: CGFloat = compact ? 5 : 8
+        let tabCount = tabsStack.arrangedSubviews.count
+        let isOverflowing: Bool = {
+            if isStickyNewTabActive { return true }
+            let available = scroll.bounds.height
+            guard available > 0 else { return false }
+            return Self.shouldPinNewTabButton(tabCount: tabCount, availableHeight: available)
+        }()
+        let trailing = Self.tabListTrailingInset(
+            compact: compact,
+            scrollerStyle: scroll.scrollerStyle,
+            isOverflowing: isOverflowing
+        )
+        tabsStackLeadingConstraint.constant = leading
+        tabsStackTrailingConstraint.constant = -trailing
+        inlineNewTabLeadingConstraint.constant = leading
+        inlineNewTabTrailingConstraint.constant = -trailing
+        stickyLeadingConstraint.constant = leading
+        stickyTrailingConstraint.constant = -(trailing + 1)
+    }
+
+    @objc private func handleLiveScroll() {
+        clearStaleRowHovers()
+    }
+
+    private func clearStaleRowHovers() {
+        for view in tabsStack.arrangedSubviews {
+            (view as? TabRowView)?.clearHoverIfPointerOutside()
+        }
     }
 
     func updateLayoutDensity(width: CGFloat) {
@@ -546,8 +862,9 @@ final class SidebarView: NSView {
         let compact = width < 200
         topRowLeadingConstraint.constant = compact ? 9 : 12
         topRowTrailingConstraint.constant = compact ? -9 : -12
-        scrollLeadingConstraint.constant = compact ? 5 : 8
-        scrollTrailingConstraint.constant = compact ? -5 : -8
+        inlineNewTabRow.isCompactWidth = compact
+        stickyNewTabRow.isCompactWidth = compact
+        updateTabListInsets()
         refreshTabCountVisibility()
     }
 
@@ -582,12 +899,19 @@ final class SidebarView: NSView {
         lastRenderSignature = sig
         refreshTabCountVisibility()
 
-        // Rebuild crisp Profile dropdown menu (no truncated pill text)
+        // Rebuild crisp Profile dropdown menu (high-contrast active label + policy dot)
         profileSpaceIDs = store.spaces.map(\.id)
         let menu = NSMenu()
         for sp in store.spaces {
             let title = (sp.badgeEmoji.flatMap { $0.isEmpty ? nil : "\($0) " } ?? "") + sp.name
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: KestrelTheme.uiFont(size: 12, weight: .medium),
+                    .foregroundColor: KestrelTheme.ink,
+                ]
+            )
             let dotColor: NSColor = sp.policy == .lockdown ? KestrelTheme.danger : (sp.policy == .trusted ? KestrelTheme.accent : KestrelTheme.inkMuted)
             item.image = Self.dotImage(color: dotColor)
             item.tag = 0
@@ -609,13 +933,15 @@ final class SidebarView: NSView {
         // Collapse empty Pinned row completely so tabs start higher with zero dead space
         pinnedStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let essentials = store.pinnedEssentials
+        pinnedTabsSnapshot = essentials
+        pinnedTileWidths = []
         if essentials.isEmpty {
-            pinnedScroll.isHidden = true
+            pinnedRow.isHidden = true
             pinnedTopConstraint.constant = 0
             pinnedHeightConstraint.constant = 0
             dividerTopConstraint.constant = 8
         } else {
-            pinnedScroll.isHidden = false
+            pinnedRow.isHidden = false
             pinnedTopConstraint.constant = 8
             pinnedHeightConstraint.constant = 32
             dividerTopConstraint.constant = 8
@@ -628,8 +954,10 @@ final class SidebarView: NSView {
                 )
                 tile.onClick = { [weak self] in self?.onSelectTab?(pin.id) }
                 pinnedStack.addArrangedSubview(tile)
+                pinnedTileWidths.append(max(48, tile.fittingSize.width))
             }
         }
+        updatePinnedOverflow()
 
         tabsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let treeRows = TreeTabOrganizer.visibleRows(from: activeTabs, collapsedIDs: store.collapsedParentTabIDs)
@@ -666,6 +994,8 @@ final class SidebarView: NSView {
             tabsStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: tabsStack.widthAnchor).isActive = true
         }
+        updateNewTabPlacement()
+        updateTabListInsets()
     }
 
     private static func dotImage(color: NSColor) -> NSImage {
@@ -696,9 +1026,319 @@ final class SidebarView: NSView {
         }
     }
 
-    @objc private func newTabTapped() { onNewTab?() }
+    @objc private func searchTapped() { onOpenCommandPalette?() }
     @objc private func openShields() { onOpenDashboard?("kestrel://start#shields") }
     @objc private func openSettings() { onOpenDashboard?("kestrel://start#profiles") }
+
+    @objc private func showPinnedOverflowMenu() {
+        guard !pinnedTabsSnapshot.isEmpty else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let header = NSMenuItem(title: "Pinned (\(pinnedTabsSnapshot.count))", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+        for pin in pinnedTabsSnapshot {
+            let item = NSMenuItem(title: pin.title, action: #selector(selectPinnedFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pin.id
+            item.state = (pin.id == store.activeTabID) ? .on : .off
+            let host = pin.urlString.hasPrefix("kestrel://") ? "" : (URL(string: pin.urlString)?.host ?? "")
+            if let favicon = host.isEmpty ? nil : store.faviconService.cachedIcon(forHost: host) {
+                let copy = favicon.copy() as? NSImage ?? favicon
+                copy.size = NSSize(width: 14, height: 14)
+                item.image = copy
+            } else {
+                let sym = pin.urlString.hasPrefix("kestrel://") ? "sparkles" : "globe"
+                item.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil)
+            }
+            menu.addItem(item)
+        }
+        let anchor = NSPoint(x: 0, y: -4)
+        menu.popUp(positioning: nil, at: anchor, in: pinnedOverflowBtn)
+    }
+
+    @objc private func selectPinnedFromMenu(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID {
+            onSelectTab?(id)
+        }
+    }
+}
+
+private final class PassThroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class ProfileSwitcherContainerView: NSView {
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 1
+        updateColors(animated: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func refreshTheme() {
+        updateColors(animated: false)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(ta)
+        trackingAreaRef = ta
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateColors(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateColors(animated: true)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors(animated: false)
+    }
+
+    private func updateColors(animated: Bool) {
+        let bg = isHovered ? KestrelTheme.surface.cgColor : KestrelTheme.surface.withAlphaComponent(0.55).cgColor
+        let border = isHovered ? KestrelTheme.ink.withAlphaComponent(0.20).cgColor : KestrelTheme.hairline.cgColor
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                self.layer?.backgroundColor = bg
+                self.layer?.borderColor = border
+            }
+        } else {
+            layer?.backgroundColor = bg
+            layer?.borderColor = border
+        }
+    }
+}
+
+/// Calm full-width "+ New Tab" row aligned vertically with tab rows, with hover pill,
+/// trailing ⌘T shortcut hint on hover (hidden in compact width), middle-click paste & go
+/// for HTTP/HTTPS clipboard URLs, and right-click menu for power-user tab actions.
+@MainActor
+private final class NewTabRowView: NSView, NSMenuDelegate {
+    private let icon = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "New Tab")
+    private let shortcutLabel = NSTextField(labelWithString: "⌘T")
+    private var titleTrailingToShortcutConstraint: NSLayoutConstraint!
+    private var titleTrailingToEdgeConstraint: NSLayoutConstraint!
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+
+    var isCompactWidth = false {
+        didSet {
+            guard oldValue != isCompactWidth else { return }
+            shortcutLabel.isHidden = isCompactWidth
+            titleTrailingToShortcutConstraint.isActive = !isCompactWidth
+            titleTrailingToEdgeConstraint.isActive = isCompactWidth
+            updateColors(animated: false)
+        }
+    }
+    var isPrivateWindow = false
+    var canReopenClosedTabProvider: (() -> Bool)?
+    var onNewTab: (() -> Void)?
+    var onOpenURLInNewTab: ((String) -> Void)?
+    var onReopenClosedTab: (() -> Void)?
+    var onNewPrivateWindow: (() -> Void)?
+    var onNewSpace: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        toolTip = "New Tab (⌘T) · Middle-click to paste & go · Right-click for more"
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("New Tab")
+
+        icon.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = KestrelTheme.uiFont(size: 12.5, weight: .regular)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        shortcutLabel.font = KestrelTheme.monoFont(size: 10, weight: .medium)
+        shortcutLabel.alphaValue = 0.0
+        shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(icon)
+        addSubview(titleLabel)
+        addSubview(shortcutLabel)
+
+        titleTrailingToShortcutConstraint = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: shortcutLabel.leadingAnchor, constant: -6)
+        titleTrailingToEdgeConstraint = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 14),
+            icon.heightAnchor.constraint(equalToConstant: 14),
+
+            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
+            titleTrailingToShortcutConstraint,
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            shortcutLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            shortcutLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        let ctx = NSMenu()
+        ctx.autoenablesItems = false
+        ctx.delegate = self
+        self.menu = ctx
+        updateColors(animated: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func refreshTheme() {
+        updateColors(animated: false)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let newTabItem = NSMenuItem(title: "New Tab", action: #selector(newTabAction), keyEquivalent: "t")
+        newTabItem.target = self
+        menu.addItem(newTabItem)
+
+        let reopenItem = NSMenuItem(title: "Reopen Closed Tab", action: #selector(reopenAction), keyEquivalent: "T")
+        reopenItem.keyEquivalentModifierMask = [.command, .shift]
+        reopenItem.target = self
+        reopenItem.isEnabled = (canReopenClosedTabProvider?() ?? false) && onReopenClosedTab != nil
+        menu.addItem(reopenItem)
+
+        if let _ = onNewPrivateWindow {
+            let privateItem = NSMenuItem(title: "New Private Window", action: #selector(newPrivateAction), keyEquivalent: "N")
+            privateItem.keyEquivalentModifierMask = [.command, .shift]
+            privateItem.target = self
+            menu.addItem(privateItem)
+        }
+
+        if !isPrivateWindow, onNewSpace != nil {
+            menu.addItem(.separator())
+            let newSpaceItem = NSMenuItem(title: "New Profile…", action: #selector(newSpaceAction), keyEquivalent: "")
+            newSpaceItem.target = self
+            menu.addItem(newSpaceItem)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(ta)
+        trackingAreaRef = ta
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateColors(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+        updateColors(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        updateColors(animated: false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        isPressed = false
+        updateColors(animated: true)
+        if inside { onNewTab?() }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil)) else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        let raw = NSPasteboard.general.string(forType: .string)
+        if let url = SidebarView.validatedClipboardWebURL(raw) {
+            onOpenURLInNewTab?(url.absoluteString)
+        } else {
+            onNewTab?()
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onNewTab?()
+        return true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors(animated: false)
+    }
+
+    private func updateColors(animated: Bool) {
+        let bg: CGColor
+        let fg: NSColor
+        let shortcutAlpha: CGFloat
+        if isPressed {
+            bg = KestrelTheme.ink.withAlphaComponent(0.11).cgColor
+            fg = KestrelTheme.ink
+            shortcutAlpha = isCompactWidth ? 0.0 : 0.72
+        } else if isHovered {
+            bg = KestrelTheme.ink.withAlphaComponent(0.065).cgColor
+            fg = KestrelTheme.ink
+            shortcutAlpha = isCompactWidth ? 0.0 : 0.62
+        } else {
+            bg = NSColor.clear.cgColor
+            fg = KestrelTheme.inkMuted
+            shortcutAlpha = 0.0
+        }
+        icon.contentTintColor = fg
+        titleLabel.textColor = fg
+        shortcutLabel.textColor = KestrelTheme.inkMuted
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                self.layer?.backgroundColor = bg
+                self.shortcutLabel.animator().alphaValue = shortcutAlpha
+            }
+        } else {
+            layer?.backgroundColor = bg
+            shortcutLabel.alphaValue = shortcutAlpha
+        }
+    }
+
+    @objc private func newTabAction() { onNewTab?() }
+    @objc private func reopenAction() { onReopenClosedTab?() }
+    @objc private func newPrivateAction() { onNewPrivateWindow?() }
+    @objc private func newSpaceAction() { onNewSpace?() }
 }
 
 final class TabListDropContainerView: NSView {
@@ -708,6 +1348,15 @@ final class TabListDropContainerView: NSView {
     let dropIndicator = NSView()
     var activeTabIDsProvider: (() -> [UUID])?
     var onMoveTab: ((UUID, Int) -> Void)?
+    var onEmptyAreaDoubleClick: (() -> Void)?
+
+    override func mouseUp(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onEmptyAreaDoubleClick?()
+        } else {
+            super.mouseUp(with: event)
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -756,10 +1405,12 @@ final class TabListDropContainerView: NSView {
         }
         let yInSelf = centerY - 1
         let horizontalInset: CGFloat = 4
+        let trackMinX = tabsStack?.frame.minX ?? 0
+        let trackWidth = tabsStack?.frame.width ?? bounds.width
         dropIndicator.frame = NSRect(
-            x: horizontalInset,
+            x: trackMinX + horizontalInset,
             y: max(0, min(bounds.height - 2, yInSelf)),
-            width: max(0, bounds.width - horizontalInset * 2),
+            width: max(0, trackWidth - horizontalInset * 2),
             height: 2
         )
         bringDropIndicatorToFront()
@@ -1214,6 +1865,20 @@ private final class TabRowView: NSView, NSDraggingSource {
             onClose?()
         } else {
             super.otherMouseUp(with: event)
+        }
+    }
+
+    func clearHoverIfPointerOutside() {
+        guard isHovered else { return }
+        guard let window else {
+            isHovered = false
+            updateColors(animated: false)
+            return
+        }
+        let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if !bounds.contains(local) {
+            isHovered = false
+            updateColors(animated: true)
         }
     }
 

@@ -1411,6 +1411,59 @@ struct ProductionFeaturesTests {
         #expect(SidebarView.resolvedDropDestination(dropSlot: 10, sourceIndex: 0, count: 3) == 2)
     }
 
+    @Test func sidebarNewTabButtonPinsOnlyWhenTabListOverflows() {
+        // 1 tab needs 4 + 30 + 4 + 30 + 6 = 74pt
+        #expect(!SidebarView.shouldPinNewTabButton(tabCount: 0, availableHeight: 50))
+        #expect(!SidebarView.shouldPinNewTabButton(tabCount: 1, availableHeight: 74))
+        #expect(SidebarView.shouldPinNewTabButton(tabCount: 1, availableHeight: 73))
+        #expect(!SidebarView.shouldPinNewTabButton(tabCount: 1, availableHeight: 400))
+        // 10 tabs need 4 + (10*30 + 9*2) + 4 + 30 + 6 = 362pt
+        #expect(!SidebarView.shouldPinNewTabButton(tabCount: 10, availableHeight: 362))
+        #expect(SidebarView.shouldPinNewTabButton(tabCount: 10, availableHeight: 361))
+        // Non-positive height never pins prematurely before layout
+        #expect(!SidebarView.shouldPinNewTabButton(tabCount: 20, availableHeight: 0))
+    }
+
+    @Test func sidebarClipboardWebURLValidatesHTTPAndHTTPSOnly() {
+        #expect(SidebarView.validatedClipboardWebURL("https://example.com/path?q=1")?.absoluteString == "https://example.com/path?q=1")
+        #expect(SidebarView.validatedClipboardWebURL("  http://localhost:3000/app\n")?.absoluteString == "http://localhost:3000/app")
+        #expect(SidebarView.validatedClipboardWebURL("HTTPS://KESTREL.DEV") != nil)
+        #expect(SidebarView.validatedClipboardWebURL("javascript:alert(1)") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("file:///etc/passwd") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("data:text/html,<h1>x</h1>") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("kestrel://start#shields") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("not a url") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("https://example.com/has space") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("https://") == nil)
+        #expect(SidebarView.validatedClipboardWebURL("   ") == nil)
+        #expect(SidebarView.validatedClipboardWebURL(nil) == nil)
+        let oversized = "https://example.com/" + String(repeating: "a", count: 4096)
+        #expect(SidebarView.validatedClipboardWebURL(oversized) == nil)
+    }
+
+    @Test func sidebarPinnedOverflowCountDetectsClippedTiles() {
+        // 3 tiles * 60 + 2 gaps * 5 = 190
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [60, 60, 60], spacing: 5, availableWidth: 190) == 0)
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [60, 60, 60], spacing: 5, availableWidth: 189) == 1)
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [60, 60, 60], spacing: 5, availableWidth: 125) == 1)
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [60, 60, 60], spacing: 5, availableWidth: 124) == 2)
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [60, 60, 60], spacing: 5, availableWidth: 40) == 3)
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [], spacing: 5, availableWidth: 100) == 0)
+        #expect(SidebarView.pinnedOverflowCount(tileWidths: [60, 60], spacing: 5, availableWidth: 0) == 0)
+    }
+
+    @Test func sidebarTabListTrailingInsetReservesScrollerGutter() {
+        // Not overflowing: symmetric padding
+        #expect(SidebarView.tabListTrailingInset(compact: false, scrollerStyle: .overlay, isOverflowing: false) == 8)
+        #expect(SidebarView.tabListTrailingInset(compact: true, scrollerStyle: .overlay, isOverflowing: false) == 5)
+        // Overlay scroller (expands to ~15pt on hover): trailing gutter prevents covering close button
+        #expect(SidebarView.tabListTrailingInset(compact: false, scrollerStyle: .overlay, isOverflowing: true) >= 17)
+        #expect(SidebarView.tabListTrailingInset(compact: true, scrollerStyle: .overlay, isOverflowing: true) >= 15)
+        // Legacy scroller: contentView already reserves scroller width, so avoid double-padding
+        #expect(SidebarView.tabListTrailingInset(compact: false, scrollerStyle: .legacy, isOverflowing: true) == 6)
+        #expect(SidebarView.tabListTrailingInset(compact: true, scrollerStyle: .legacy, isOverflowing: true) == 4)
+    }
+
     @MainActor
     @Test func tabListDropContainerMapsFlippedCoordinatesOverUnflippedStackView() {
         let container = TabListDropContainerView(frame: NSRect(x: 0, y: 0, width: 220, height: 200))

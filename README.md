@@ -10,7 +10,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 **Zero Chromium fork · Zero Electron · Zero telemetry.**
 
 <p>
-  <a href="https://github.com/kestrel-browser/kestrel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kestrel-browser/kestrel/ci.yml?style=flat-square&label=CI&color=68B0A1" alt="CI" /></a>
+  <a href="https://github.com/suryanshp1/Kestrel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/suryanshp1/Kestrel/ci.yml?branch=main&style=flat-square&label=CI&color=68B0A1" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-181A1D?style=flat-square" alt="License: Apache-2.0" /></a>
   <a href="#prerequisites"><img src="https://img.shields.io/badge/macOS-15.4%2B%20Apple%20Silicon-181A1D?style=flat-square" alt="macOS 15.4+ Apple Silicon" /></a>
   <a href="#verification"><img src="https://img.shields.io/badge/OWASP%20ASI01--10-17%2F17%20pass-68B0A1?style=flat-square" alt="OWASP ASI01-ASI10: 17/17 pass" /></a>
