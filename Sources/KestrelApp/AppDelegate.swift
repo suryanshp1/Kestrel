@@ -179,20 +179,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         handleOpenURLs(urls)
     }
 
+    nonisolated static func shouldOpenExternalInPeek(preferenceEnabled: Bool, shiftHeld: Bool, url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        return preferenceEnabled || shiftHeld
+    }
+
     private func handleOpenURLs(_ urls: [URL]) {
         guard let mainWindow, let store else { return }
         var openedAny = false
+        let shiftHeld = NSEvent.modifierFlags.contains(.shift)
         for url in urls {
+            if url.isFileURL && url.pathExtension.lowercased() == "pdf" {
+                mainWindow.openLocalPDF(url: url)
+                openedAny = true
+                continue
+            }
             switch Self.classifyExternalOpenURL(url) {
             case .open(let normalizedURL):
-                _ = store.openTab(urlString: normalizedURL)
+                if let parsed = URL(string: normalizedURL),
+                   Self.shouldOpenExternalInPeek(
+                    preferenceEnabled: store.externalLinksOpenInPeek,
+                    shiftHeld: shiftHeld,
+                    url: parsed
+                   ) {
+                    mainWindow.requestPeek(url: parsed)
+                } else {
+                    _ = store.openTab(urlString: normalizedURL)
+                }
                 openedAny = true
                 store.recordEvent(
                     actor: "system",
                     action: "external_open",
                     target: normalizedURL,
                     status: "ok",
-                    detail: "Opened external link in new tab",
+                    detail: "Opened external link",
                     tokens: 0,
                     owasp: nil
                 )
@@ -351,6 +373,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let viewMenu = NSMenu(title: "View")
         viewMenu.addItem(NSMenuItem(title: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s"))
         viewMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
+        let focusModeItem = NSMenuItem(title: "Toggle Focus Mode", action: #selector(toggleFocusMode), keyEquivalent: "f")
+        focusModeItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(focusModeItem)
+        viewMenu.addItem(NSMenuItem(title: "Toggle Compact Mode", action: #selector(toggleCompactMode), keyEquivalent: ""))
+        viewMenu.addItem(NSMenuItem(title: "Float on Top", action: #selector(toggleFloatOnTop), keyEquivalent: ""))
+        let readerItem = NSMenuItem(title: "Toggle Reader Mode", action: #selector(toggleReaderMode), keyEquivalent: "r")
+        readerItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(readerItem)
         viewMenu.addItem(NSMenuItem(title: "Cycle Split View (1 / 2 / 4)", action: #selector(cycleSplit), keyEquivalent: "d"))
         viewMenu.addItem(NSMenuItem.separator())
         let zoomInItem = NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+")
@@ -448,8 +478,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func installKeyEventMonitor() {
-        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
+            if event.type == .flagsChanged {
+                if !event.modifierFlags.contains(.control), let keyWindow = NSApp.keyWindow {
+                    self.windowController(for: keyWindow)?.commitTabSwitcherIfVisible()
+                }
+                return event
+            }
             return self.handleTabCycleKeyDown(event)
         }
     }
@@ -463,7 +499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let controller = windowController(for: keyWindow) else {
             return event
         }
-        controller.store.cycleTab(delta: delta)
+        controller.stepTabSwitcher(delta: delta)
         return nil
     }
 
@@ -514,6 +550,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func zoomOut() { targetWindow.adjustZoom(delta: -0.1) }
     @objc private func zoomReset() { targetWindow.resetZoom() }
     @objc private func toggleSidebar() { targetWindow.toggleSidebar() }
+    @objc private func toggleFocusMode() { targetWindow.toggleFocusMode() }
+    @objc private func toggleCompactMode() { targetWindow.toggleCompactMode() }
+    @objc private func toggleFloatOnTop() { targetWindow.toggleFloatOnTop() }
+    @objc private func toggleReaderMode() { targetWindow.toggleReaderMode() }
     @objc private func toggleDevTools() { targetWindow.toggleDevTools() }
     @objc private func toggleElementPicker() { targetWindow.toggleElementPicker() }
     @objc private func openJSConsole() { targetWindow.openDevTools(tab: .console) }

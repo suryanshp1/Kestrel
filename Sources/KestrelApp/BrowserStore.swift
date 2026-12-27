@@ -48,6 +48,11 @@ final class BrowserStore {
     private var siteZoomOrder: [String] = []
     private(set) var sitePermissions: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
     private var sitePermissionOrder: [String] = []
+    private(set) var siteCustomizations: [String: SiteCustomization] = [:]
+    private var siteCustomizationOrder: [String] = []
+    var collapsedParentTabIDs: Set<UUID> = []
+    var lowPowerModeEnabled: Bool = UserDefaults.standard.bool(forKey: "kestrel.lowPowerMode")
+    var externalLinksOpenInPeek: Bool = UserDefaults.standard.bool(forKey: "kestrel.externalLinksOpenInPeek")
     private(set) var searchEngine: SearchEngineConfig = SearchEngineConfig()
     var importedBookmarks: [ImportBookmarkDTO] = []
     var hibernationMinutes: Int
@@ -59,6 +64,7 @@ final class BrowserStore {
     let faviconService: FaviconService
     let bookmarksStore: BookmarksStore
     let historyStore: HistoryStore
+    let readingListStore: ReadingListStore
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -113,6 +119,7 @@ final class BrowserStore {
         let themeAppearance: String?
         let siteZoomLevels: [String: Double]?
         let sitePermissions: [String: [String: String]]?
+        let siteCustomizations: [String: SiteCustomization]?
         let searchEngine: SearchEngineConfig?
     }
     private static var stateURL: URL {
@@ -139,6 +146,7 @@ final class BrowserStore {
         self.faviconService = FaviconService(isPrivate: isPrivate)
         self.bookmarksStore = BookmarksStore(isPrivate: isPrivate)
         self.historyStore = HistoryStore(isPrivate: isPrivate)
+        self.readingListStore = ReadingListStore(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -201,6 +209,11 @@ final class BrowserStore {
                 let sanitized = Self.sanitizeSitePermissions(savedPerms)
                 self.sitePermissions = sanitized
                 self.sitePermissionOrder = sanitized.keys.sorted()
+            }
+            if let savedCustom = saved.siteCustomizations {
+                let filtered = savedCustom.filter { !$0.value.isDefault }
+                self.siteCustomizations = filtered
+                self.siteCustomizationOrder = filtered.keys.sorted()
             }
             if let savedEngine = saved.searchEngine {
                 self.searchEngine = savedEngine.sanitized()
@@ -265,6 +278,7 @@ final class BrowserStore {
         dataMaintenance.runQuitCleanupIfNeeded()
         bookmarksStore.flush()
         historyStore.flush()
+        readingListStore.flush()
         saveState(sync: true)
     }
 
@@ -380,6 +394,7 @@ final class BrowserStore {
             themeAppearance: themeAppearance.rawValue,
             siteZoomLevels: siteZoomLevels.isEmpty ? nil : siteZoomLevels,
             sitePermissions: encodedPerms.isEmpty ? nil : encodedPerms,
+            siteCustomizations: siteCustomizations.isEmpty ? nil : siteCustomizations,
             searchEngine: searchEngine
         )
         let targetURL = Self.stateURL
@@ -533,6 +548,71 @@ final class BrowserStore {
         scheduleSave()
     }
 
+    func siteCustomization(forHost host: String?) -> SiteCustomization {
+        guard let key = Self.normalizeZoomHost(host) else { return SiteCustomization() }
+        return siteCustomizations[key] ?? SiteCustomization()
+    }
+
+    func setSiteCustomization(_ customization: SiteCustomization, forHost host: String?) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        if customization.isDefault {
+            siteCustomizations.removeValue(forKey: key)
+            siteCustomizationOrder.removeAll { $0 == key }
+        } else {
+            siteCustomizations[key] = customization
+            siteCustomizationOrder.removeAll { $0 == key }
+            siteCustomizationOrder.append(key)
+            while siteCustomizations.count > Self.maxSitePermissionHosts, let oldest = siteCustomizationOrder.first {
+                siteCustomizationOrder.removeFirst()
+                siteCustomizations.removeValue(forKey: oldest)
+            }
+        }
+        scheduleSave()
+        onChange?()
+    }
+
+    func setLowPowerMode(_ enabled: Bool) {
+        lowPowerModeEnabled = enabled
+        if !isPrivate {
+            UserDefaults.standard.set(enabled, forKey: "kestrel.lowPowerMode")
+        }
+        onChange?()
+    }
+
+    func setExternalLinksOpenInPeek(_ enabled: Bool) {
+        externalLinksOpenInPeek = enabled
+        if !isPrivate {
+            UserDefaults.standard.set(enabled, forKey: "kestrel.externalLinksOpenInPeek")
+        }
+        onChange?()
+    }
+
+    func toggleCollapseTabTree(id: UUID) {
+        if collapsedParentTabIDs.contains(id) {
+            collapsedParentTabIDs.remove(id)
+        } else {
+            collapsedParentTabIDs.insert(id)
+        }
+        onChange?()
+    }
+
+    func moveTab(id: UUID, toSpace targetSpaceID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }),
+              spaces.contains(where: { $0.id == targetSpaceID }),
+              tabs[idx].spaceID != targetSpaceID else { return }
+        tabs[idx].spaceID = targetSpaceID
+        if let pid = tabs[idx].parentTabID,
+           tabs.first(where: { $0.id == pid })?.spaceID != targetSpaceID {
+            tabs[idx].parentTabID = nil
+        }
+        collapsedParentTabIDs.remove(id)
+        if activeTabID == id {
+            activeSpaceID = targetSpaceID
+        }
+        scheduleSave()
+        onChange?()
+    }
+
     func setTheme(accentHex: String? = nil, appearance: ThemeAppearance? = nil) {
         if let accentHex, let norm = KestrelTheme.normalizeHex(accentHex) {
             themeAccentHex = norm
@@ -552,8 +632,12 @@ final class BrowserStore {
     }
 
     func closeChildTabs(of parentID: UUID) {
-        let children = tabs.filter { $0.parentTabID == parentID }.map(\.id)
-        for id in children { closeTab(id: id) }
+        let descendants = TreeTabOrganizer.descendantIDs(of: parentID, in: tabs)
+        for id in descendants {
+            guard let tab = tabs.first(where: { $0.id == id }), !tab.isPinned else { continue }
+            closeTab(id: id)
+        }
+        collapsedParentTabIDs.remove(parentID)
     }
 
     @discardableResult
@@ -1108,7 +1192,12 @@ final class BrowserStore {
     /// Tabs eligible for hibernation: not active, not in a visible split pane, not pinned,
     /// not internal dashboards, not already hibernated, and idle for at least `seconds`.
     func hibernationCandidates(olderThan seconds: TimeInterval? = nil, now: Date = Date()) -> [UUID] {
-        let threshold = seconds ?? TimeInterval(hibernationMinutes * 60)
+        let effectiveMins = PowerMonitor.effectiveHibernationMinutes(
+            baseMinutes: hibernationMinutes,
+            state: PowerMonitor.currentState(),
+            userForcedLowPower: lowPowerModeEnabled
+        )
+        let threshold = seconds ?? TimeInterval(effectiveMins * 60)
         let visible = Set(splitLayout == .single ? [] : splitTabIDs)
         return tabs.compactMap { tab in
             if tab.id == activeTabID || visible.contains(tab.id) || tab.isPinned || tab.isHibernated

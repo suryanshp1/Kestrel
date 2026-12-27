@@ -20,23 +20,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     var onNewPrivateWindow: (() -> Void)?
     let extensionHost = ExtensionHost()
     let sidebar: SidebarView
-    private let sidebarResizeHandle = SidebarResizeHandleView()
+    let sidebarResizeHandle = SidebarResizeHandleView()
     let agentDrawer: AgentDrawerView
-    private let toolbar = NSView()
-    private let topRule = NSBox()
+    let toolbar = NSView()
+    let topRule = NSBox()
+    var toolbarHeightConstraint: NSLayoutConstraint!
     private var sidebarWidthConstraint: NSLayoutConstraint!
-    private var leftStackLeadingConstraint: NSLayoutConstraint!
+    var leftStackLeadingConstraint: NSLayoutConstraint!
     private var drawerWidthConstraint: NSLayoutConstraint!
-    private var webContainerTopConstraint: NSLayoutConstraint!
-    private var webContainerLeadingConstraint: NSLayoutConstraint!
-    private var webContainerTrailingConstraint: NSLayoutConstraint!
-    private var fsEdgeConstraints: [NSLayoutConstraint] = []
-    private var fullscreenState = FullscreenTransitionState()
+    var webContainerTopConstraint: NSLayoutConstraint!
+    var webContainerLeadingConstraint: NSLayoutConstraint!
+    var webContainerTrailingConstraint: NSLayoutConstraint!
+    var fsEdgeConstraints: [NSLayoutConstraint] = []
+    var fullscreenState = FullscreenTransitionState()
     private var expandedSidebarWidth: CGFloat = SidebarResizePolicy.clampPersistedWidth(
         UserDefaults.standard.double(forKey: SidebarResizePolicy.persistenceKey)
     )
-    private var isSidebarOpen = true
-    private var isDrawerOpen = false
+    var isSidebarOpen = true
+    var isDrawerOpen = false
+    var isFloatingOnTop = false
+    var isFocusMode = false
+    var isCompactMode = UserDefaults.standard.bool(forKey: WindowChromePolicy.compactModeKey)
+    var focusModeSnapshot: FocusModeSnapshot?
+    var readerOriginalURLByTab: [UUID: String] = [:]
+    var readingListPopover: ReadingListPopoverController?
+    var tabSwitcherHUD: TabSwitcherHUD?
+    var pdfViewers: [PDFViewerWindowController] = []
 
     private let omnibox = OmniboxView()
     private let suggestionsController = OmniboxSuggestionsController()
@@ -55,7 +64,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let fwdBtn = HoverPillButton()
     private let reloadBtn = HoverPillButton()
     private let downloadsBtn = HoverPillButton()
-    private let moreBtn = HoverPillButton()
+    let moreBtn = HoverPillButton()
     private let drawerBtn = NSButton()
     private var downloadsPopover: DownloadsPopoverController?
     private var bookmarkPopover: BookmarkPopoverController?
@@ -122,6 +131,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             NotificationCenter.default.removeObserver(themeObserver)
             self.themeObserver = nil
         }
+        tabSwitcherHUD?.dismiss()
+        readingListPopover?.close()
         if store.isPrivate {
             for host in hosts.values { host.teardown() }
             hosts.removeAll()
@@ -373,7 +384,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             toolbar.topAnchor.constraint(equalTo: root.topAnchor),
             toolbar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
             toolbar.trailingAnchor.constraint(equalTo: agentDrawer.leadingAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 46),
+            {
+                toolbarHeightConstraint = toolbar.heightAnchor.constraint(equalToConstant: WindowChromePolicy.toolbarHeight(compact: isCompactMode))
+                return toolbarHeightConstraint
+            }(),
 
             leftStackLeadingConstraint,
             leftStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -1009,7 +1023,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             isShieldEnabled: store.isShieldEnabled(for: hostName),
             isLockdown: tab.isLockdown,
             certificateSummary: hosts[tab.id]?.certificateSummary(forHost: hostName),
-            permissions: store.sitePermissions(forHost: hostName)
+            permissions: store.sitePermissions(forHost: hostName),
+            customization: store.siteCustomization(forHost: hostName)
         )
     }
 
@@ -1029,6 +1044,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
                 guard let self else { return }
                 self.toggleLockdown()
                 self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+            }
+            pop.onUpdateCustomization = { [weak self] host, updated in
+                guard let self else { return }
+                let prev = self.store.siteCustomization(forHost: host)
+                self.store.setSiteCustomization(updated, forHost: host)
+                if let tab = self.store.activeTab, let wv = self.activeWebView() {
+                    if prev.blockJS != updated.blockJS || prev.forceDark != updated.forceDark || prev.killSticky != updated.killSticky || prev.unlockCopyPaste != updated.unlockCopyPaste || prev.blockWebfonts != updated.blockWebfonts {
+                        wv.reload()
+                    }
+                    _ = tab
+                }
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                self.siteInfoPopover?.setFeedback("Updated site settings for \(host).")
             }
             pop.onResetPermissions = { [weak self] host in
                 guard let self else { return }
@@ -1128,6 +1156,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
         if !isInternal {
             menu.addItem(.separator())
+            let readerItem = NSMenuItem(
+                title: store.activeTab.flatMap({ readerOriginalURLByTab[$0.id] }) != nil ? "Exit Reader Mode" : "Reader Mode",
+                action: #selector(toggleReaderMode),
+                keyEquivalent: ""
+            )
+            menu.addItem(readerItem)
+            menu.addItem(NSMenuItem(title: "Save to Reading List", action: #selector(saveActiveTabToReadingList), keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Translate Page (On-Device)", action: #selector(translateActivePage), keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Picture in Picture", action: #selector(togglePictureInPicture), keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Edit Text on Page", action: #selector(toggleEditPageText), keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Check Wayback Machine", action: #selector(openInWaybackMachine), keyEquivalent: ""))
+            menu.addItem(.separator())
             menu.addItem(NSMenuItem(title: "Copy Page as Markdown", action: #selector(exportCopyMarkdown), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Save Screenshot (PNG)…", action: #selector(exportScreenshotPNG), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Export Page as PDF…", action: #selector(exportPDF), keyEquivalent: ""))
@@ -1139,6 +1179,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
                 keyEquivalent: ""
             ))
         }
+        menu.addItem(.separator())
+        let floatItem = NSMenuItem(title: "Float on Top", action: #selector(toggleFloatOnTop), keyEquivalent: "")
+        floatItem.state = isFloatingOnTop ? .on : .off
+        menu.addItem(floatItem)
+        let focusItem = NSMenuItem(title: "Focus Mode", action: #selector(toggleFocusMode), keyEquivalent: "")
+        focusItem.state = isFocusMode ? .on : .off
+        menu.addItem(focusItem)
+        let compactItem = NSMenuItem(title: "Compact Mode", action: #selector(toggleCompactMode), keyEquivalent: "")
+        compactItem.state = isCompactMode ? .on : .off
+        menu.addItem(compactItem)
+        menu.addItem(NSMenuItem(title: "Reading List…", action: #selector(showReadingListPopover), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Open Local PDF…", action: #selector(promptOpenLocalPDF), keyEquivalent: ""))
 
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: isDevToolsOpen ? "Close Developer Tools" : "Developer Tools", action: #selector(menuToggleDevTools), keyEquivalent: ""))

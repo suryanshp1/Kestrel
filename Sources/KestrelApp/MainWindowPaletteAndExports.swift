@@ -135,6 +135,25 @@ extension MainWindowController {
             .init(title: "Export Page as PDF", subtitle: "Vector PDF via WKWebView", shortcut: "", category: "Export", symbolName: "doc.richtext", run: { [weak self] in self?.exportPDF() }),
             .init(title: "Save Screenshot (PNG)", subtitle: "Capture current viewport", shortcut: "", category: "Export", symbolName: "camera", run: { [weak self] in self?.exportScreenshotPNG() }),
             .init(title: "Toggle sidebar", subtitle: "Show or hide vertical tab bar", shortcut: "⌘⇧S", category: "View", symbolName: "sidebar.left", run: { [weak self] in self?.toggleSidebar() }),
+            .init(title: "Toggle Focus Mode", subtitle: "Hide all chrome for distraction-free browsing", shortcut: "⌘⇧F", category: "View", symbolName: "arrow.up.left.and.arrow.down.right", run: { [weak self] in self?.toggleFocusMode() }),
+            .init(title: "Toggle Compact Mode", subtitle: "Shrink toolbar height to maximize viewport", shortcut: "", category: "View", symbolName: "rectangle.compress.vertical", run: { [weak self] in self?.toggleCompactMode() }),
+            .init(title: "Toggle Float on Top", subtitle: "Pin browser window above other apps", shortcut: "", category: "View", symbolName: "pin.square", run: { [weak self] in self?.toggleFloatOnTop() }),
+            .init(title: "Toggle Reader Mode", subtitle: "Clean distraction-free article view (strict CSP)", shortcut: "⌥⌘R", category: "Page", symbolName: "doc.plaintext", run: { [weak self] in self?.toggleReaderMode() }),
+            .init(title: "Save to Reading List", subtitle: "Save page locally for later reading", shortcut: "", category: "Bookmarks", symbolName: "eyeglasses", run: { [weak self] in self?.saveActiveTabToReadingList() }),
+            .init(title: "Reading List", subtitle: "View saved articles (offline-ready list)", shortcut: "", category: "Bookmarks", symbolName: "eyeglasses", run: { [weak self] in self?.showReadingListPopover() }),
+            .init(title: "Picture in Picture", subtitle: "Pop active video into a floating window", shortcut: "", category: "Media", symbolName: "pip.enter", run: { [weak self] in self?.togglePictureInPicture() }),
+            .init(title: "Edit Text on Page", subtitle: "Toggle designMode for quick screenshot mockups", shortcut: "", category: "Page", symbolName: "pencil.line", run: { [weak self] in self?.toggleEditPageText() }),
+            .init(title: "Check Wayback Machine", subtitle: "Look up archived snapshot on web.archive.org", shortcut: "", category: "Page", symbolName: "clock.arrow.circlepath", run: { [weak self] in self?.openInWaybackMachine() }),
+            .init(title: "Translate Page (On-Device)", subtitle: "Apple on-device translation (macOS 15+)", shortcut: "", category: "Page", symbolName: "translate", run: { [weak self] in self?.translateActivePage() }),
+            .init(title: "Open Local PDF…", subtitle: "View local PDF in native PDFKit window", shortcut: "", category: "Files", symbolName: "doc.richtext", run: { [weak self] in self?.promptOpenLocalPDF() }),
+            .init(title: "Toggle Low Power Mode", subtitle: "Hibernate idle tabs sooner to save battery", shortcut: "", category: "Perf", symbolName: "battery.25percent", run: { [weak self] in
+                guard let self else { return }
+                self.store.setLowPowerMode(!self.store.lowPowerModeEnabled)
+            }),
+            .init(title: "Toggle External Links in Peek", subtitle: "Preview links from other apps in floating Peek window", shortcut: "", category: "View", symbolName: "rectangle.on.rectangle", run: { [weak self] in
+                guard let self else { return }
+                self.store.setExternalLinksOpenInPeek(!self.store.externalLinksOpenInPeek)
+            }),
             .init(title: "Reset sidebar width", subtitle: "Restore default \(Int(SidebarResizePolicy.defaultWidth))pt rail width", shortcut: "", category: "View", symbolName: "arrow.left.and.right", run: { [weak self] in self?.resetSidebarWidth() }),
             .init(title: "Bookmark this page", subtitle: "Add or edit bookmark for the active tab", shortcut: "⌘⌥D", category: "Bookmarks", symbolName: "star", run: { [weak self] in self?.toggleBookmarkOnActiveTab() }),
             .init(title: "Bookmarks", subtitle: "View, search & manage saved bookmarks", shortcut: "⌘⇧B", category: "Bookmarks", symbolName: "book", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#bookmarks") }),

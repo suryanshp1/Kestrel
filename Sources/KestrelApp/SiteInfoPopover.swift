@@ -96,6 +96,7 @@ struct SiteInfoSnapshot: Equatable, Sendable {
     let symbolName: String
     let isShieldEnabled: Bool
     let isLockdown: Bool
+    let customization: SiteCustomization
     let certificateSummary: SiteCertificateSummary?
     let permissions: [SitePermissionKind: SitePermissionDecision]
     let canToggleSiteControls: Bool
@@ -105,7 +106,8 @@ struct SiteInfoSnapshot: Equatable, Sendable {
         isShieldEnabled: Bool,
         isLockdown: Bool,
         certificateSummary: SiteCertificateSummary?,
-        permissions: [SitePermissionKind: SitePermissionDecision]
+        permissions: [SitePermissionKind: SitePermissionDecision],
+        customization: SiteCustomization = SiteCustomization()
     ) -> SiteInfoSnapshot {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsed = URL(string: trimmed)
@@ -123,6 +125,7 @@ struct SiteInfoSnapshot: Equatable, Sendable {
                 symbolName: "terminal",
                 isShieldEnabled: isShieldEnabled,
                 isLockdown: isLockdown,
+                customization: customization,
                 certificateSummary: nil,
                 permissions: [:],
                 canToggleSiteControls: false
@@ -142,6 +145,7 @@ struct SiteInfoSnapshot: Equatable, Sendable {
                     symbolName: "exclamationmark.shield.fill",
                     isShieldEnabled: isShieldEnabled,
                     isLockdown: isLockdown,
+                    customization: customization,
                     certificateSummary: cert,
                     permissions: permissions,
                     canToggleSiteControls: true
@@ -168,6 +172,7 @@ struct SiteInfoSnapshot: Equatable, Sendable {
                 symbolName: "lock.fill",
                 isShieldEnabled: isShieldEnabled,
                 isLockdown: isLockdown,
+                customization: customization,
                 certificateSummary: certificateSummary,
                 permissions: permissions,
                 canToggleSiteControls: true
@@ -185,6 +190,7 @@ struct SiteInfoSnapshot: Equatable, Sendable {
                 symbolName: "exclamationmark.triangle.fill",
                 isShieldEnabled: isShieldEnabled,
                 isLockdown: isLockdown,
+                customization: customization,
                 certificateSummary: nil,
                 permissions: permissions,
                 canToggleSiteControls: true
@@ -201,6 +207,7 @@ struct SiteInfoSnapshot: Equatable, Sendable {
             symbolName: "globe",
             isShieldEnabled: isShieldEnabled,
             isLockdown: isLockdown,
+            customization: customization,
             certificateSummary: nil,
             permissions: [:],
             canToggleSiteControls: false
@@ -273,6 +280,11 @@ final class SiteInfoPopoverController: NSViewController {
     private let statusDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let shieldBtn = NSButton()
     private let lockdownBtn = NSButton()
+    private let forceDarkCheck = NSButton(checkboxWithTitle: "Force dark mode on this site", target: nil, action: nil)
+    private let killStickyCheck = NSButton(checkboxWithTitle: "Remove sticky / fixed headers", target: nil, action: nil)
+    private let unlockCopyCheck = NSButton(checkboxWithTitle: "Unlock copy, paste & right-click", target: nil, action: nil)
+    private let blockWebfontsCheck = NSButton(checkboxWithTitle: "Block webfonts (system font)", target: nil, action: nil)
+    private let blockJSCheck = NSButton(checkboxWithTitle: "Block JavaScript for this site", target: nil, action: nil)
     private let permissionsStack = NSStackView()
     private let resetPermissionsBtn = NSButton()
     private let clearDataBtn = NSButton()
@@ -285,6 +297,7 @@ final class SiteInfoPopoverController: NSViewController {
 
     var onToggleShield: (() -> Void)?
     var onToggleLockdown: (() -> Void)?
+    var onUpdateCustomization: ((String, SiteCustomization) -> Void)?
     var onResetPermissions: ((String) -> Void)?
     var onClearSiteData: ((String) -> Void)?
 
@@ -329,6 +342,12 @@ final class SiteInfoPopoverController: NSViewController {
         lockdownBtn.target = self
         lockdownBtn.action = #selector(lockdownTapped)
 
+        [forceDarkCheck, killStickyCheck, unlockCopyCheck, blockWebfontsCheck, blockJSCheck].forEach { chk in
+            chk.font = KestrelTheme.uiFont(size: 11.5)
+            chk.target = self
+            chk.action = #selector(customizationChanged)
+        }
+
         let controlsRule = makeRule()
         controlsSection.orientation = .vertical
         controlsSection.alignment = .leading
@@ -336,6 +355,11 @@ final class SiteInfoPopoverController: NSViewController {
         controlsSection.addArrangedSubview(controlsRule)
         controlsSection.addArrangedSubview(shieldBtn)
         controlsSection.addArrangedSubview(lockdownBtn)
+        controlsSection.addArrangedSubview(forceDarkCheck)
+        controlsSection.addArrangedSubview(killStickyCheck)
+        controlsSection.addArrangedSubview(unlockCopyCheck)
+        controlsSection.addArrangedSubview(blockWebfontsCheck)
+        controlsSection.addArrangedSubview(blockJSCheck)
 
         let permHeading = NSTextField(labelWithString: "Site permissions")
         permHeading.font = KestrelTheme.uiFont(size: 11.5, weight: .semibold)
@@ -507,6 +531,12 @@ final class SiteInfoPopoverController: NSViewController {
                 : "Pause JavaScript on This Tab"
             lockdownBtn.contentTintColor = snapshot.isLockdown ? KestrelTheme.danger : KestrelTheme.ink
 
+            forceDarkCheck.state = snapshot.customization.forceDark ? .on : .off
+            killStickyCheck.state = snapshot.customization.killSticky ? .on : .off
+            unlockCopyCheck.state = snapshot.customization.unlockCopyPaste ? .on : .off
+            blockWebfontsCheck.state = snapshot.customization.blockWebfonts ? .on : .off
+            blockJSCheck.state = snapshot.customization.blockJS ? .on : .off
+
             permissionsStack.arrangedSubviews.forEach {
                 permissionsStack.removeArrangedSubview($0)
                 $0.removeFromSuperview()
@@ -558,6 +588,17 @@ final class SiteInfoPopoverController: NSViewController {
 
     @objc private func shieldTapped() { onToggleShield?() }
     @objc private func lockdownTapped() { onToggleLockdown?() }
+    @objc private func customizationChanged() {
+        guard let host = currentSnapshot?.host, !host.isEmpty else { return }
+        let updated = SiteCustomization(
+            forceDark: forceDarkCheck.state == .on,
+            killSticky: killStickyCheck.state == .on,
+            unlockCopyPaste: unlockCopyCheck.state == .on,
+            blockWebfonts: blockWebfontsCheck.state == .on,
+            blockJS: blockJSCheck.state == .on
+        )
+        onUpdateCustomization?(host, updated)
+    }
     @objc private func resetPermissionsTapped() {
         guard let host = currentSnapshot?.host, !host.isEmpty else { return }
         onResetPermissions?(host)

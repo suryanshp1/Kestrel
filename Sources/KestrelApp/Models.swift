@@ -31,6 +31,7 @@ struct SpaceModel: Identifiable, Codable, Sendable {
     var userAgentOverride: String? = nil
     var timezone: String? = nil
     var allowPrivateNetwork: Bool = false
+    var badgeEmoji: String? = nil
 
     init(
         id: UUID,
@@ -42,7 +43,8 @@ struct SpaceModel: Identifiable, Codable, Sendable {
         proxyTemplate: String? = nil,
         userAgentOverride: String? = nil,
         timezone: String? = nil,
-        allowPrivateNetwork: Bool = false
+        allowPrivateNetwork: Bool = false,
+        badgeEmoji: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -54,6 +56,7 @@ struct SpaceModel: Identifiable, Codable, Sendable {
         self.userAgentOverride = userAgentOverride
         self.timezone = timezone
         self.allowPrivateNetwork = allowPrivateNetwork
+        self.badgeEmoji = badgeEmoji
     }
 
     init(from decoder: Decoder) throws {
@@ -68,6 +71,7 @@ struct SpaceModel: Identifiable, Codable, Sendable {
         userAgentOverride = try c.decodeIfPresent(String.self, forKey: .userAgentOverride)
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
         allowPrivateNetwork = try c.decodeIfPresent(Bool.self, forKey: .allowPrivateNetwork) ?? false
+        badgeEmoji = try c.decodeIfPresent(String.self, forKey: .badgeEmoji)
     }
 
     var storeBadge: String {

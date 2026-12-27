@@ -569,14 +569,15 @@ final class SidebarView: NSView {
 
         let activeTabs = store.tabsInActiveSpace
         var faviconByTabID: [UUID: NSImage] = [:]
-        let spacesSig = store.spaces.map { "\($0.id):\($0.name):\($0.policy.rawValue)" }.joined(separator: "|")
+        let spacesSig = store.spaces.map { "\($0.id):\($0.name):\($0.badgeEmoji ?? ""):\($0.policy.rawValue)" }.joined(separator: "|")
+        let collapsedSig = store.collapsedParentTabIDs.map(\.uuidString).sorted().joined(separator: ",")
         let tabsSig = activeTabs.map { tab -> String in
             let host = tab.urlString.hasPrefix("kestrel://") ? "" : (URL(string: tab.urlString)?.host ?? "")
             let icon = host.isEmpty ? nil : store.faviconService.cachedIcon(forHost: host)
             if let icon { faviconByTabID[tab.id] = icon }
             return "\(tab.id):\(tab.title):\(tab.urlString):\(tab.isPinned):\(tab.isHibernated):\(tab.isLockdown):\(tab.isAgentOwned):\(tab.isLoading):\(tab.isPlayingAudio):\(tab.isMuted):\(icon != nil):\(tab.parentTabID?.uuidString ?? "")"
         }.joined(separator: "|")
-        let sig = "\(store.activeSpaceID)|\(store.activeTabID?.uuidString ?? "")|\(spacesSig)|\(tabsSig)"
+        let sig = "\(store.activeSpaceID)|\(store.activeTabID?.uuidString ?? "")|\(collapsedSig)|\(spacesSig)|\(tabsSig)"
         guard sig != lastRenderSignature else { return }
         lastRenderSignature = sig
         refreshTabCountVisibility()
@@ -585,7 +586,8 @@ final class SidebarView: NSView {
         profileSpaceIDs = store.spaces.map(\.id)
         let menu = NSMenu()
         for sp in store.spaces {
-            let item = NSMenuItem(title: sp.name, action: nil, keyEquivalent: "")
+            let title = (sp.badgeEmoji.flatMap { $0.isEmpty ? nil : "\($0) " } ?? "") + sp.name
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let dotColor: NSColor = sp.policy == .lockdown ? KestrelTheme.danger : (sp.policy == .trusted ? KestrelTheme.accent : KestrelTheme.inkMuted)
             item.image = Self.dotImage(color: dotColor)
             item.tag = 0
@@ -630,16 +632,24 @@ final class SidebarView: NSView {
         }
 
         tabsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for (idx, tab) in activeTabs.enumerated() {
+        let treeRows = TreeTabOrganizer.visibleRows(from: activeTabs, collapsedIDs: store.collapsedParentTabIDs)
+        let otherSpaces = store.spaces.filter { $0.id != store.activeSpaceID }
+        for (idx, treeRow) in treeRows.enumerated() {
+            let tab = treeRow.tab
             let canCloseOthers = activeTabs.contains { $0.id != tab.id && !$0.isPinned }
-            let canCloseBelow = idx + 1 < activeTabs.count && activeTabs[(idx + 1)...].contains { !$0.isPinned }
+            let canCloseBelow = idx + 1 < treeRows.count && treeRows[(idx + 1)...].contains { !$0.tab.isPinned }
             let row = TabRowView(
                 tab: tab,
                 isActive: tab.id == store.activeTabID,
                 isPrivate: store.isPrivate,
                 favicon: faviconByTabID[tab.id],
                 canCloseOthers: canCloseOthers,
-                canCloseBelow: canCloseBelow
+                canCloseBelow: canCloseBelow,
+                treeDepth: treeRow.depth,
+                hasChildren: treeRow.hasChildren,
+                isCollapsed: treeRow.isCollapsed,
+                hiddenDescendantCount: treeRow.hiddenDescendantCount,
+                otherSpaces: otherSpaces.map { ($0.id, $0.name) }
             )
             row.onSelect = { [weak self] in self?.onSelectTab?(tab.id) }
             row.onClose = { [weak self] in self?.onCloseTab?(tab.id) }
@@ -648,6 +658,8 @@ final class SidebarView: NSView {
             row.onPauseAllMedia = { [weak self] in self?.onPauseAllMedia?(tab.id) }
             row.onTogglePin = { [weak self] in self?.store.togglePin(tabID: tab.id) }
             row.onHibernate = { [weak self] in self?.store.hibernateTab(id: tab.id) }
+            row.onToggleCollapse = { [weak self] in self?.store.toggleCollapseTabTree(id: tab.id) }
+            row.onMoveToSpace = { [weak self] spaceID in self?.store.moveTab(id: tab.id, toSpace: spaceID) }
             row.onCloseChildren = { [weak self] in self?.store.closeChildTabs(of: tab.id) }
             row.onCloseOthers = { [weak self] in self?.store.closeOtherTabs(keeping: tab.id) }
             row.onCloseBelow = { [weak self] in self?.store.closeTabsBelow(id: tab.id) }
@@ -925,9 +937,13 @@ private final class TabRowView: NSView, NSDraggingSource {
     var onPauseAllMedia: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onHibernate: (() -> Void)?
+    var onToggleCollapse: (() -> Void)?
+    var onMoveToSpace: ((UUID) -> Void)?
     var onCloseChildren: (() -> Void)?
     var onCloseOthers: (() -> Void)?
     var onCloseBelow: (() -> Void)?
+    private let disclosureBtn = NSButton()
+    private let hiddenBadge = NSTextField(labelWithString: "")
 
     init(
         tab: BrowserTabModel,
@@ -935,7 +951,12 @@ private final class TabRowView: NSView, NSDraggingSource {
         isPrivate: Bool = false,
         favicon: NSImage? = nil,
         canCloseOthers: Bool = true,
-        canCloseBelow: Bool = true
+        canCloseBelow: Bool = true,
+        treeDepth: Int = 0,
+        hasChildren: Bool = false,
+        isCollapsed: Bool = false,
+        hiddenDescendantCount: Int = 0,
+        otherSpaces: [(UUID, String)] = []
     ) {
         self.tabID = tab.id
         self.isActiveState = isActive
@@ -947,8 +968,22 @@ private final class TabRowView: NSView, NSDraggingSource {
         ctx.addItem(NSMenuItem(title: tab.isMuted ? "Unmute Tab" : "Mute Tab", action: #selector(muteTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Pause All Media", action: #selector(pauseMediaTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Pause Tab to Save Memory", action: #selector(hibernateTapped), keyEquivalent: ""))
+        if !otherSpaces.isEmpty {
+            let moveItem = NSMenuItem(title: "Move to Space", action: nil, keyEquivalent: "")
+            let moveMenu = NSMenu()
+            for (sid, sname) in otherSpaces {
+                let spItem = NSMenuItem(title: sname, action: #selector(moveToSpaceTapped(_:)), keyEquivalent: "")
+                spItem.representedObject = sid
+                spItem.target = self
+                moveMenu.addItem(spItem)
+            }
+            moveItem.submenu = moveMenu
+            ctx.addItem(moveItem)
+        }
         ctx.addItem(NSMenuItem.separator())
-        ctx.addItem(NSMenuItem(title: "Close Related Tabs", action: #selector(closeChildrenTapped), keyEquivalent: ""))
+        let closeChildItem = NSMenuItem(title: "Close Tab Subtree", action: #selector(closeChildrenTapped), keyEquivalent: "")
+        closeChildItem.isEnabled = hasChildren
+        ctx.addItem(closeChildItem)
         let closeOthersItem = NSMenuItem(title: "Close Other Tabs", action: #selector(closeOthersTapped), keyEquivalent: "")
         closeOthersItem.isEnabled = canCloseOthers
         ctx.addItem(closeOthersItem)
@@ -1040,14 +1075,37 @@ private final class TabRowView: NSView, NSDraggingSource {
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(activeStripe)
+        addSubview(disclosureBtn)
         addSubview(icon)
         addSubview(spinner)
         addSubview(label)
+        addSubview(hiddenBadge)
         addSubview(muteBtn)
         addSubview(closeBtn)
 
-        let indent: CGFloat = tab.parentTabID == nil ? 9 : 22
-        let labelTrailingAnchor = showMediaButton ? muteBtn.leadingAnchor : closeBtn.leadingAnchor
+        let baseIndent: CGFloat = 9 + CGFloat(treeDepth) * 12
+        let iconLeading: CGFloat = hasChildren ? (baseIndent + 14) : baseIndent
+
+        disclosureBtn.isBordered = false
+        disclosureBtn.isHidden = !hasChildren
+        disclosureBtn.image = NSImage(
+            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.down",
+            accessibilityDescription: isCollapsed ? "Expand child tabs" : "Collapse child tabs"
+        )
+        disclosureBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        disclosureBtn.contentTintColor = KestrelTheme.inkMuted
+        disclosureBtn.target = self
+        disclosureBtn.action = #selector(collapseTapped)
+        disclosureBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        hiddenBadge.stringValue = hiddenDescendantCount > 0 ? "+\(hiddenDescendantCount)" : ""
+        hiddenBadge.isHidden = hiddenDescendantCount == 0
+        hiddenBadge.font = KestrelTheme.monoFont(size: 9.5, weight: .medium)
+        hiddenBadge.textColor = KestrelTheme.inkMuted
+        hiddenBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        let trailingAnchorBeforeButtons = hiddenDescendantCount > 0 ? hiddenBadge.leadingAnchor : (showMediaButton ? muteBtn.leadingAnchor : closeBtn.leadingAnchor)
+        let badgeTrailingAnchor = showMediaButton ? muteBtn.leadingAnchor : closeBtn.leadingAnchor
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 30),
             activeStripe.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
@@ -1055,7 +1113,12 @@ private final class TabRowView: NSView, NSDraggingSource {
             activeStripe.widthAnchor.constraint(equalToConstant: 2.5),
             activeStripe.heightAnchor.constraint(equalToConstant: 14),
 
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: indent),
+            disclosureBtn.leadingAnchor.constraint(equalTo: leadingAnchor, constant: baseIndent - 1),
+            disclosureBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            disclosureBtn.widthAnchor.constraint(equalToConstant: 13),
+            disclosureBtn.heightAnchor.constraint(equalToConstant: 16),
+
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: iconLeading),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 14),
             icon.heightAnchor.constraint(equalToConstant: 14),
@@ -1066,8 +1129,11 @@ private final class TabRowView: NSView, NSDraggingSource {
             spinner.heightAnchor.constraint(equalToConstant: 12),
 
             label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: labelTrailingAnchor, constant: -4),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchorBeforeButtons, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            hiddenBadge.trailingAnchor.constraint(equalTo: badgeTrailingAnchor, constant: -4),
+            hiddenBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             muteBtn.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -2),
             muteBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -1097,7 +1163,8 @@ private final class TabRowView: NSView, NSDraggingSource {
     override func mouseDown(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
         if (!closeBtn.isHidden && closeBtn.alphaValue > 0 && closeBtn.frame.contains(local))
-            || (!muteBtn.isHidden && muteBtn.frame.contains(local)) {
+            || (!muteBtn.isHidden && muteBtn.frame.contains(local))
+            || (!disclosureBtn.isHidden && disclosureBtn.frame.contains(local)) {
             super.mouseDown(with: event)
             return
         }
@@ -1196,6 +1263,12 @@ private final class TabRowView: NSView, NSDraggingSource {
     @objc private func pauseMediaTapped() { onPauseAllMedia?() }
     @objc private func pinTapped() { onTogglePin?() }
     @objc private func hibernateTapped() { onHibernate?() }
+    @objc private func collapseTapped() { onToggleCollapse?() }
+    @objc private func moveToSpaceTapped(_ sender: NSMenuItem) {
+        if let sid = sender.representedObject as? UUID {
+            onMoveToSpace?(sid)
+        }
+    }
     @objc private func closeChildrenTapped() { onCloseChildren?() }
     @objc private func closeOthersTapped() { onCloseOthers?() }
     @objc private func closeBelowTapped() { onCloseBelow?() }

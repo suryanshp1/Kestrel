@@ -354,7 +354,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         // keep agent-owned tabs unthrottled so automated DOM/network waits don't stall.
         config.preferences.inactiveSchedulingPolicy = tab.isAgentOwned ? .none : .throttle
         config.preferences.isElementFullscreenEnabled = true
-        config.defaultWebpagePreferences.allowsContentJavaScript = !tab.isLockdown
+        let initialHost = URL(string: tab.urlString)?.host
+        let initialCustom = store.siteCustomization(forHost: initialHost)
+        config.defaultWebpagePreferences.allowsContentJavaScript = !(tab.isLockdown || initialCustom.blockJS)
         if !space.isEphemeral, #available(macOS 15.4, *),
            let extCtrl = webExtensionController as? WKWebExtensionController {
             config.webExtensionController = extCtrl
@@ -571,7 +573,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 .replacingOccurrences(of: "'", with: "&#39;")
         }
         let failedLine = showFailedURL ? "<p class=\"muted\"><code>\(esc(trimmedFailed))</code></p>" : ""
-        let reloadLink = safeReloadURL.map { "<p><a class=\"reload\" href=\"\(esc($0))\">Reload page</a></p>" } ?? ""
+        let reloadLink = safeReloadURL.map { "<a class=\"reload\" href=\"\(esc($0))\">Reload page</a>" } ?? ""
+        let waybackLink = KestrelWebScripts.waybackURL(for: trimmedFailed).map {
+            "<a class=\"wayback\" href=\"\(esc($0))\">Check Wayback Machine</a>"
+        } ?? ""
+        let actionsHTML = (!reloadLink.isEmpty || !waybackLink.isEmpty) ? "<p class=\"actions\">\(reloadLink) \(waybackLink)</p>" : ""
         let html = """
         <!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -579,14 +585,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
           body{margin:0;padding:4rem 2rem;font-family:system-ui,-apple-system,sans-serif;background:#f6f5f2;color:#17181a}
           main{max-width:560px;margin:0 auto}h1{font-size:1.5rem;margin:0 0 .5rem;font-weight:560}
           .muted{color:#555961;font-size:.95rem;line-height:1.5;word-break:break-word}
-          a.reload{display:inline-block;margin-top:.75rem;padding:.5rem 1rem;border-radius:6px;background:#1F4B43;color:#f6f5f2;text-decoration:none;font-size:.9rem;font-weight:500}
-          a.reload:hover{opacity:.92}
-          @media(prefers-color-scheme:dark){body{background:#141517;color:#ecebe7}.muted{color:#9fa3aa}a.reload{background:#68B0A1;color:#141517}}
+          .actions{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.85rem}
+          a.reload,a.wayback{display:inline-block;padding:.5rem 1rem;border-radius:6px;text-decoration:none;font-size:.9rem;font-weight:500}
+          a.reload{background:#1F4B43;color:#f6f5f2}
+          a.wayback{border:1px solid #d2cfc8;color:#17181a;background:transparent}
+          a.reload:hover,a.wayback:hover{opacity:.88}
+          @media(prefers-color-scheme:dark){body{background:#141517;color:#ecebe7}.muted{color:#9fa3aa}a.reload{background:#68B0A1;color:#141517}a.wayback{border-color:#2e3136;color:#ecebe7}}
         </style></head><body><main>
         <h1>\(esc(title))</h1>
         <p class="muted">\(esc(detail))</p>
         \(failedLine)
-        \(reloadLink)
+        \(actionsHTML)
         </main></body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -812,6 +821,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if store.tabs.first(where: { $0.id == tabID })?.isMuted == true {
                 setMediaMuted(true)
             }
+            let custom = store.siteCustomization(forHost: webView.url?.host)
+            let customJS = custom.generatedScriptJS()
+            if !customJS.isEmpty {
+                webView.evaluateJavaScript(customJS, in: nil, in: self.shieldWorld)
+            }
+            if custom.blockWebfonts {
+                webView.evaluateJavaScript("(() => { if (document.fonts && typeof document.fonts.add === 'function') { document.fonts.add = function() { return this; }; } })();")
+            }
         }
         guard store?.isShieldEnabled(for: webView.url?.host) == true else { return }
         let expectedURL = currentURL
@@ -1000,6 +1017,20 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return nil
         }
         return v.normalized_url ?? s
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let store {
+            let tab = store.tabs.first(where: { $0.id == tabID })
+            let custom = store.siteCustomization(forHost: url.host)
+            preferences.allowsContentJavaScript = !((tab?.isLockdown ?? false) || custom.blockJS)
+        }
+        self.webView(webView, decidePolicyFor: navigationAction) { policy in
+            decisionHandler(policy, preferences)
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {

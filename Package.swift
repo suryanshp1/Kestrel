@@ -22,6 +22,7 @@ let package = Package(
                 .unsafeFlags(["-Ltarget/release", "-lkestrel_core"]),
                 .linkedFramework("AppKit"),
                 .linkedFramework("WebKit"),
+                .linkedFramework("PDFKit"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("Security"),
                 .linkedFramework("UniformTypeIdentifiers"),

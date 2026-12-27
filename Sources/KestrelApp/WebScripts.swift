@@ -1048,4 +1048,113 @@ enum KestrelWebScripts {
         })();
         """
     }
+
+    /// Builds a user-initiated Wayback Machine lookup URL for public HTTP(S) pages only.
+    static func waybackURL(for rawURL: String) -> String? {
+        guard let validated = BookmarksStore.validateHTTPURL(rawURL),
+              let parsed = URL(string: validated.normalized),
+              let host = parsed.host?.lowercased(),
+              host != "localhost",
+              host != "127.0.0.1",
+              host != "::1",
+              !host.hasSuffix(".local") else {
+            return nil
+        }
+        return "https://web.archive.org/web/*/\(validated.normalized)"
+    }
+
+    /// Temporarily toggles `document.designMode` for quick text edits/mockups before screenshots.
+    static let toggleDesignModeJS = #"""
+    (() => {
+      const on = document.designMode === 'on';
+      document.designMode = on ? 'off' : 'on';
+      if (document.body) {
+        document.body.style.outline = on ? '' : '2px dashed #68B0A1';
+        document.body.style.outlineOffset = on ? '' : '-2px';
+      }
+      return on ? 'off' : 'on';
+    })();
+    """#
+
+    /// Toggles Picture-in-Picture on the primary playing/visible `<video>` element.
+    static let togglePiPJS = #"""
+    (async () => {
+      const videos = Array.from(document.querySelectorAll('video'))
+        .filter((v) => v.readyState >= 2 && v.videoWidth > 0)
+        .sort((a, b) => (b.paused ? 0 : 1) - (a.paused ? 0 : 1) || (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
+      const v = videos[0];
+      if (!v) return 'no-video';
+      try {
+        if (typeof v.webkitSetPresentationMode === 'function') {
+          const next = v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+          v.webkitSetPresentationMode(next);
+          return next;
+        }
+        if (document.pictureInPictureElement) {
+          await document.exitPictureInPicture();
+          return 'inline';
+        }
+        if (typeof v.requestPictureInPicture === 'function') {
+          await v.requestPictureInPicture();
+          return 'picture-in-picture';
+        }
+        return 'unsupported';
+      } catch (e) {
+        return 'error:' + String(e);
+      }
+    })();
+    """#
+
+    /// Client-side plain-text article extractor for strict-CSP Reader Mode.
+    static let readerExtractJS = #"""
+    (() => {
+      const skipTags = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','NAV','ASIDE','FOOTER','HEADER','FORM','BUTTON']);
+      const isHidden = (el) => {
+        if (!el || el.getAttribute('aria-hidden') === 'true') return true;
+        const cs = getComputedStyle(el);
+        return cs.display === 'none' || cs.visibility === 'hidden';
+      };
+      let root = document.querySelector('article') || document.querySelector('main') || document.body;
+      if (!root) return '';
+      if (root === document.body) {
+        let best = root, bestScore = 0;
+        document.querySelectorAll('section, div, main, article').forEach((el) => {
+          if (skipTags.has(el.tagName) || isHidden(el)) return;
+          const pCount = el.querySelectorAll(':scope > p').length;
+          const textLen = (el.innerText || '').length;
+          const score = pCount * 120 + Math.min(textLen, 4000) * 0.2;
+          if (score > bestScore && textLen > 200) { bestScore = score; best = el; }
+        });
+        root = best;
+      }
+      const blocks = [];
+      const walk = (node) => {
+        if (!node || node.nodeType !== 1 || skipTags.has(node.tagName) || isHidden(node)) return;
+        const tag = node.tagName;
+        if (tag === 'H2' || tag === 'H3') {
+          const t = (node.innerText || '').trim().replace(/\s+/g, ' ');
+          if (t.length > 2) blocks.push('## ' + t);
+          return;
+        }
+        if (tag === 'BLOCKQUOTE') {
+          const t = (node.innerText || '').trim().replace(/\s+/g, ' ');
+          if (t.length > 10) blocks.push('> ' + t);
+          return;
+        }
+        if (tag === 'P' || tag === 'LI') {
+          const t = (node.innerText || '').trim().replace(/\s+/g, ' ');
+          if (t.length > 18) blocks.push(t);
+          return;
+        }
+        for (const child of node.children) walk(child);
+      };
+      walk(root);
+      if (blocks.length === 0) return '';
+      const metaAuthor = document.querySelector('meta[name="author"], [rel="author"]');
+      const byline = metaAuthor ? (metaAuthor.getAttribute('content') || metaAuthor.textContent || '').trim() : '';
+      const h1 = document.querySelector('h1');
+      const title = (h1 ? h1.innerText : document.title || '').trim().replace(/\s+/g, ' ');
+      return JSON.stringify({ title, byline, host: location.hostname, blocks: blocks.slice(0, 400) });
+    })();
+    """#
 }
