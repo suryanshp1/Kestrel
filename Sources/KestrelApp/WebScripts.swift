@@ -318,11 +318,15 @@ enum KestrelWebScripts {
         const type = (el.getAttribute('type') || '').toLowerCase();
         const rel = (el.getAttribute('rel') || '').toLowerCase();
         const sizes = (el.getAttribute('sizes') || '').toLowerCase();
-        if (!href || type.includes('svg') || href.toLowerCase().endsWith('.svg')) return null;
+        if (!href || type.includes('svg')) return null;
         let score = rel.includes('icon') ? 10 : 5;
         if (sizes.includes('32x32') || sizes.includes('64x64')) score += 5;
         if (type.includes('png')) score += 2;
-        try { return { url: new URL(href, location.href).href, score }; } catch (_) { return null; }
+        try {
+          const resolved = new URL(href, location.href);
+          if (resolved.pathname.toLowerCase().endsWith('.svg')) return null;
+          return { url: resolved.href, score };
+        } catch (_) { return null; }
       }).filter(Boolean).sort((a, b) => b.score - a.score);
       if (scored.length) return scored[0].url;
       try { return new URL('/favicon.ico', location.origin).href; } catch (_) { return ''; }

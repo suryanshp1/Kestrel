@@ -540,6 +540,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             Task { @MainActor [weak self, weak store] in
                 guard let self, let store else { return }
                 if let iconStr = try? await self.webView.evaluateJavaScript(KestrelWebScripts.extractFaviconURLJS) as? String,
+                   self.webView.url?.host?.lowercased() == host.lowercased(),
                    let iconURL = URL(string: iconStr),
                    await store.faviconService.fetchAndCache(iconURL: iconURL, pageHost: host, pageURL: pageURL, shieldEnabled: shieldOn) != nil {
                     store.markDirty(.tabs)

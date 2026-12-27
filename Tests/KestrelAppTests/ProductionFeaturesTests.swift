@@ -4,7 +4,19 @@ import Testing
 @testable import KestrelApp
 
 struct ProductionFeaturesTests {
+    private static func makeFixturePNG(width: Int = 64, height: Int = 64) -> Data? {
+        let img = NSImage(size: NSSize(width: width, height: height))
+        img.lockFocus()
+        NSColor.systemTeal.setFill()
+        NSRect(x: 0, y: 0, width: width, height: height).fill()
+        img.unlockFocus()
+        guard let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
     @Test func faviconRejectsOversizedAndInvalidData() {
+        #expect(FaviconService.transcodeToPNG32(data: Data()) == nil)
         let garbage = Data("not an image".utf8)
         #expect(FaviconService.transcodeToPNG32(data: garbage) == nil)
         let oversized = Data(count: FaviconService.maxDownloadBytes + 1)
@@ -12,14 +24,7 @@ struct ProductionFeaturesTests {
     }
 
     @Test func faviconTranscodesValidPNGTo32px() {
-        let img = NSImage(size: NSSize(width: 64, height: 64))
-        img.lockFocus()
-        NSColor.systemTeal.setFill()
-        NSRect(x: 0, y: 0, width: 64, height: 64).fill()
-        img.unlockFocus()
-        guard let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else {
+        guard let png = Self.makeFixturePNG() else {
             Issue.record("Failed to generate fixture PNG")
             return
         }
@@ -46,11 +51,44 @@ struct ProductionFeaturesTests {
         #expect(FaviconService.transcodeToPNG32(data: svg) == nil)
     }
 
+    @Test func faviconRedirectGuardValidatesHopsAndSchemes() {
+        let okURL = URL(string: "https://example.com/favicon.png")!
+        #expect(FaviconService.isAllowedRedirect(url: okURL, pageURL: "https://example.com/", shieldEnabled: false, hops: 0))
+        #expect(FaviconService.isAllowedRedirect(url: okURL, pageURL: "https://example.com/", shieldEnabled: false, hops: 2))
+        #expect(!FaviconService.isAllowedRedirect(url: okURL, pageURL: "https://example.com/", shieldEnabled: false, hops: 3))
+        #expect(!FaviconService.isAllowedRedirect(url: okURL, pageURL: "https://example.com/", shieldEnabled: false, hops: -1))
+
+        let fileURL = URL(string: "file:///etc/passwd")!
+        #expect(!FaviconService.isAllowedRedirect(url: fileURL, pageURL: "https://example.com/", shieldEnabled: false, hops: 0))
+
+        let jsURL = URL(string: "javascript:alert(1)")!
+        #expect(!FaviconService.isAllowedRedirect(url: jsURL, pageURL: "https://example.com/", shieldEnabled: false, hops: 0))
+
+        let dataURL = URL(string: "data:image/png;base64,iVBORw0KGgo=")!
+        #expect(!FaviconService.isAllowedRedirect(url: dataURL, pageURL: "https://example.com/", shieldEnabled: false, hops: 0))
+    }
+
     @MainActor
-    @Test func faviconPrivateServiceDoesNotReadOrClearDiskCache() {
-        let svc = FaviconService(isPrivate: true)
-        #expect(svc.isPrivate)
-        #expect(svc.cachedIcon(forHost: "example.com") == nil)
-        svc.clearCache()
+    @Test func faviconPrivateServiceDoesNotReadOrClearDiskCache() throws {
+        guard let png = Self.makeFixturePNG(width: 32, height: 32) else {
+            Issue.record("Failed to generate fixture PNG")
+            return
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-favicon-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let seededURL = tempDir.appendingPathComponent(FaviconService.cacheFilename(forHost: "example.com"))
+        try png.write(to: seededURL)
+
+        let normalSvc = FaviconService(isPrivate: false, cacheDirectory: tempDir)
+        #expect(normalSvc.cachedIcon(forHost: "example.com") != nil)
+
+        let privateSvc = FaviconService(isPrivate: true, cacheDirectory: tempDir)
+        #expect(privateSvc.isPrivate)
+        #expect(privateSvc.cachedIcon(forHost: "example.com") == nil)
+        privateSvc.clearCache()
+        #expect(FileManager.default.fileExists(atPath: seededURL.path))
     }
 }

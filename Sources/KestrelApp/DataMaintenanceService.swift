@@ -448,6 +448,7 @@ final class DataMaintenanceService {
                     await Self.removeWebsiteData(from: ds, types: Self.safeCacheDataTypes, modifiedSince: .distantPast)
                 }
                 URLCache.shared.removeAllCachedResponses()
+                store.faviconService.clearCache()
                 result.reclaimedBytes += await Task.detached(priority: .utility) {
                     Self.sweepAppCacheDirectory()
                 }.value
