@@ -1070,7 +1070,7 @@ final class BrowserStore {
                 status: "ok", detail: detail,
                 tokens: 0, owasp: nil
             )
-            self?.notifyChange()
+            self?.markDirty([.shield, .agents, .logs])
             Task { @MainActor in
                 await DataMaintenanceService.gcStaleContentRuleLists(keepingHash: hash)
             }

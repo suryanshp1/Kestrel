@@ -561,14 +561,16 @@ struct ProductionFeaturesTests {
         #expect(store.activeTab?.isMuted == false)
 
         func flushMain() async {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
         }
 
-        // Let init-time compileContentRuleLists() dirty notification drain before counting.
-        await flushMain()
-
         // Flip playing -> true marks dirty once; repeating same value does not mark dirty.
+        // Attach before init-time compileContentRuleLists() completes so we also verify
+        // rule compilation never emits spurious `.tabs` dirty notifications.
         var dirtyCalls = 0
         store.onDirty = { flags in
             if flags.contains(.tabs) { dirtyCalls += 1 }
