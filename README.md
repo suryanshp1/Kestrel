@@ -13,7 +13,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
   <a href="https://github.com/suryanshp1/Kestrel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/suryanshp1/Kestrel/ci.yml?branch=main&style=flat-square&label=CI&color=68B0A1" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-181A1D?style=flat-square" alt="License: Apache-2.0" /></a>
   <a href="#prerequisites"><img src="https://img.shields.io/badge/macOS-15.4%2B%20Apple%20Silicon-181A1D?style=flat-square" alt="macOS 15.4+ Apple Silicon" /></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/OWASP%20ASI01--10-17%2F17%20pass-68B0A1?style=flat-square" alt="OWASP ASI01-ASI10: 17/17 pass" /></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/OWASP%20ASI01--10-19%2F19%20pass-68B0A1?style=flat-square" alt="OWASP ASI01-ASI10: 19/19 pass" /></a>
   <a href="#verification"><img src="https://img.shields.io/badge/telemetry-0%20B-68B0A1?style=flat-square" alt="Zero telemetry" /></a>
 </p>
 
@@ -32,7 +32,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 
 | Footprint | Memory SLA (idle) | Shield Lookup | CLI Startup | OWASP ASI01–ASI10 | Telemetry |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`8.7 MB` `.app` · `4.5 MB` `.dmg`** | **`< 60 MB` footprint** | **`10.4 µs` / lookup** | **`~8–18 ms`** | **`17/17` (`0%` exploit)** | **`0 B`** |
+| **`6.08 MB` `.app` · `3.39 MB` `.dmg`** | **`35.0 MB` (`< 60 MB` SLA)** | **`2.86 µs` / lookup** | **`~8–28 ms`** | **`19/19` (`0%` exploit)** | **`0 B`** |
 
 </div>
 
@@ -61,7 +61,7 @@ Approximate macOS specs and architectural trade-offs across mainstream, privacy,
 | Feature | **Kestrel** | **Safari** | **Orion** | **Brave** | **Chrome** | **Firefox** | **Arc** | **Perplexity Comet** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Engine** | System WebKit (`WKWebView`) | System WebKit | System WebKit | Chromium (Blink) | Chromium (Blink) | Gecko | Chromium (Blink) | Chromium (Blink) |
-| **Installed `.app` size** | **`~8.7 MB`** | Bundled with macOS | `~200–250 MB` | `~250–400 MB`\* | `~400–600 MB`\* | `~500 MB` | `~200–300+ MB`\* | Chromium-class (`~300+ MB`)\* |
+| **Installed `.app` size** | **`~6.08 MB`** | Bundled with macOS | `~200–250 MB` | `~250–400 MB`\* | `~400–600 MB`\* | `~500 MB` | `~200–300+ MB`\* | Chromium-class (`~300+ MB`)\* |
 | **Open Source** | Yes (Apache-2.0) | Closed (WebKit open) | Closed | Yes (MPL-2.0) | Closed (Chromium open) | Yes (MPL-2.0) | Closed | Closed |
 | **Built-in Ad & Tracker Blocking** | `adblock-rust` 0.13 + cosmetic + DLP proxy | ITP + content blockers (ext) | Native blocker | `adblock-rust` Shields | Extension-only (MV3 / uBOL) | Enhanced Tracking Protection + uBO | Basic / ext (uBO) | Built-in adblock |
 | **Telemetry** | **`0 B`** (offline by default) | Apple diagnostics (opt-in/settings) | Zero telemetry | Opt-out / privacy-preserving | High by default | Opt-out / configurable | Proprietary cloud sync | Cloud AI + diagnostics |
@@ -88,12 +88,12 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 └──────────────────────────┬───────────────────────────────────────────┘
                            │  C ABI bridge + 0600 Unix mcp.sock
 ┌──────────────────────────▼───────────────────────────────────────────┐
-│  Shared Rust Core · crates/kestrel-core                              │
-│  3-Layer Shield · CaMeL + flock Audit · Router · Vault · Ext Auditor │
+│  Shared Rust Core · Contents/Frameworks/libkestrel_core.dylib (cdylib)│
+│  3-Layer Shield · CaMeL + flock Audit · Router · Vault · Ext Auditor  │
 └──────────────────────────┬───────────────────────────────────────────┘
-                           │
+                           │  C ABI (@rpath/libkestrel_core.dylib)
 ┌──────────────────────────▼───────────────────────────────────────────┐
-│  CLI & Agent Transports · crates/kestrel-cli                         │
+│  CLI & Agent Transports · crates/kestrel-cli (thin ~724 KB binary)    │
 │  kestrel mcp (stdio / --slim / --http) · cdp · bidi · fetch · cli    │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -109,7 +109,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 ## Quick Start
 
 ```bash
-# 1. Run Rust (76/76), Swift Testing (151/151), and isolated OWASP red-team tests
+# 1. Run Rust (87/87), Swift Testing (167/167), and isolated OWASP red-team tests
 make test
 
 # 2. Build signed app bundle (dist/Kestrel.app) and DMG (dist/Kestrel-0.1.0-arm64.dmg)
@@ -201,7 +201,8 @@ kestrel pipeline "Read summary" https://example.com "Title: Demo"        # Run C
 KESTREL_VAULT_PASS='...' kestrel vault encrypt secrets.json              # AES-256-GCM encrypted vault
 kestrel redteam                                                          # OWASP ASI01–ASI10 suite
 kestrel bench                                                            # adblock-rust lookup microbenchmark
-kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04 SHA-256 binary pin
+kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04 SHA-256 CLI pin
+kestrel pin /Applications/Kestrel.app/Contents/Frameworks/libkestrel_core.dylib  # ASI04 SHA-256 core dylib pin
 kestrel kill                                                             # Record global kill switch event in audit log
 ```
 
@@ -232,9 +233,9 @@ kestrel kill                                                             # Recor
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| `cargo test --workspace` | **`76/76`** | `53` `kestrel-core` + `23` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, native CDP loopback/origin/SSRF/event-ordering/DOM-cache bounds, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, self-closing HTML tag safety, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
-| `make test-swift` | **`151/151`** | Swift Testing (`9` suites) on both Xcode and CLT-only macOS: `ProductionFeaturesTests` (bookmarks, frecency history, favicons, crash recovery, per-site zoom, media tracking/mute, site-info TLS/permissions, external URL guards, search engines, tab cycling/reordering, opt-in update checker), native CDP bridge, fullscreen coordinator, data retention, downloads/theme, DevTools formatters/UI helpers, optimization regressions, and core/bridge helpers. |
-| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint (`8.7 MB` / `4.5 MB`, SLAs `< 10 MB` / `< 6 MB`), Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA (`10.44 µs` measured), OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~8–18 ms`), idle physical footprint SLA (`< 60 MB`), and `telemetry_bytes: 0`. |
+| `cargo test --workspace` | **`87/87`** | `58` `kestrel-core` + `29` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, native CDP loopback/origin/SSRF/event-ordering/DOM-cache bounds, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, self-closing HTML tag safety, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
+| `make test-swift` | **`167/167`** | Swift Testing (`9` suites) on both Xcode and CLT-only macOS: `ProductionFeaturesTests` (bookmarks, frecency history, favicons, crash recovery, per-site zoom, media tracking/mute, site-info TLS/permissions, external URL guards, search engines, tab cycling/reordering, opt-in update checker), native CDP bridge, fullscreen coordinator, data retention, downloads/theme, DevTools formatters/UI helpers, optimization regressions, and core/bridge helpers. |
+| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint (`6.08 MB` / `3.39 MB`, SLAs `< 10 MB` / `< 6 MB`), Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA (`2.86 µs` measured), OWASP ASI01–ASI10 (`19/19`, `0%` exploit rate), SHA-256 binary + dylib pins, CLI startup (`~8–28 ms`), idle physical footprint (`35.0 MB`, SLA `< 60 MB`), and `telemetry_bytes: 0`. |
 | `make verify-web` | **Pass** | Confirms `Resources/web/` renders cleanly across `1440`, `1024`, `768`, `390`, and `320px`. |
 
 > [!NOTE]
