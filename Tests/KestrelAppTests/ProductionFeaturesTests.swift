@@ -1211,10 +1211,14 @@ struct ProductionFeaturesTests {
             #expect((try? Data(contentsOf: stateURL)) == bytesBefore)
         }
 
-        // Codable round-trip.
+        // Codable round-trip + tolerant decoding for unknown future preset.
         let custom = SearchEngineConfig(preset: .custom, customTemplate: "https://kagi.com/search?q=%s")
         let encoded = try JSONEncoder().encode(custom)
         let decoded = try JSONDecoder().decode(SearchEngineConfig.self, from: encoded)
         #expect(decoded == custom)
+
+        let futureJSON = Data(#"{"preset":"future_engine"}"#.utf8)
+        let futureDecoded = try JSONDecoder().decode(SearchEngineConfig.self, from: futureJSON)
+        #expect(futureDecoded == SearchEngineConfig(preset: .duckduckgo, customTemplate: ""))
     }
 }

@@ -462,6 +462,18 @@ struct SearchEngineConfig: Codable, Equatable, Sendable {
     var preset: SearchEnginePreset = .duckduckgo
     var customTemplate: String = ""
 
+    init(preset: SearchEnginePreset = .duckduckgo, customTemplate: String = "") {
+        self.preset = preset
+        self.customTemplate = customTemplate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawPreset = try c.decodeIfPresent(String.self, forKey: .preset) ?? ""
+        self.preset = SearchEnginePreset(rawValue: rawPreset) ?? .duckduckgo
+        self.customTemplate = try c.decodeIfPresent(String.self, forKey: .customTemplate) ?? ""
+    }
+
     nonisolated private static let explicitSchemes: [String] = [
         "kestrel://", "about:", "http://", "https://",
         "file://", "javascript:", "data:", "vbscript:"
