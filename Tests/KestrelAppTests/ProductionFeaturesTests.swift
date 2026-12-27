@@ -1471,4 +1471,105 @@ struct ProductionFeaturesTests {
         container.bringDropIndicatorToFront()
         #expect(container.subviews.last === container.dropIndicator)
     }
+
+    @Test func updateCheckerComparesSemanticVersions() {
+        #expect(UpdateChecker.compareVersions("0.1.0", "0.2.0") == .orderedAscending)
+        #expect(UpdateChecker.compareVersions("0.2.0", "0.1.0") == .orderedDescending)
+        #expect(UpdateChecker.compareVersions("0.10.0", "0.2.0") == .orderedDescending)
+        #expect(UpdateChecker.compareVersions("0.2.0", "0.10.0") == .orderedAscending)
+        #expect(UpdateChecker.compareVersions("1.0", "1.0.0") == .orderedSame)
+        #expect(UpdateChecker.compareVersions("1.0.0", "1.0") == .orderedSame)
+        #expect(UpdateChecker.compareVersions("v0.2.0", "0.2.0") == .orderedSame)
+        #expect(UpdateChecker.compareVersions("V0.1.0", "v0.2.0") == .orderedAscending)
+        #expect(UpdateChecker.compareVersions("v0.10.0", "v0.2.0") == .orderedDescending)
+        #expect(UpdateChecker.compareVersions(" 1.2.3 ", "1.2.3") == .orderedSame)
+    }
+
+    @Test func updateCheckerParsesSparkleAppcastAndRejectsUnsafeURLs() {
+        let validXML = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <channel>
+            <title>Kestrel Updates</title>
+            <link>https://updates.kestrel.local/appcast.xml</link>
+            <item>
+              <title>Kestrel 0.2.0</title>
+              <sparkle:version>2</sparkle:version>
+              <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+              <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+              <enclosure
+                url="https://github.com/kestrel-browser/kestrel/releases/download/v0.2.0/Kestrel-0.2.0-arm64.zip"
+                sparkle:edSignature="SIG"
+                length="12345"
+                type="application/octet-stream" />
+            </item>
+            <item>
+              <title>Kestrel 0.10.0</title>
+              <sparkle:version>10</sparkle:version>
+              <sparkle:shortVersionString>0.10.0</sparkle:shortVersionString>
+              <enclosure
+                url="https://github.com/kestrel-browser/kestrel/releases/download/v0.10.0/Kestrel-0.10.0-arm64.zip"
+                type="application/octet-stream" />
+            </item>
+          </channel>
+        </rss>
+        """.utf8)
+
+        let release = UpdateChecker.parseLatestRelease(from: validXML)
+        #expect(release != nil)
+        #expect(release?.shortVersion == "0.10.0")
+        #expect(release?.build == "10")
+        #expect(release?.downloadURL.absoluteString == "https://github.com/kestrel-browser/kestrel/releases/download/v0.10.0/Kestrel-0.10.0-arm64.zip")
+
+        // Rejects http:// enclosure URL.
+        let httpXML = Data("""
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+          <channel>
+            <item>
+              <sparkle:version>2</sparkle:version>
+              <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+              <enclosure url="http://example.com/Kestrel-0.2.0.zip" />
+            </item>
+          </channel>
+        </rss>
+        """.utf8)
+        #expect(UpdateChecker.parseLatestRelease(from: httpXML) == nil)
+
+        // Rejects javascript: enclosure URL.
+        let jsXML = Data("""
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+          <channel>
+            <item>
+              <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+              <enclosure url="javascript:alert(1)" />
+            </item>
+          </channel>
+        </rss>
+        """.utf8)
+        #expect(UpdateChecker.parseLatestRelease(from: jsXML) == nil)
+
+        // Rejects userinfo@ HTTPS URL.
+        let userinfoXML = Data("""
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+          <channel>
+            <item>
+              <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+              <enclosure url="https://user:pass@example.com/Kestrel-0.2.0.zip" />
+            </item>
+          </channel>
+        </rss>
+        """.utf8)
+        #expect(UpdateChecker.parseLatestRelease(from: userinfoXML) == nil)
+
+        // Malformed XML returns nil.
+        let malformedXML = Data("<rss><channel><item><sparkle:shortVersionString>0.2.0".utf8)
+        #expect(UpdateChecker.parseLatestRelease(from: malformedXML) == nil)
+
+        // Empty data returns nil.
+        #expect(UpdateChecker.parseLatestRelease(from: Data()) == nil)
+
+        // Oversized payload returns nil.
+        let oversized = Data(count: UpdateChecker.maxAppcastBytes + 1)
+        #expect(UpdateChecker.parseLatestRelease(from: oversized) == nil)
+    }
 }

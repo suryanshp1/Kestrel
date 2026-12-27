@@ -275,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "About Kestrel", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: ""))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Hide Kestrel", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -541,6 +542,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openDataPrivacy() { targetWindow.openOrFocusDashboard(url: "kestrel://start#data") }
     @objc private func exportBookmarksHTML() { targetWindow.exportBookmarksHTML() }
     @objc private func openDownloads() { targetWindow.openOrFocusDashboard(url: "kestrel://start#downloads") }
+    @objc private func checkForUpdates() {
+        UpdateChecker.shared.checkForUpdates(attachedTo: targetWindow.window)
+    }
     @objc private func showGuidedTour() {
         mainWindow.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
