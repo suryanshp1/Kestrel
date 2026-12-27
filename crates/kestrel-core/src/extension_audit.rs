@@ -94,6 +94,10 @@ pub fn audit_manifest(manifest_json: &str) -> ExtensionAuditResult {
 
     let mut unsupported_apis = Vec::new();
     let mut warnings = Vec::new();
+    if mv < 3 {
+        unsupported_apis.push(format!("manifest_version:{}", mv));
+        warnings.push("Manifest V2 extensions are deprecated and restricted; use Manifest V3.".to_string());
+    }
     for (api, msg) in UNSUPPORTED_WK_APIS {
         let has_perm = permissions.iter().any(|p| p == api);
         let has_key = val.get(*api).is_some();
@@ -103,8 +107,18 @@ pub fn audit_manifest(manifest_json: &str) -> ExtensionAuditResult {
         }
     }
 
-    let name_l = name.to_ascii_lowercase();
-    let curated_verified = CURATED_VERIFIED.iter().any(|c| name_l.contains(c));
+    // Surface high-risk permissions loudly (do not silently treat them as benign).
+    for risk in ["<all_urls>", "*://*/*", "http://*/*", "https://*/*", "nativeMessaging", "cookies", "history", "clipboardRead"] {
+        if permissions.iter().any(|p| p == risk) {
+            warnings.push(format!("High-privilege permission requested: {}", risk));
+        }
+    }
+
+    // Exact normalized name match prevents substring spoofing (e.g. "Bitwarden Stealer Helper").
+    let name_l = name.trim().to_ascii_lowercase();
+    let curated_verified = CURATED_VERIFIED
+        .iter()
+        .any(|c| name_l == *c || name_l == format!("{} password manager", c));
     let compatible = unsupported_apis.is_empty();
     let recommendation = if curated_verified && compatible {
         "Verified on Kestrel WKWebExtension (macOS 15.4+)".into()
@@ -140,5 +154,9 @@ mod tests {
         assert!(bw.compatible);
         assert!(bw.curated_verified);
         assert!(CURATED_VERIFIED.len() >= 30, "Expected top-30 curated verified extensions");
+
+        let spoof = audit_manifest(r#"{"name":"Bitwarden Helper Stealer","manifest_version":3,"permissions":["cookies","<all_urls>"]}"#);
+        assert!(!spoof.curated_verified, "Substring match must not grant curated_verified");
+        assert!(spoof.warnings.len() >= 2);
     }
 }

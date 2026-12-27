@@ -5,19 +5,41 @@ use std::sync::{LazyLock, OnceLock};
 
 static LIGHTPANDA_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Resolves and caches the optional Lightpanda binary path once per process.
+/// Resolves and caches the optional Lightpanda binary path from fixed trusted directories only
+/// (never executes `which` against an attacker-influenceable `$PATH`).
 pub fn lightpanda_path() -> Option<&'static PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     LIGHTPANDA_BIN
         .get_or_init(|| {
-            std::process::Command::new("which")
-                .arg("lightpanda")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-                .filter(|p| p.exists())
+            let candidates = [
+                "/opt/homebrew/bin/lightpanda",
+                "/usr/local/bin/lightpanda",
+            ];
+            for c in candidates {
+                let p = PathBuf::from(c);
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if meta.file_type().is_file() && (meta.permissions().mode() & 0o022) == 0 {
+                        return Some(p);
+                    }
+                }
+            }
+            None
         })
         .as_ref()
+}
+
+fn is_safe_markdown_url(raw: &str) -> bool {
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_control() && !c.is_whitespace()).collect();
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with('/')
+        || lower.starts_with('#')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
 }
 
 static SCRIPT_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -233,7 +255,7 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
             }
             (false, "img") => {
                 let alt = extract_html_attr(attrs, "alt").unwrap_or_default();
-                if let Some(src) = extract_html_attr(attrs, "src").filter(|s| !s.is_empty()) {
+                if let Some(src) = extract_html_attr(attrs, "src").filter(|s| is_safe_markdown_url(s.trim())) {
                     let md = format!("![{}]({})", alt.trim(), src.trim());
                     if let Some(cb) = cell_buf.as_mut() {
                         cb.push_str(&md);
@@ -247,7 +269,7 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
             (false, "a") => {
                 if let Some(href) = extract_html_attr(attrs, "href") {
                     let trimmed = href.trim().to_string();
-                    if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("javascript:") {
+                    if is_safe_markdown_url(&trimmed) {
                         link_href = Some(trimmed);
                         link_text.clear();
                     }

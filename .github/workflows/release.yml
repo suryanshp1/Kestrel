@@ -39,6 +39,20 @@ jobs:
           make dmg
           make test-swift
 
+      - name: Developer ID sign & notarize (when Apple secrets are configured)
+        env:
+          DEVELOPER_ID_APP: ${{ secrets.DEVELOPER_ID_APP }}
+          ASC_KEY_PATH: ${{ secrets.ASC_KEY_PATH }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          if [ -n "${DEVELOPER_ID_APP:-}" ] && [ -n "${ASC_KEY_PATH:-}" ]; then
+            chmod +x scripts/notarize.sh
+            ./scripts/notarize.sh
+          else
+            echo "WARNING: Developer ID secrets not set; release artifact is ad-hoc signed."
+          fi
+
       - name: Verify release SLAs
         env:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-release-metrics.jsonl

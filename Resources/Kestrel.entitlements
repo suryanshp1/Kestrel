@@ -3,6 +3,9 @@
 <plist version="1.0">
 <dict>
     <!-- Hardened Runtime minimal entitlements: NO allow-unsigned-executable-memory, NO get-task-allow. -->
+    <!-- NOTE (H-01): com.apple.security.app-sandbox is intentionally omitted until offline browser
+         profile import, mcp.sock IPC, and helper CLI execution are migrated behind XPC/bookmarks.
+         The keys below are retained as forward declarations for the future sandboxed build. -->
     <key>com.apple.security.network.client</key>
     <true/>
     <key>com.apple.security.network.server</key>

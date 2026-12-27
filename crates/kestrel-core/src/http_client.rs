@@ -1,6 +1,8 @@
 use crate::shield;
 use crate::url_guard;
-use std::process::Command;
+use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::process::{Command, Stdio};
 use url::Url;
 
 pub struct HttpFetchOptions<'a> {
@@ -49,40 +51,100 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
             return Err("Redirect blocked by adblock-rust Shield".into());
         }
 
-        let output = Command::new("/usr/bin/curl")
+        // Resolve DNS once and pin IP into curl (--resolve) to stop DNS rebinding SSRF bypasses.
+        let parsed_target = Url::parse(&target).map_err(|e| format!("Invalid URL: {}", e))?;
+        let host = parsed_target
+            .host_str()
+            .ok_or_else(|| "Missing host in URL".to_string())?
+            .trim_matches(|c| c == '[' || c == ']');
+        let port = parsed_target.port_or_known_default().unwrap_or(443);
+        let resolved: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map(|it| it.collect())
+            .map_err(|e| format!("DNS resolution failed: {}", e))?;
+        if resolved.is_empty() {
+            return Err("DNS resolution returned no addresses".into());
+        }
+        if opts.profile != "human" && !opts.allow_private_network {
+            if let Some(bad) = resolved.iter().find(|a| url_guard::is_private_or_loopback_ip(a.ip())) {
+                return Err(format!(
+                    "Redirect blocked (ASI03): DNS resolved to private/loopback IP {}",
+                    bad.ip()
+                ));
+            }
+        }
+        let pinned_ip = resolved[0].ip();
+        let resolve_arg = format!("{}:{}:{}", host, port, pinned_ip);
+
+        // Do not pass --compressed (unbounded decompression bomb bypasses --max-filesize);
+        // clear proxy env vars and bound stdout bytes directly.
+        let mut child = Command::new("/usr/bin/curl")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
             .args([
                 "-sS",
-                "--compressed",
                 "--max-time",
                 &max_time,
                 "--max-filesize",
                 &max_bytes,
                 "--proto",
                 "=http,https",
+                "--resolve",
+                &resolve_arg,
                 "-i",
                 "-A",
                 opts.user_agent,
                 "-w",
                 &format!("{}{}", status_marker, "%{http_code}"),
+                "--",
                 &target,
             ])
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+
+        let cap = opts.max_filesize_bytes.saturating_add(128 * 1024);
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout.take(cap as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if buf.len() > cap {
+            return Err("Response exceeded maximum allowed byte limit".into());
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
         let (raw, code) = if let Some(pos) = text.rfind(status_marker) {
             let parsed = text[pos + status_marker.len()..].trim().parse::<u32>().unwrap_or(0);
             (&text[..pos], parsed)
         } else {
-            (text.as_str(), if output.status.success() { 200 } else { 0 })
+            (text.as_str(), if status.success() { 200 } else { 0 })
         };
 
-        let (headers, body) = if let Some(pos) = raw.find(header_sep) {
-            (&raw[..pos], &raw[pos + header_sep.len()..])
-        } else if let Some(pos) = raw.find("\n\n") {
-            (&raw[..pos], &raw[pos + 2..])
-        } else {
-            ("", raw)
-        };
+        // Split after the final HTTP header block (skipping 100 Continue interim headers).
+        let (mut headers, mut body) = ("", raw);
+        let mut rem = raw;
+        loop {
+            let split = rem
+                .find(header_sep)
+                .map(|p| (p, header_sep.len()))
+                .or_else(|| rem.find("\n\n").map(|p| (p, 2)));
+            let Some((pos, sep_len)) = split else { break };
+            let candidate_hdrs = &rem[..pos];
+            let candidate_body = &rem[pos + sep_len..];
+            headers = candidate_hdrs;
+            body = candidate_body;
+            let first_line = candidate_hdrs.lines().next().unwrap_or("");
+            if first_line.contains(" 100 ") && (candidate_body.starts_with("HTTP/")) {
+                rem = candidate_body;
+                continue;
+            }
+            break;
+        }
 
         if matches!(code, 301 | 302 | 303 | 307 | 308) {
             let loc = headers.lines().find_map(|l| {

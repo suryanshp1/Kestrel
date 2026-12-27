@@ -52,11 +52,14 @@ enum KeychainAutofill {
         return Credential(username: u, password: p)
     }
 
-    static func normalizeOrigin(_ raw: String) -> String {
+    static func normalizeOrigin(_ raw: String, allowLoopbackHTTP: Bool = false) -> String {
         guard let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
               let host = url.host?.lowercased() else {
+            return ""
+        }
+        let isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        guard scheme == "https" || (allowLoopbackHTTP && scheme == "http" && isLoopback) else {
             return ""
         }
         if let port = url.port {
@@ -65,8 +68,8 @@ enum KeychainAutofill {
         return "\(scheme)://\(host)"
     }
 
-    /// Injects stored credentials strictly into matching same-origin inputs using callAsyncJavaScript
-    /// arguments (zero string interpolation / JS injection surface, zero secret echoed back).
+    /// Injects stored credentials strictly into visible same-origin HTTPS inputs inside an isolated
+    /// WKContentWorld so page JS cannot hook DOM setters/querySelector to intercept secrets.
     @MainActor
     static func fillActivePage(webView: WKWebView) async -> [String: Any] {
         guard let currentURL = webView.url?.absoluteString else {
@@ -74,7 +77,7 @@ enum KeychainAutofill {
         }
         let origin = normalizeOrigin(currentURL)
         guard !origin.isEmpty else {
-            return ["ok": false, "injected": false, "reason": "Autofill restricted to http/https origins", "secret_exposed_to_llm": false]
+            return ["ok": false, "injected": false, "reason": "Autofill restricted to https:// origins", "secret_exposed_to_llm": false]
         }
         guard let cred = load(origin: origin) else {
             return ["ok": false, "injected": false, "origin": origin, "reason": "No Keychain credential stored for \(origin)", "secret_exposed_to_llm": false]
@@ -84,11 +87,19 @@ enum KeychainAutofill {
         if (location.origin !== expectedOrigin) {
           return JSON.stringify({ ok: false, injected: false, reason: 'Origin mismatch' });
         }
-        const pw = document.querySelector('input[type="password"]');
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        };
+        const pwCandidates = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
+        const pw = pwCandidates[0];
         if (!pw) {
-          return JSON.stringify({ ok: false, injected: false, reason: 'No password input found' });
+          return JSON.stringify({ ok: false, injected: false, reason: 'No visible password input found' });
         }
-        const user = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i], input[type="text"]');
+        const scope = pw.form || document;
+        const user = scope.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]');
         const setVal = (el, val) => {
           const proto = Object.getPrototypeOf(el);
           const desc = Object.getOwnPropertyDescriptor(proto, 'value') || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
@@ -96,11 +107,12 @@ enum KeychainAutofill {
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
         };
-        if (user) setVal(user, username);
+        if (user && isVisible(user)) setVal(user, username);
         setVal(pw, password);
-        return JSON.stringify({ ok: true, injected: true, filled_username: Boolean(user) });
+        return JSON.stringify({ ok: true, injected: true, filled_username: Boolean(user && isVisible(user)) });
         """
         do {
+            let autofillWorld = WKContentWorld.world(name: "kestrel-autofill")
             let val = try await webView.callAsyncJavaScript(
                 js,
                 arguments: [
@@ -109,7 +121,7 @@ enum KeychainAutofill {
                     "password": cred.password
                 ],
                 in: nil,
-                contentWorld: .page
+                contentWorld: autofillWorld
             )
             if let s = val as? String,
                let d = s.data(using: .utf8),

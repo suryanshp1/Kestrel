@@ -128,10 +128,25 @@ pub fn write_text(stream: &mut TcpStream, text: &str, mask: bool) -> io::Result<
 }
 
 pub fn read_frame(stream: &mut impl Read, max_payload: usize) -> io::Result<WsMessage> {
+    read_frame_inner(stream, max_payload, false)
+}
+
+pub fn read_server_frame(stream: &mut impl Read, max_payload: usize) -> io::Result<WsMessage> {
+    read_frame_inner(stream, max_payload, true)
+}
+
+fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: bool) -> io::Result<WsMessage> {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr)?;
+    let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0F;
     let masked = (hdr[1] & 0x80) != 0;
+    if !fin || opcode == 0x0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Fragmented WebSocket frames are not supported"));
+    }
+    if require_masked && !masked {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "RFC 6455 requires masked client frames"));
+    }
     let mut len = (hdr[1] & 0x7F) as usize;
     if len == 126 {
         let mut ext = [0u8; 2];
@@ -140,7 +155,8 @@ pub fn read_frame(stream: &mut impl Read, max_payload: usize) -> io::Result<WsMe
     } else if len == 127 {
         let mut ext = [0u8; 8];
         stream.read_exact(&mut ext)?;
-        len = u64::from_be_bytes(ext) as usize;
+        len = usize::try_from(u64::from_be_bytes(ext))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame exceeds limit"))?;
     }
     if len > max_payload {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame exceeds limit"));
@@ -152,9 +168,15 @@ pub fn read_frame(stream: &mut impl Read, max_payload: usize) -> io::Result<WsMe
     } else {
         None
     };
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        stream.read_exact(&mut payload)?;
+    // Read in bounded chunks to avoid allocating full declared max_payload upfront on truncated frames.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        stream.read_exact(&mut chunk[..to_read])?;
+        payload.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
     }
     if let Some(mk) = mask_key {
         for (i, b) in payload.iter_mut().enumerate() {
@@ -166,12 +188,15 @@ pub fn read_frame(stream: &mut impl Read, max_payload: usize) -> io::Result<WsMe
         0x8 => Ok(WsMessage::Close),
         0x9 => Ok(WsMessage::Ping(payload)),
         0xA => Ok(WsMessage::Pong(payload)),
-        _ => Ok(WsMessage::Text(String::new())),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported WebSocket opcode")),
     }
 }
 
 /// Performs an RFC 6455 client WebSocket upgrade against a loopback CDP endpoint (e.g., Lightpanda).
 pub fn client_connect(addr: &str, path: &str) -> io::Result<TcpStream> {
+    if addr.bytes().any(|b| b < 0x20 || b == 0x7f) || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Control characters rejected in WebSocket request"));
+    }
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;

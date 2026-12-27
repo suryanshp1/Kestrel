@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' kestrel:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kestrel — WebMCP Demo</title>
   <link rel="stylesheet" href="font.css">
@@ -110,7 +111,22 @@
           if (calls === 1) historyList.innerHTML = '';
           const row = document.createElement('div');
           row.className = 'k-row';
-          row.innerHTML = '<div class="k-row-head"><div class="k-row-title k-mono">estimate_token_savings</div><div class="k-row-sub">steps=' + steps + '</div><div class="k-state k-state-ok">OK</div><span class="k-note k-mono">' + out.webmcp_tokens + ' tok</span></div>';
+          const head = document.createElement('div');
+          head.className = 'k-row-head';
+          const title = document.createElement('div');
+          title.className = 'k-row-title k-mono';
+          title.textContent = 'estimate_token_savings';
+          const sub = document.createElement('div');
+          sub.className = 'k-row-sub';
+          sub.textContent = 'steps=' + steps;
+          const st = document.createElement('div');
+          st.className = 'k-state k-state-ok';
+          st.textContent = 'OK';
+          const tok = document.createElement('span');
+          tok.className = 'k-note k-mono';
+          tok.textContent = out.webmcp_tokens + ' tok';
+          head.append(title, sub, st, tok);
+          row.appendChild(head);
           historyList.prepend(row);
         });
       }

@@ -47,7 +47,25 @@ final class AgentEngine {
     private var offscreenWindow: NSWindow?
     private var activeAgentTasks: Int = 0
     private var socketFD: Int32 = -1
+    private var socketToken: String = ""
     private var socketSource: DispatchSourceRead?
+    private final class ConnectionCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func tryAcquire(limit: Int) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard count < limit else { return false }
+            count += 1
+            return true
+        }
+        func release() {
+            lock.lock()
+            count = max(0, count - 1)
+            lock.unlock()
+        }
+    }
+    private let mcpConnCounter = ConnectionCounter()
     private var pendingApprovalHandler: ((ApprovalRequest) -> Void)?
     var onActiveTaskCountChanged: ((Int) -> Void)?
     var onLiveFrameUpdated: ((NSImage?, String, String?, Bool) -> Void)?
@@ -159,9 +177,13 @@ final class AgentEngine {
                         }
                         return
                     }
+                    // Fail closed when OS biometric/password authentication is unavailable.
+                    self?.store?.recordEvent(actor: "hitl", action: sheet.action, target: sheet.target_domain, status: "blocked", detail: "Denied: deviceOwnerAuthentication unavailable", tokens: 0, owasp: "ASI09")
+                    completion(false)
+                    return
                 }
-                self?.store?.recordEvent(actor: "hitl", action: sheet.action, target: sheet.target_domain, status: approved ? "allowed" : "blocked", detail: approved ? "User approved sheet" : "User denied sheet", tokens: 0, owasp: "ASI09")
-                completion(approved)
+                self?.store?.recordEvent(actor: "hitl", action: sheet.action, target: sheet.target_domain, status: "blocked", detail: "User denied sheet", tokens: 0, owasp: "ASI09")
+                completion(false)
             }
         )
         pendingApprovalHandler?(req)
@@ -170,9 +192,21 @@ final class AgentEngine {
     private func startLocalMCPSocket() {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Kestrel")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let sockPath = dir.appendingPathComponent("mcp.sock").path
+        let tokPath = dir.appendingPathComponent("mcp.token").path
         unlink(sockPath)
+        unlink(tokPath)
+
+        // Generate ephemeral per-launch bearer token persisted with strict 0600 permissions.
+        var rndBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, rndBytes.count, &rndBytes)
+        let token = rndBytes.map { String(format: "%02x", $0) }.joined()
+        self.socketToken = token
+        let oldTokMask = umask(0o177)
+        try? token.write(toFile: tokPath, atomically: true, encoding: .utf8)
+        chmod(tokPath, 0o600)
+        umask(oldTokMask)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
@@ -187,20 +221,32 @@ final class AgentEngine {
             for (i, b) in bytes.enumerated() { ptr[i] = UInt8(bitPattern: b) }
         }
 
+        // Atomic 0600 socket creation via umask(0o177) around bind() (eliminates TOCTOU race).
+        let oldMask = umask(0o177)
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bound = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
         }
+        umask(oldMask)
         guard bound == 0 else { close(fd); return }
         chmod(sockPath, 0o600)
         guard listen(fd, 8) == 0 else { close(fd); return }
         self.socketFD = fd
 
         let source = Self.makeAcceptSource(fd: fd) { [weak self] clientFD in
-            self?.handleMCPClient(fd: clientFD)
+            self?.handleMCPClient(fd: clientFD, expectedToken: token)
         }
         source.resume()
         self.socketSource = source
+    }
+
+    private nonisolated static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
     }
 
     private nonisolated static func makeAcceptSource(
@@ -239,7 +285,27 @@ final class AgentEngine {
         Darwin.close(fd)
     }
 
-    private nonisolated func handleMCPClient(fd: Int32) {
+    private nonisolated func handleMCPClient(fd: Int32, expectedToken: String) {
+        // Bound concurrent socket clients to prevent thread pool exhaustion.
+        guard mcpConnCounter.tryAcquire(limit: 16) else {
+            Darwin.close(fd)
+            return
+        }
+        defer { mcpConnCounter.release() }
+
+        // Verify peer UID matches current process owner.
+        var euid: uid_t = 0
+        var egid: gid_t = 0
+        guard getpeereid(fd, &euid, &egid) == 0, euid == geteuid() else {
+            Darwin.close(fd)
+            return
+        }
+
+        // Enforce 5s read/write socket timeouts so idle clients cannot wedge GCD threads.
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 16384)
         let maxBytes = 1024 * 1024
@@ -254,6 +320,11 @@ final class AgentEngine {
               let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tool = req["tool"] as? String else {
             Darwin.close(fd)
+            return
+        }
+        let presentedToken = (req["token"] as? String) ?? ""
+        guard Self.constantTimeEqual(presentedToken, expectedToken) else {
+            AgentEngine.writeAllAndClose(fd: fd, data: Data("{\"ok\":false,\"error\":\"Unauthorized mcp.sock token\"}\n".utf8))
             return
         }
         let args = req["arguments"] as? [String: Any] ?? [:]
@@ -437,11 +508,17 @@ final class AgentEngine {
                 finish(["ok": true, "messages": items])
             case "click_ref", "fill_ref":
                 let url = store.activeTab?.urlString ?? ""
+                let readOrigins = store.currentRunAccess.originsRead.isEmpty
+                    ? [url]
+                    : Array(store.currentRunAccess.originsRead).map { "https://\($0)" }
+                let sensitivity = store.currentRunAccess.keychainUsed
+                    ? "secret"
+                    : (store.currentRunAccess.originsRead.count > 1 ? "internal" : "public")
                 let decision = KestrelCoreBridge.evaluateCamel(
                     sessionID: "mcp-live", profile: store.activeSpace.policy.rawValue,
                     action: tool == "click_ref" ? "click" : "fill",
                     targetURL: url, payload: valueStr ?? refID ?? "",
-                    sourceOrigins: [url], sensitivity: "public"
+                    sourceOrigins: readOrigins, sensitivity: sensitivity
                 )
                 guard let wv = self.windowController?.activeWebView(), let r = refID else {
                     finish(["ok": false, "error": "Missing webview or ref_id"]); return
@@ -500,17 +577,53 @@ final class AgentEngine {
                 guard let wv = self.windowController?.activeWebView(), let name = toolName else {
                     finish(["ok": false, "error": "Missing webview or WebMCP tool name"]); return
                 }
-                let js = "if (!document.modelContext) return JSON.stringify({error:'No WebMCP context'}); const parsed = JSON.parse(inputJSON); const out = await document.modelContext.invokeTool(toolName, parsed); return JSON.stringify(out);"
-                let jsArgs: [String: Any] = ["toolName": name, "inputJSON": toolInputJSON]
-                Task { @MainActor in
-                    do {
-                        let val = try await wv.callAsyncJavaScript(js, arguments: jsArgs, in: nil, contentWorld: .page)
-                        store.recordEvent(actor: "webmcp", action: "invoke_tool", target: name, status: "ok", detail: "Same-origin tool executed", tokens: 45, owasp: "ASI04")
-                        finish(["ok": true, "tool": name, "output": String(describing: val ?? "null")])
-                    } catch {
-                        finish(["ok": false, "error": error.localizedDescription])
+                let targetURL = wv.url?.absoluteString ?? store.activeTab?.urlString ?? ""
+                let readOrigins = store.currentRunAccess.originsRead.isEmpty
+                    ? [targetURL]
+                    : Array(store.currentRunAccess.originsRead).map { "https://\($0)" }
+                let sensitivity = store.currentRunAccess.keychainUsed
+                    ? "secret"
+                    : (store.currentRunAccess.originsRead.count > 1 ? "internal" : "public")
+                let decision = KestrelCoreBridge.evaluateCamel(
+                    sessionID: "mcp-live",
+                    profile: store.activeSpace.policy.rawValue,
+                    action: "webmcp_call",
+                    targetURL: targetURL,
+                    payload: "\(name):\(toolInputJSON)",
+                    sourceOrigins: readOrigins,
+                    sensitivity: sensitivity
+                )
+                let runInvoke: @MainActor () -> Void = {
+                    let js = "if (!document.modelContext) return JSON.stringify({error:'No WebMCP context'}); const parsed = JSON.parse(inputJSON); const out = await document.modelContext.invokeTool(toolName, parsed); return JSON.stringify(out);"
+                    let jsArgs: [String: Any] = ["toolName": name, "inputJSON": toolInputJSON]
+                    Task { @MainActor in
+                        do {
+                            let val = try await wv.callAsyncJavaScript(js, arguments: jsArgs, in: nil, contentWorld: .page)
+                            store.recordDataAccess(origin: targetURL, cookiesSpace: store.activeSpace.name)
+                            store.recordEvent(actor: "webmcp", action: "invoke_tool", target: name, status: "ok", detail: "Same-origin tool executed", tokens: 45, owasp: "ASI04")
+                            finish(["ok": true, "tool": name, "output": String(describing: val ?? "null")])
+                        } catch {
+                            finish(["ok": false, "error": error.localizedDescription])
+                        }
                     }
                 }
+                if !decision.allowed {
+                    if decision.requires_hitl, let sheet = decision.hitl_sheet {
+                        self.requestTouchIDApproval(sheet: sheet) { approved in
+                            guard approved else {
+                                store.recordDataAccess(origin: targetURL, cookiesSpace: nil, blocked: true)
+                                finish(["ok": false, "verdict": "denied_by_user", "reason": "User denied HITL approval", "requires_hitl": true, "owasp": decision.owasp_id ?? "ASI09"])
+                                return
+                            }
+                            runInvoke()
+                        }
+                        return
+                    }
+                    store.recordDataAccess(origin: targetURL, cookiesSpace: nil, blocked: true)
+                    finish(["ok": false, "verdict": decision.verdict, "reason": decision.reason, "requires_hitl": decision.requires_hitl, "owasp": decision.owasp_id ?? "ASI04"])
+                    return
+                }
+                runInvoke()
             case "screenshot":
                 guard let wv = self.windowController?.activeWebView() else {
                     finish(["ok": false, "error": "No active WKWebView"]); return
@@ -521,9 +634,14 @@ final class AgentEngine {
                           let png = rep.representation(using: .png, properties: [:]) else {
                         finish(["ok": false, "error": err?.localizedDescription ?? "Snapshot failed"]); return
                     }
-                    let path = NSTemporaryDirectory() + "kestrel-snapshot-\(Int(Date().timeIntervalSince1970)).png"
-                    try? png.write(to: URL(fileURLWithPath: path))
-                    finish(["ok": true, "path": path, "bytes": png.count, "note": "Prefer ax_snapshot to save ~1,380 tokens/step"])
+                    let path = NSTemporaryDirectory() + "kestrel-snapshot-\(UUID().uuidString).png"
+                    do {
+                        try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+                        chmod(path, 0o600)
+                        finish(["ok": true, "path": path, "bytes": png.count, "note": "Prefer ax_snapshot to save ~1,380 tokens/step"])
+                    } catch {
+                        finish(["ok": false, "error": error.localizedDescription])
+                    }
                 }
             case "batch_extract":
                 self.runBatchWithVisualFallback(urls: batchURLs, profile: store.activeSpace.policy.rawValue) { summary in
@@ -713,7 +831,7 @@ final class AgentEngine {
                        let sd = snap.data(using: .utf8),
                        let sobj = try? JSONSerialization.jsonObject(with: sd) as? [String: Any] {
                         results[i]["visual_promoted"] = true
-                        results[i]["proxy_isolated"] = true
+                        results[i]["proxy_isolated"] = store.isProxyActive
                         results[i]["shield_slots"] = ruleLists.count
                         results[i]["lane"] = "authenticated_visual"
                         results[i]["ax_text"] = sobj["ax_text"] ?? results[i]["ax_text"] ?? ""

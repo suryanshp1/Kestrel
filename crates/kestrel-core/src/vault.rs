@@ -1,5 +1,5 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -8,7 +8,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PBKDF2_ROUNDS: u32 = 600_000;
+const MIN_V2_ROUNDS: u32 = 100_000;
+const MAX_ALLOWED_ROUNDS: u32 = 2_000_000;
 const LEGACY_KDF_ROUNDS: u32 = 100_000;
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn envelope_aad(version: u32, kdf: &str, rounds: u32, salt_b64: &str) -> Vec<u8> {
+    format!("kestrel-vault|v={}|kdf={}|r={}|s={}", version, kdf, rounds, salt_b64).into_bytes()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultEnvelope {
@@ -86,32 +99,42 @@ fn derive_key_legacy_v1(passphrase: &str, salt: &[u8; 16], rounds: u32) -> [u8; 
 /// Encrypts Spaces, bookmarks, and custom filter rules into a zero-knowledge AES-256-GCM envelope
 /// using OWASP-recommended PBKDF2-HMAC-SHA256 (600,000 iterations).
 pub fn encrypt_vault(plaintext_json: &str, passphrase: &str) -> Result<VaultEnvelope, String> {
-    if passphrase.len() < 8 {
+    if passphrase.chars().count() < 8 {
         return Err("Vault passphrase must be at least 8 characters".into());
+    }
+    if passphrase.len() > 1024 {
+        return Err("Vault passphrase exceeds maximum length (1024 bytes)".into());
     }
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, PBKDF2_ROUNDS);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Key error: {}", e))?;
+    let salt_b64 = B64.encode(salt);
+    let aad = envelope_aad(2, "pbkdf2-hmac-sha256", PBKDF2_ROUNDS, &salt_b64);
+    let mut key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, PBKDF2_ROUNDS);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Key error: {}", e));
+    zeroize_bytes(&mut key);
+    let cipher = cipher?;
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext_json.as_bytes())
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload { msg: plaintext_json.as_bytes(), aad: &aad },
+        )
         .map_err(|_| "Encryption failed".to_string())?;
 
     Ok(VaultEnvelope {
         version: 2,
         kdf: "pbkdf2-hmac-sha256".into(),
         rounds: PBKDF2_ROUNDS,
-        salt_b64: B64.encode(salt),
+        salt_b64,
         nonce_b64: B64.encode(nonce_bytes),
         ciphertext_b64: B64.encode(ct),
         zero_knowledge: true,
     })
 }
 
-/// Decrypts a zero-knowledge AES-256-GCM vault envelope (v2 PBKDF2 or legacy v1) back into JSON.
+/// Decrypts a zero-knowledge AES-256-GCM vault envelope (v2 PBKDF2 with AAD or legacy v1) back into JSON.
 pub fn decrypt_vault(envelope: &VaultEnvelope, passphrase: &str) -> Result<String, String> {
     let salt_vec = B64.decode(&envelope.salt_b64).map_err(|_| "Invalid salt".to_string())?;
     let nonce_vec = B64.decode(&envelope.nonce_b64).map_err(|_| "Invalid nonce".to_string())?;
@@ -121,18 +144,40 @@ pub fn decrypt_vault(envelope: &VaultEnvelope, passphrase: &str) -> Result<Strin
     if salt_vec.len() != 16 || nonce_vec.len() != 12 {
         return Err("Malformed vault envelope parameters".into());
     }
+    if envelope.rounds > MAX_ALLOWED_ROUNDS {
+        return Err(format!("Vault rounds exceed safe maximum ({})", MAX_ALLOWED_ROUNDS));
+    }
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&salt_vec);
 
-    let key = if envelope.kdf == "pbkdf2-hmac-sha256" || envelope.version >= 2 {
-        pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, envelope.rounds.max(10_000))
+    let is_v2 = envelope.kdf == "pbkdf2-hmac-sha256" || envelope.version >= 2;
+    let rounds = if is_v2 {
+        if envelope.rounds < MIN_V2_ROUNDS {
+            return Err(format!("Vault rounds below minimum ({})", MIN_V2_ROUNDS));
+        }
+        envelope.rounds
     } else {
-        derive_key_legacy_v1(passphrase, &salt, envelope.rounds.max(LEGACY_KDF_ROUNDS))
+        envelope.rounds.max(LEGACY_KDF_ROUNDS)
     };
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Key error: {}", e))?;
-    let pt = cipher
-        .decrypt(Nonce::from_slice(&nonce_vec), ct.as_slice())
-        .map_err(|_| "Decryption failed (wrong passphrase or tampered vault)".to_string())?;
+
+    let mut key = if is_v2 {
+        pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, rounds)
+    } else {
+        derive_key_legacy_v1(passphrase, &salt, rounds)
+    };
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Key error: {}", e));
+    zeroize_bytes(&mut key);
+    let cipher = cipher?;
+    let aad = envelope_aad(envelope.version, &envelope.kdf, envelope.rounds, &envelope.salt_b64);
+    let pt = if is_v2 {
+        cipher
+            .decrypt(Nonce::from_slice(&nonce_vec), Payload { msg: ct.as_slice(), aad: &aad })
+            .map_err(|_| "Decryption failed (wrong passphrase or tampered vault)".to_string())?
+    } else {
+        cipher
+            .decrypt(Nonce::from_slice(&nonce_vec), ct.as_slice())
+            .map_err(|_| "Decryption failed (wrong passphrase or tampered vault)".to_string())?
+    };
     String::from_utf8(pt).map_err(|_| "Decoded vault is not UTF-8".into())
 }
 
@@ -182,5 +227,14 @@ mod tests {
             zero_knowledge: true,
         };
         assert_eq!(decrypt_vault(&env, "legacy-passphrase").unwrap(), "{\"legacy\":true}");
+    }
+
+    #[test]
+    fn rejects_vault_round_downgrade_and_dos() {
+        let mut env = encrypt_vault(r#"{"ok":true}"#, "strong-passphrase").unwrap();
+        env.rounds = 10_000;
+        assert!(decrypt_vault(&env, "strong-passphrase").is_err());
+        env.rounds = u32::MAX;
+        assert!(decrypt_vault(&env, "strong-passphrase").is_err());
     }
 }

@@ -3,10 +3,19 @@ use kestrel_core::{camel, camel_pipeline, filters, router, shield, url_guard, ut
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+const MAX_HTTP_CONNS: usize = 32;
+
+extern "C" {
+    fn geteuid() -> u32;
+}
 
 pub fn socket_path() -> PathBuf {
     let base = dirs::home_dir()
@@ -15,6 +24,16 @@ pub fn socket_path() -> PathBuf {
         .join("Application Support")
         .join("Kestrel");
     base.join("mcp.sock")
+}
+
+fn read_mcp_socket_token(sock: &std::path::Path) -> Option<String> {
+    let tok_path = sock.with_file_name("mcp.token");
+    let meta = std::fs::symlink_metadata(&tok_path).ok()?;
+    if !meta.file_type().is_file() || meta.uid() != unsafe { geteuid() } || (meta.permissions().mode() & 0o077) != 0 {
+        return None;
+    }
+    let tok = std::fs::read_to_string(tok_path).ok()?.trim().to_string();
+    if tok.is_empty() { None } else { Some(tok) }
 }
 
 fn socket_timeout_for(tool: &str) -> Duration {
@@ -61,8 +80,16 @@ fn try_forward_to_socket(
     req: &Value,
     timeout: Duration,
 ) -> ForwardResult {
-    if !sock.exists() {
+    let Ok(meta) = std::fs::symlink_metadata(sock) else {
         return ForwardResult::NotRunning;
+    };
+    if !meta.file_type().is_socket()
+        || meta.uid() != unsafe { geteuid() }
+        || (meta.permissions().mode() & 0o077) != 0
+    {
+        return ForwardResult::Failed(
+            "Refusing to connect to unsafe mcp.sock (must be non-symlink 0600 socket owned by current user)".into(),
+        );
     }
     let mut stream = match UnixStream::connect(sock) {
         Ok(s) => s,
@@ -72,7 +99,12 @@ fn try_forward_to_socket(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let Ok(mut payload) = serde_json::to_string(req) else {
+    let mut req_with_token = req.clone();
+    if let (Some(obj), Some(tok)) = (req_with_token.as_object_mut(), read_mcp_socket_token(sock)) {
+        obj.insert("token".into(), Value::String(tok));
+    }
+
+    let Ok(mut payload) = serde_json::to_string(&req_with_token) else {
         return ForwardResult::NotRunning;
     };
     payload.push('\n');
@@ -200,8 +232,21 @@ pub fn origin_allowed(origin: Option<&str>, allowlist: &[String]) -> bool {
     }
 }
 
+fn is_loopback_host_header(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let h = if lower.starts_with('[') {
+        lower.split(']').next().map(|s| format!("{}]", s)).unwrap_or_default()
+    } else {
+        lower.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
 /// Authenticated loopback HTTP MCP transport (127.0.0.1 only).
-/// Requires a >=32-byte bearer token and enforces an explicit browser Origin allowlist.
+/// Requires a >=32-byte bearer token, loopback Host header, and explicit Origin allowlist.
 pub fn run_http_server(
     port: u16,
     slim: bool,
@@ -222,13 +267,21 @@ pub fn run_http_server(
     );
     let token_owned = token.to_string();
     let origins_owned = allowed_origins.to_vec();
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let Ok(mut stream) = stream else { continue };
+        if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            write_http(&mut stream, "503 Service Unavailable", r#"{"error":"Too many connections"}"#);
+            continue;
+        }
         let tok = token_owned.clone();
         let origins = origins_owned.clone();
+        let counter = Arc::clone(&active_conns);
         thread::spawn(move || {
             handle_http_conn(stream, slim, &tok, &origins);
+            counter.fetch_sub(1, Ordering::AcqRel);
         });
     }
     Ok(())
@@ -248,23 +301,42 @@ fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_orig
     let path = head.target.as_str();
     let auth = head.header("authorization").unwrap_or("").to_string();
     let origin = head.header("origin").map(String::from);
-    let content_len: usize = head
-        .header("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let host = head.header("host");
+
+    // DNS rebinding guard: require loopback Host header.
+    if !is_loopback_host_header(host) {
+        write_http(&mut stream, "403 Forbidden", r#"{"error":"Invalid Host header"}"#);
+        return;
+    }
+    // Reject Transfer-Encoding: chunked and conflicting Content-Length headers.
+    if head.header("transfer-encoding").is_some() {
+        write_http(&mut stream, "400 Bad Request", r#"{"error":"Transfer-Encoding not supported"}"#);
+        return;
+    }
+    let cl_values: Vec<usize> = head
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "content-length")
+        .filter_map(|(_, v)| v.parse::<usize>().ok())
+        .collect();
+    if cl_values.len() > 1 && cl_values.windows(2).any(|w| w[0] != w[1]) {
+        write_http(&mut stream, "400 Bad Request", r#"{"error":"Conflicting Content-Length"}"#);
+        return;
+    }
+    let content_len: usize = cl_values.first().copied().unwrap_or(0);
 
     if !origin_allowed(origin.as_deref(), allowed_origins) {
         drain_small_body(&mut reader, content_len);
         write_http(&mut stream, "403 Forbidden", r#"{"error":"Origin not allowed"}"#);
         return;
     }
-    if path == "/health" && method == "GET" {
-        write_http(&mut stream, "200 OK", r#"{"ok":true,"transport":"http-loopback"}"#);
-        return;
-    }
     if !verify_http_auth(&auth, token) {
         drain_small_body(&mut reader, content_len);
         write_http(&mut stream, "401 Unauthorized", r#"{"error":"Invalid or missing bearer token"}"#);
+        return;
+    }
+    if path == "/health" && method == "GET" {
+        write_http(&mut stream, "200 OK", r#"{"ok":true}"#);
         return;
     }
     if method != "POST" || path != "/mcp" {
@@ -300,7 +372,7 @@ fn drain_small_body(reader: &mut BufReader<TcpStream>, content_len: usize) {
 fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = write!(
         stream,
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
         body.len(),
         body
@@ -324,7 +396,12 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
     match name {
         "navigate" => {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
-            let profile = args.get("profile").and_then(Value::as_str).unwrap_or("readonly");
+            // Enforce strict non-"human" profile allowlist; unknown profiles fail closed to "lockdown".
+            let raw_profile = args.get("profile").and_then(Value::as_str).unwrap_or("readonly");
+            let profile = match raw_profile {
+                "readonly" | "trusted" | "lockdown" => raw_profile,
+                _ => "lockdown",
+            };
             let v = url_guard::validate_url(url, profile);
             let status = if v.allowed { "allowed" } else { "blocked" };
             let _ = camel::audit_append("mcp-cli", "mcp-client", "navigate", url, status, v.reason.as_deref().unwrap_or("ok"));
@@ -389,7 +466,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            let report = camel_pipeline::execute_pipeline("mcp-pipe", goal, url, dom, &keys, "trusted");
+            let report = camel_pipeline::execute_pipeline("mcp-pipe", goal, url, dom, &keys, "readonly");
             json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap_or_default() }] })
         }
         "autofill_login" => json!({
@@ -560,6 +637,7 @@ mod tests {
         let empty_sock = base.join("empty.sock");
         let _ = std::fs::remove_file(&empty_sock);
         let listener = UnixListener::bind(&empty_sock).unwrap();
+        let _ = std::fs::set_permissions(&empty_sock, std::fs::Permissions::from_mode(0o600));
         let h = thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 let mut reader = BufReader::new(stream);
@@ -578,6 +656,7 @@ mod tests {
         let bad_sock = base.join("bad.sock");
         let _ = std::fs::remove_file(&bad_sock);
         let listener = UnixListener::bind(&bad_sock).unwrap();
+        let _ = std::fs::set_permissions(&bad_sock, std::fs::Permissions::from_mode(0o600));
         let h = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 256];
@@ -596,6 +675,7 @@ mod tests {
         let slow_sock = base.join("slow.sock");
         let _ = std::fs::remove_file(&slow_sock);
         let listener = UnixListener::bind(&slow_sock).unwrap();
+        let _ = std::fs::set_permissions(&slow_sock, std::fs::Permissions::from_mode(0o600));
         let h = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 256];
@@ -614,6 +694,7 @@ mod tests {
         let ok_sock = base.join("ok.sock");
         let _ = std::fs::remove_file(&ok_sock);
         let listener = UnixListener::bind(&ok_sock).unwrap();
+        let _ = std::fs::set_permissions(&ok_sock, std::fs::Permissions::from_mode(0o600));
         let h = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 256];
@@ -636,7 +717,10 @@ mod tests {
         assert_eq!(wrapped.get("trust_boundary").and_then(Value::as_str), Some("untrusted_web_content"));
         assert_eq!(wrapped.get("data").and_then(|d| d.get("url")).and_then(Value::as_str), Some("https://x.test"));
 
-        let untouched = wrap_untrusted_content("tabs_list", &json!({ "tabs": [] }));
+        let wrapped_tabs = wrap_untrusted_content("tabs_list", &json!({ "tabs": [] }));
+        assert_eq!(wrapped_tabs.get("trust_boundary").and_then(Value::as_str), Some("untrusted_web_content"));
+
+        let untouched = wrap_untrusted_content("shield_stats", &json!({ "blocked": 0 }));
         assert!(untouched.get("trust_boundary").is_none());
     }
 

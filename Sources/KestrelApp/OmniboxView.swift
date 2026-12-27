@@ -148,13 +148,14 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
 
     func setURL(_ urlString: String, isInternal: Bool) {
         currentRawURL = urlString
+        let lower = urlString.lowercased()
         if isInternal {
             securityIcon.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Internal page")
             securityIcon.contentTintColor = KestrelTheme.accent
-        } else if urlString.hasPrefix("https://") {
+        } else if lower.hasPrefix("https://") {
             securityIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Secure HTTPS")
             securityIcon.contentTintColor = KestrelTheme.accent
-        } else if urlString.hasPrefix("http://") {
+        } else if lower.hasPrefix("http://") {
             securityIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Insecure HTTP")
             securityIcon.contentTintColor = KestrelTheme.warn
         } else {

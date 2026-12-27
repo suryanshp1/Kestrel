@@ -35,28 +35,38 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
         } else if rel.isEmpty || ["start", "shields", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
-        guard !rel.contains("..") else {
+        let canonicalRoot = webRoot.standardizedFileURL.resolvingSymlinksInPath()
+        let fileURL = canonicalRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
+        guard fileURL.path.hasPrefix(canonicalRoot.path + "/") else {
             urlSchemeTask.didFailWithError(URLError(.noPermissionsToReadFile))
             return
         }
-        let fileURL = webRoot.appendingPathComponent(rel)
         guard let data = try? Data(contentsOf: fileURL) else {
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
         let mime: String
-        let encoding: String?
         switch fileURL.pathExtension.lowercased() {
-        case "html": mime = "text/html"; encoding = "utf-8"
-        case "css": mime = "text/css"; encoding = "utf-8"
-        case "js": mime = "application/javascript"; encoding = "utf-8"
-        case "txt": mime = "text/plain"; encoding = "utf-8"
-        case "svg": mime = "image/svg+xml"; encoding = "utf-8"
-        case "woff2": mime = "font/woff2"; encoding = nil
-        default: mime = "application/octet-stream"; encoding = nil
+        case "html": mime = "text/html; charset=utf-8"
+        case "css": mime = "text/css; charset=utf-8"
+        case "js": mime = "application/javascript; charset=utf-8"
+        case "txt": mime = "text/plain; charset=utf-8"
+        case "svg": mime = "image/svg+xml; charset=utf-8"
+        case "woff2": mime = "font/woff2"
+        default: mime = "application/octet-stream"
         }
-        let resp = URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: encoding)
-        urlSchemeTask.didReceive(resp)
+        let headers: [String: String] = [
+            "Content-Type": mime,
+            "Content-Length": String(data.count),
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'self' kestrel:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        ]
+        if let httpResp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
+            urlSchemeTask.didReceive(httpResp)
+        } else {
+            let resp = URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: nil)
+            urlSchemeTask.didReceive(resp)
+        }
         urlSchemeTask.didReceive(data)
         urlSchemeTask.didFinish()
     }
@@ -432,7 +442,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
 
         let s = url.absoluteString
-        if s.hasPrefix("kestrel://") || s.hasPrefix("about:") { decisionHandler(.allow); return }
+        if s.hasPrefix("about:") { decisionHandler(.allow); return }
+        if s.hasPrefix("kestrel://") {
+            let srcScheme = webView.url?.scheme?.lowercased()
+            // Prevent external web pages from navigating or framing privileged kestrel:// routes.
+            if srcScheme == nil || srcScheme == "kestrel" || navigationAction.navigationType == .other && (webView.url == nil || webView.url?.absoluteString == "about:blank") {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+            return
+        }
 
         if store?.isShieldEnabled(for: url.host) == true, let src = webView.url?.absoluteString, !src.isEmpty {
             let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document")

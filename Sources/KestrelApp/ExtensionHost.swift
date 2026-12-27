@@ -80,17 +80,13 @@ final class ExtensionHost {
                     completion("Could not read manifest.json in \(folder.lastPathComponent).")
                     return
                 }
+                if MDMPolicy.current().disableAgentMode {
+                    completion("Blocked loading \(audit.name): managed MDM profile restricts unpacked extensions.")
+                    return
+                }
                 if !audit.compatible {
-                    let warnAlert = NSAlert()
-                    warnAlert.alertStyle = .warning
-                    warnAlert.messageText = "\(audit.name) uses unsupported WKWebExtension APIs"
-                    warnAlert.informativeText = audit.warnings.joined(separator: "\n") + "\n\nPermissions: \(audit.permissions.joined(separator: ", "))"
-                    warnAlert.addButton(withTitle: "Cancel")
-                    warnAlert.addButton(withTitle: "Load anyway")
-                    if warnAlert.runModal() != .alertSecondButtonReturn {
-                        completion("Blocked load of \(audit.name) due to API gaps: \(audit.unsupported_apis.joined(separator: ", ")).")
-                        return
-                    }
+                    completion("Blocked load of \(audit.name) due to unsupported/deprecated APIs: \(audit.unsupported_apis.joined(separator: ", ")).")
+                    return
                 }
                 // Explicit per-permission user consent prompt (PRD FR-09 / OWASP ASI04).
                 if !audit.permissions.isEmpty {

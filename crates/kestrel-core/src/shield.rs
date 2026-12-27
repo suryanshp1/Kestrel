@@ -293,9 +293,28 @@ fn engine_cache_path(rules_hash: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(test))]
+fn engine_checksum_path(rules_hash: &str) -> Option<std::path::PathBuf> {
+    let path = engine_cache_path(rules_hash)?;
+    Some(path.with_extension("dat.sha256"))
+}
+
+#[cfg(not(test))]
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+#[cfg(not(test))]
 fn try_load_cached_engine(rules_hash: &str) -> Option<Engine> {
     let path = engine_cache_path(rules_hash)?;
+    let sum_path = engine_checksum_path(rules_hash)?;
+    let expected = std::fs::read_to_string(sum_path).ok()?.trim().to_ascii_lowercase();
     let bytes = std::fs::read(path).ok()?;
+    let actual = sha256_hex(&bytes);
+    if !crate::util::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
     let mut engine = Engine::new_with_filter_set_no_optimize(FilterSet::new(true));
     if engine.deserialize(&bytes).is_ok() {
         Some(engine)
@@ -306,11 +325,15 @@ fn try_load_cached_engine(rules_hash: &str) -> Option<Engine> {
 
 #[cfg(not(test))]
 fn store_cached_engine(rules_hash: &str, engine: &Engine) {
-    if let Some(path) = engine_cache_path(rules_hash) {
+    if let (Some(path), Some(sum_path)) = (engine_cache_path(rules_hash), engine_checksum_path(rules_hash)) {
         let bytes = engine.serialize();
         let tmp = path.with_extension("dat.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let sum_tmp = path.with_extension("dat.sha256.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            let sum = sha256_hex(&bytes);
+            if std::fs::write(&sum_tmp, sum).is_ok() {
+                let _ = std::fs::rename(&sum_tmp, &sum_path);
+            }
         }
     }
 }

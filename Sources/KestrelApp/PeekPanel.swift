@@ -14,19 +14,21 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
     var onOpenInTab: ((String) -> Void)?
     var onOpenInSplit: ((String) -> Void)?
 
-    init(url: URL, dataStore: WKWebsiteDataStore, ruleLists: [WKContentRuleList]) {
+    init(url: URL, dataStore: WKWebsiteDataStore, ruleLists: [WKContentRuleList], isLockdown: Bool = false) {
         self.targetURL = url
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
         config.setURLSchemeHandler(schemeHandler, forURLScheme: "kestrel")
         config.preferences.isElementFullscreenEnabled = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = !isLockdown
         for list in ruleLists { config.userContentController.add(list) }
         let cos = KestrelCoreBridge.cosmeticResources(for: url.absoluteString)
         let shieldWorld = WKContentWorld.world(name: "kestrel-shield")
         config.userContentController.addUserScript(
-            WKUserScript(source: cos.scriptlet_js, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld)
+            WKUserScript(source: "if (location.protocol !== 'kestrel:') {\n\(cos.scriptlet_js)\n}", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld)
         )
         self.webView = WKWebView(frame: .zero, configuration: config)
+        self.webView.isInspectable = false
 
         let panel = PeekPanel(
             contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
@@ -46,7 +48,11 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         progressObs = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
             Task { @MainActor in self?.updateProgress(wv.estimatedProgress) }
         }
-        webView.load(URLRequest(url: url))
+        let check = KestrelCoreBridge.validateURL(url.absoluteString, profile: "human")
+        if check.allowed, let norm = check.normalized_url, let safeURL = URL(string: norm),
+           let scheme = safeURL.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+            webView.load(URLRequest(url: safeURL))
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
@@ -162,6 +168,31 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+        let s = url.absoluteString
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "file" || scheme == "kestrel" || scheme == "javascript" || scheme == "vbscript" || scheme == "data" {
+            decisionHandler(.cancel)
+            return
+        }
+        if let src = webView.url?.absoluteString, !src.isEmpty,
+           KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document").blocked {
+            decisionHandler(.cancel)
+            return
+        }
+        let check = KestrelCoreBridge.validateURL(s, profile: "human")
+        decisionHandler(check.allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.response.url?.scheme?.lowercased() == "file" {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {

@@ -49,9 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         privateWindows.removeAll()
         store.shutdown()
         KestrelCoreBridge.stopProxy()
-        let sock = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Kestrel/mcp.sock").path
-        unlink(sock)
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kestrel")
+        unlink(dir.appendingPathComponent("mcp.sock").path)
+        unlink(dir.appendingPathComponent("mcp.token").path)
     }
 
     private func setupStatusBarIndicator() {

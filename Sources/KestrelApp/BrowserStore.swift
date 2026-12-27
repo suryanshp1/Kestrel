@@ -52,11 +52,12 @@ final class BrowserStore {
     /// Mandatory ADR-01 cache: instantiating WKWebsiteDataStore(forIdentifier:) twice silently
     /// creates separate stores and forfeits WebKit process sharing.
     private var dataStoreCache: [UUID: WKWebsiteDataStore] = [:]
-    private let ephemeralStore = WKWebsiteDataStore.nonPersistent()
-    private var ephemeralProxyConfigured = false
+    private var ephemeralStoreCache: [UUID: WKWebsiteDataStore] = [:]
+    private var ephemeralProxyConfiguredIDs: Set<UUID> = []
     private(set) var compiledRuleLists: [WKContentRuleList] = []
     private var proxyPort: UInt16?
     private var proxyToken: String?
+    var isProxyActive: Bool { proxyPort != nil }
     private var hibernationTimer: Timer?
     private var pendingSaveWork: DispatchWorkItem?
     private let auditQueue = DispatchQueue(label: "dev.kestrel.audit-writer", qos: .utility)
@@ -138,7 +139,13 @@ final class BrowserStore {
         self.activeSpaceID = personalID
 
         if let saved = Self.loadState() {
-            if !saved.spaces.isEmpty { self.spaces = saved.spaces }
+            if !saved.spaces.isEmpty {
+                self.spaces = saved.spaces.map { sp in
+                    var clamped = sp
+                    clamped.policy = Self.enforceMinPolicy(sp.policy, minPolicy: mdmPolicy.minPolicy)
+                    return clamped
+                }
+            }
             self.activeSpaceID = self.spaces.contains(where: { $0.id == saved.activeSpaceID }) ? saved.activeSpaceID : self.spaces[0].id
             self.disabledShieldHosts = Set(saved.disabledShieldHosts)
             self.hibernationMinutes = max(1, saved.hibernationMinutes)
@@ -192,7 +199,11 @@ final class BrowserStore {
 
     func clearEphemeralData() {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        ephemeralStore.removeData(ofTypes: types, modifiedSince: .distantPast) {}
+        for store in ephemeralStoreCache.values {
+            store.removeData(ofTypes: types, modifiedSince: .distantPast) {}
+        }
+        ephemeralStoreCache.removeAll()
+        ephemeralProxyConfiguredIDs.removeAll()
     }
 
     func refreshShieldStats(force: Bool = false) {
@@ -263,6 +274,7 @@ final class BrowserStore {
         let writeBlock: @Sendable () -> Void = {
             if let data = encodedData {
                 try? data.write(to: targetURL, options: .atomic)
+                chmod(targetURL.path, 0o600)
             }
         }
         if sync {
@@ -383,15 +395,32 @@ final class BrowserStore {
         return enabled
     }
 
-    nonisolated static func resolveEnvTemplate(_ template: String, env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        var result = template
-        while let start = result.range(of: "${") {
-            guard let end = result[start.upperBound...].range(of: "}") else { return nil }
-            let key = String(result[start.upperBound..<end.lowerBound])
-            guard !key.isEmpty, let val = env[key], !val.isEmpty else { return nil }
-            result.replaceSubrange(start.lowerBound..<end.upperBound, with: val)
+    nonisolated static func enforceMinPolicy(_ requested: AgentPolicy, minPolicy: AgentPolicy?) -> AgentPolicy {
+        guard let minPolicy else { return requested }
+        let rank: (AgentPolicy) -> Int = {
+            switch $0 {
+            case .trusted: return 0
+            case .readonly: return 1
+            case .lockdown: return 2
+            }
         }
-        return result
+        return rank(requested) < rank(minPolicy) ? minPolicy : requested
+    }
+
+    nonisolated static func resolveEnvTemplate(_ template: String, env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        // Single-pass substitution prevents infinite loops on recursive env values (e.g. A="${A}").
+        var out = ""
+        var cursor = template.startIndex
+        while let start = template[cursor...].range(of: "${") {
+            out.append(contentsOf: template[cursor..<start.lowerBound])
+            guard let end = template[start.upperBound...].range(of: "}") else { return nil }
+            let key = String(template[start.upperBound..<end.lowerBound])
+            guard !key.isEmpty, let val = env[key], !val.isEmpty else { return nil }
+            out.append(val)
+            cursor = end.upperBound
+        }
+        out.append(contentsOf: template[cursor...])
+        return out
     }
 
     func createSpace(
@@ -406,9 +435,11 @@ final class BrowserStore {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         let sid = UUID()
+        let basePolicy = policy ?? (ephemeral ? .lockdown : .readonly)
+        let effectivePolicy = Self.enforceMinPolicy(basePolicy, minPolicy: mdm.minPolicy)
         let space = SpaceModel(
             id: sid, name: clean, dataStoreID: ephemeral ? nil : sid,
-            policy: policy ?? (ephemeral ? .lockdown : .readonly),
+            policy: effectivePolicy,
             isEphemeral: ephemeral, shieldEnabled: true,
             proxyTemplate: proxyTemplate, userAgentOverride: userAgentOverride,
             timezone: timezone, allowPrivateNetwork: allowPrivateNetwork
@@ -428,7 +459,7 @@ final class BrowserStore {
     ) {
         guard let idx = spaces.firstIndex(where: { $0.id == id }) else { return }
         spaces[idx].name = name
-        spaces[idx].policy = policy
+        spaces[idx].policy = Self.enforceMinPolicy(policy, minPolicy: mdm.minPolicy)
         spaces[idx].proxyTemplate = proxyTemplate
         spaces[idx].userAgentOverride = userAgentOverride
         spaces[idx].timezone = timezone
@@ -538,14 +569,21 @@ final class BrowserStore {
 
     func dataStore(for space: SpaceModel) -> WKWebsiteDataStore {
         guard let sid = space.dataStoreID, !space.isEphemeral, !isPrivate else {
-            // Attach Agent Sandbox DLP proxy only for non-private agent sandboxes (or MDM-forced DLP),
-            // so regular Private Browsing works on all normal websites without allowlist restrictions.
-            let shouldAttachProxy = (!isPrivate || mdm.forceDLP)
-            if shouldAttachProxy, !ephemeralProxyConfigured, let cfg = makeLoopbackProxyConfig() {
-                ephemeralStore.proxyConfigurations = [cfg]
-                ephemeralProxyConfigured = true
+            // Isolate each ephemeral/private space into its own nonPersistent WKWebsiteDataStore.
+            let ephStore: WKWebsiteDataStore
+            if let cached = ephemeralStoreCache[space.id] {
+                ephStore = cached
+            } else {
+                let created = WKWebsiteDataStore.nonPersistent()
+                ephemeralStoreCache[space.id] = created
+                ephStore = created
             }
-            return ephemeralStore
+            let shouldAttachProxy = (!isPrivate || mdm.forceDLP)
+            if shouldAttachProxy, !ephemeralProxyConfiguredIDs.contains(space.id), let cfg = makeLoopbackProxyConfig() {
+                ephStore.proxyConfigurations = [cfg]
+                ephemeralProxyConfiguredIDs.insert(space.id)
+            }
+            return ephStore
         }
         if let cached = dataStoreCache[sid] {
             return cached
@@ -785,9 +823,10 @@ final class BrowserStore {
 
     func setActivePolicy(_ policy: AgentPolicy) {
         guard let idx = spaces.firstIndex(where: { $0.id == activeSpaceID }) else { return }
-        spaces[idx].policy = policy
+        let effective = Self.enforceMinPolicy(policy, minPolicy: mdm.minPolicy)
+        spaces[idx].policy = effective
         scheduleSave()
-        recordEvent(actor: "user", action: "policy_change", target: spaces[idx].name, status: "ok", detail: "Policy set to \(policy.displayName)", tokens: 0, owasp: nil)
+        recordEvent(actor: "user", action: "policy_change", target: spaces[idx].name, status: "ok", detail: "Policy set to \(effective.displayName)", tokens: 0, owasp: nil)
         onChange?()
     }
 

@@ -15,6 +15,55 @@ use uuid::Uuid;
 
 const MAX_ACTIVE_CONNS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 8192;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        let nl_pos = buf.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map(|p| p + 1).unwrap_or(buf.len());
+        if total + take > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP header line exceeds limit",
+            ));
+        }
+        let chunk = std::str::from_utf8(&buf[..take])
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 header"))?;
+        out.push_str(chunk);
+        reader.consume(take);
+        total += take;
+        if nl_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
+fn parse_connect_host_and_port(target: &str) -> Option<(String, u16)> {
+    if target.starts_with('[') {
+        let end = target.find(']')?;
+        let host = target[..=end].to_string();
+        let rest = &target[end + 1..];
+        let port = if rest.is_empty() {
+            443
+        } else if let Some(p) = rest.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else {
+            return None;
+        };
+        Some((host, port))
+    } else if let Some((h, p)) = target.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        Some((h.to_string(), port))
+    } else {
+        Some((target.to_string(), 443))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockedEgressEvent {
@@ -260,7 +309,7 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     });
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+    if read_bounded_line(&mut reader, &mut request_line, MAX_LINE_BYTES).unwrap_or(0) == 0 {
         return;
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -270,15 +319,19 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     let method = parts[0];
     let target = parts[1];
 
-    // Drain headers (limit to avoid memory abuse)
+    // Drain headers with strict count and line-size limits to avoid memory abuse.
     let mut headers = Vec::new();
     let mut line = String::new();
     for _ in 0..64 {
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-            break;
+        match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => headers.push(line.clone()),
+            Err(_) => {
+                let _ = write_forbidden(&mut client, "Header line too large");
+                return;
+            }
         }
-        headers.push(line.clone());
     }
 
     let (allowlist, profile, expected_token) = {
@@ -295,13 +348,19 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     }
 
     // Inspect target host & URL against adblock-rust + allowlist + CometJacking DLP
-    let host_only = if method.eq_ignore_ascii_case("CONNECT") {
-        target.split(':').next().unwrap_or(target).to_string()
+    let (host_only, connect_port) = if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((h, p)) = parse_connect_host_and_port(target) else {
+            record_block(&cfg, target, "Malformed CONNECT authority", "ASI05");
+            let _ = write_forbidden(&mut client, "Blocked malformed CONNECT target");
+            return;
+        };
+        (h, Some(p))
     } else {
-        Url::parse(target)
+        let h = Url::parse(target)
             .ok()
             .and_then(|u| u.host_str().map(String::from))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (h, None)
     };
 
     // Layer 1 check in proxy
@@ -323,19 +382,24 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         return;
     }
 
-    // CometJacking URL check for non-CONNECT HTTP proxy requests
+    // URL Guard check for both plain HTTP and CONNECT targets.
+    let guard_url = if method.eq_ignore_ascii_case("CONNECT") {
+        format!("https://{}:{}/", host_only, connect_port.unwrap_or(443))
+    } else {
+        target.to_string()
+    };
+    let v = url_guard::validate_url(&guard_url, &profile);
+    if !v.allowed {
+        record_block(
+            &cfg,
+            &guard_url,
+            v.reason.as_deref().unwrap_or("Blocked by URL guard"),
+            v.owasp_id.as_deref().unwrap_or("ASI01"),
+        );
+        let _ = write_forbidden(&mut client, "Blocked by Kestrel URL Guard");
+        return;
+    }
     if !method.eq_ignore_ascii_case("CONNECT") {
-        let v = url_guard::validate_url(target, &profile);
-        if !v.allowed {
-            record_block(
-                &cfg,
-                target,
-                v.reason.as_deref().unwrap_or("Blocked by URL guard"),
-                v.owasp_id.as_deref().unwrap_or("ASI01"),
-            );
-            let _ = write_forbidden(&mut client, "Blocked by Kestrel URL Guard");
-            return;
-        }
         let scan = camel::scan_text(target, &host_only);
         if !scan.clean {
             record_block(&cfg, target, "Base64/secret exfiltration blocked in URL", "ASI02");
@@ -344,22 +408,22 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         }
     }
 
-    // Validate CONNECT target has no control chars or userinfo@ smuggling.
-    if method.eq_ignore_ascii_case("CONNECT")
-        && (target.contains('@') || target.bytes().any(|b| b < 0x20 || b == 0x7f))
-    {
-        record_block(&cfg, target, "Malformed CONNECT authority", "ASI05");
-        let _ = write_forbidden(&mut client, "Blocked malformed CONNECT target");
-        return;
+    // Validate CONNECT target has no control chars, userinfo@ smuggling, or restricted non-web ports.
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let port = connect_port.unwrap_or(443);
+        if target.contains('@')
+            || target.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || !matches!(port, 80 | 443 | 8080 | 8443)
+        {
+            record_block(&cfg, target, "Malformed or disallowed CONNECT target/port", "ASI05");
+            let _ = write_forbidden(&mut client, "Blocked CONNECT target/port");
+            return;
+        }
     }
 
     // For CONNECT tunnels, resolve & validate target IPs against SSRF rules before dialing (no TLS MITM).
     if method.eq_ignore_ascii_case("CONNECT") {
-        let upstream_addr = if target.contains(':') {
-            target.to_string()
-        } else {
-            format!("{}:443", target)
-        };
+        let upstream_addr = format!("{}:{}", host_only, connect_port.unwrap_or(443));
         let resolved: Vec<SocketAddr> = upstream_addr
             .to_socket_addrs()
             .map(|it| it.collect())
@@ -400,16 +464,25 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         return;
     }
 
-    // Plain HTTP forward with $removeparam tracking cleanup and Content-Length body relay.
-    let content_length: usize = headers
+    // Reject Transfer-Encoding: chunked and conflicting/duplicate Content-Length (request smuggling guard).
+    if headers.iter().any(|h| h.to_ascii_lowercase().starts_with("transfer-encoding:")) {
+        let _ = write_forbidden(&mut client, "Transfer-Encoding is not permitted through proxy");
+        return;
+    }
+    let cl_values: Vec<usize> = headers
         .iter()
-        .find_map(|h| {
+        .filter_map(|h| {
             let lower = h.to_ascii_lowercase();
             lower
                 .strip_prefix("content-length:")
                 .and_then(|v| v.trim().parse::<usize>().ok())
         })
-        .unwrap_or(0);
+        .collect();
+    if cl_values.len() > 1 && cl_values.windows(2).any(|w| w[0] != w[1]) {
+        let _ = write_forbidden(&mut client, "Conflicting Content-Length headers rejected");
+        return;
+    }
+    let content_length: usize = cl_values.first().copied().unwrap_or(0);
     if content_length > MAX_HTTP_BODY_BYTES {
         let _ = write_forbidden(&mut client, "Request body exceeds proxy limit");
         return;
@@ -418,6 +491,15 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     if content_length > 0 && reader.read_exact(&mut body).is_err() {
         let _ = write_forbidden(&mut client, "Incomplete HTTP request body");
         return;
+    }
+    // Scan plain HTTP request body for secret/token exfiltration when not in human mode.
+    if profile != "human" && !body.is_empty() {
+        let body_text = String::from_utf8_lossy(&body);
+        if !camel::scan_text(&body_text, &host_only).clean {
+            record_block(&cfg, target, "Secret/exfiltration payload blocked in HTTP request body", "ASI02");
+            let _ = write_forbidden(&mut client, "Blocked by Kestrel DLP Proxy");
+            return;
+        }
     }
 
     let cleaned_url = url_guard::clean_tracking_url(target);

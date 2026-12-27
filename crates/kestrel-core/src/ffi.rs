@@ -37,11 +37,23 @@ pub extern "C" fn kestrel_version_json() -> *mut c_char {
     )
 }
 
+fn ffi_guard_string<F>(f: F) -> *mut c_char
+where
+    F: FnOnce() -> String + std::panic::UnwindSafe,
+{
+    match std::panic::catch_unwind(f) {
+        Ok(s) => to_c_string(s),
+        Err(_) => to_c_string(json!({ "ok": false, "error": "internal_rust_panic" }).to_string()),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn kestrel_shield_init(rules_text: *const c_char, use_defaults: bool) -> *mut c_char {
     let rules = from_c_str(rules_text);
-    let summary = shield::init_shield(&rules, use_defaults);
-    to_c_string(serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into()))
+    ffi_guard_string(move || {
+        let summary = shield::init_shield(&rules, use_defaults);
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -151,11 +163,11 @@ pub extern "C" fn kestrel_proxy_stats() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn kestrel_camel_evaluate(request_json: *const c_char) -> *mut c_char {
     let raw = from_c_str(request_json);
-    let parsed: camel::CamelEvalRequest = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(e) => {
-            return to_c_string(
-                json!({
+    ffi_guard_string(move || {
+        let parsed: camel::CamelEvalRequest = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                return json!({
                     "allowed": false,
                     "requires_hitl": false,
                     "verdict": "deny",
@@ -163,12 +175,12 @@ pub extern "C" fn kestrel_camel_evaluate(request_json: *const c_char) -> *mut c_
                     "owasp_id": "ASI02",
                     "taint_detected": false
                 })
-                .to_string(),
-            );
-        }
-    };
-    let decision = camel::evaluate_action(&parsed);
-    to_c_string(serde_json::to_string(&decision).unwrap_or_else(|_| "{}".into()))
+                .to_string();
+            }
+        };
+        let decision = camel::evaluate_action(&parsed);
+        serde_json::to_string(&decision).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -271,8 +283,11 @@ pub extern "C" fn kestrel_importer_detect() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn kestrel_importer_run(browser_id: *const c_char) -> *mut c_char {
-    let res = importer::run_import(&from_c_str(browser_id));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let bid = from_c_str(browser_id);
+    ffi_guard_string(move || {
+        let res = importer::run_import(&bid);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -306,9 +321,13 @@ pub extern "C" fn kestrel_pool_run(
     max_workers: u32,
     profile: *const c_char,
 ) -> *mut c_char {
-    let urls: Vec<String> = serde_json::from_str(&from_c_str(urls_json)).unwrap_or_default();
-    let res = worker_pool::run_batch(urls, max_workers as usize, &from_c_str(profile));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let urls_raw = from_c_str(urls_json);
+    let prof = from_c_str(profile);
+    ffi_guard_string(move || {
+        let urls: Vec<String> = serde_json::from_str(&urls_raw).unwrap_or_default();
+        let res = worker_pool::run_batch(urls, max_workers as usize, &prof);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -316,10 +335,12 @@ pub extern "C" fn kestrel_vault_encrypt(
     plaintext_json: *const c_char,
     passphrase: *const c_char,
 ) -> *mut c_char {
-    match vault::encrypt_vault(&from_c_str(plaintext_json), &from_c_str(passphrase)) {
-        Ok(env) => to_c_string(serde_json::to_string(&env).unwrap_or_else(|_| "{}".into())),
-        Err(e) => to_c_string(json!({ "error": e }).to_string()),
-    }
+    let pt = from_c_str(plaintext_json);
+    let pass = from_c_str(passphrase);
+    ffi_guard_string(move || match vault::encrypt_vault(&pt, &pass) {
+        Ok(env) => serde_json::to_string(&env).unwrap_or_else(|_| "{}".into()),
+        Err(e) => json!({ "error": e }).to_string(),
+    })
 }
 
 #[no_mangle]
@@ -327,14 +348,18 @@ pub extern "C" fn kestrel_vault_decrypt(
     envelope_json: *const c_char,
     passphrase: *const c_char,
 ) -> *mut c_char {
-    let parsed: Result<vault::VaultEnvelope, _> = serde_json::from_str(&from_c_str(envelope_json));
-    match parsed {
-        Ok(env) => match vault::decrypt_vault(&env, &from_c_str(passphrase)) {
-            Ok(pt) => to_c_string(json!({ "ok": true, "plaintext": pt }).to_string()),
-            Err(e) => to_c_string(json!({ "ok": false, "error": e }).to_string()),
-        },
-        Err(e) => to_c_string(json!({ "ok": false, "error": e.to_string() }).to_string()),
-    }
+    let env_raw = from_c_str(envelope_json);
+    let pass = from_c_str(passphrase);
+    ffi_guard_string(move || {
+        let parsed: Result<vault::VaultEnvelope, _> = serde_json::from_str(&env_raw);
+        match parsed {
+            Ok(env) => match vault::decrypt_vault(&env, &pass) {
+                Ok(pt) => json!({ "ok": true, "plaintext": pt }).to_string(),
+                Err(e) => json!({ "ok": false, "error": e }).to_string(),
+            },
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    })
 }
 
 #[no_mangle]

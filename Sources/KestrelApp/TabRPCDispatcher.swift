@@ -5,25 +5,53 @@ import WebKit
 /// Keeps `TabWebView.swift` focused on WebKit lifecycle, navigation policy, and downloads.
 @MainActor
 extension TabWebViewHost {
+    private static func isTrustedInternalMessage(_ message: WKScriptMessage) -> Bool {
+        guard message.frameInfo.isMainFrame,
+              let url = message.frameInfo.request.url,
+              url.scheme?.lowercased() == "kestrel" else {
+            return false
+        }
+        let host = (url.host ?? "").lowercased()
+        return host == "start" || host == "webmcp-demo"
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any] else { return }
 
         if message.name == "kestrelWebMCP",
            let tool = body["tool"] as? [String: Any],
            let name = tool["name"] as? String {
-            let desc = tool["description"] as? String ?? ""
-            let origin = tool["origin"] as? String ?? ""
+            let desc = String((tool["description"] as? String ?? "").prefix(240))
+            // Derive origin authoritatively from WebKit securityOrigin instead of trusting page JSON.
+            let secOrigin = message.frameInfo.securityOrigin
+            let origin = "\(secOrigin.protocol)://\(secOrigin.host)" + (secOrigin.port > 0 ? ":\(secOrigin.port)" : "")
             if let idx = store?.tabs.firstIndex(where: { $0.id == tabID }) {
-                let entry = WebMCPTool(name: name, description: desc, origin: origin)
-                if !(store!.tabs[idx].webMCPTools.contains(where: { $0.name == name })) {
+                let entry = WebMCPTool(name: String(name.prefix(80)), description: desc, origin: origin)
+                if !(store!.tabs[idx].webMCPTools.contains(where: { $0.name == entry.name })) {
                     store?.tabs[idx].webMCPTools.append(entry)
-                    store?.recordEvent(actor: "webmcp", action: "register_tool", target: name, status: "ok", detail: "Same-origin tool on \(origin)", tokens: 0, owasp: "ASI04")
+                    store?.recordEvent(actor: "webmcp", action: "register_tool", target: entry.name, status: "ok", detail: "Same-origin tool on \(origin)", tokens: 0, owasp: "ASI04")
                 }
             }
             return
         }
 
         guard let type = body["type"] as? String else { return }
+
+        // Gate privileged native RPC handlers strictly to kestrel:// main frames (blocks website/iframe escalation).
+        let webPageAllowedTypes: Set<String> = ["consoleLog", "networkEvent", "devtoolsPickCoords", "devtoolsPickerCancelled", "zapRule"]
+        if !webPageAllowedTypes.contains(type) && !Self.isTrustedInternalMessage(message) {
+            store?.recordEvent(
+                actor: "security",
+                action: "rpc_blocked",
+                target: message.frameInfo.request.url?.absoluteString ?? "unknown",
+                status: "blocked",
+                detail: "Blocked privileged RPC '\(type)' from untrusted frame",
+                tokens: 0,
+                owasp: "ASI05"
+            )
+            return
+        }
+
         if type == "viewChanged",
            let nextURL = body["url"] as? String {
             let rawTitle = body["title"] as? String
@@ -101,11 +129,20 @@ extension TabWebViewHost {
                 }
             }
         case "zapRule":
-            if let rule = body["rule"] as? String {
+            guard message.frameInfo.isMainFrame,
+                  let rule = body["rule"] as? String,
+                  !rule.contains("\n"), !rule.contains("\r"), !rule.contains("\0") else { return }
+            let frameHost = message.frameInfo.securityOrigin.host.lowercased()
+            let ruleHost = rule.split(separator: "#", maxSplits: 1).first.map { String($0).lowercased() } ?? ""
+            if Self.isTrustedInternalMessage(message) || (!frameHost.isEmpty && ruleHost == frameHost) {
                 _ = KestrelCoreBridge.filtersAppendCustom(rule)
                 store?.recordEvent(actor: "zapper", action: "save_rule", target: rule, status: "ok", detail: "Persisted cosmetic rule to filters/custom.txt", tokens: 0, owasp: nil)
             }
         case "setPolicy":
+            if store?.mdm.disableAgentMode == true {
+                sendFeedback(id: "agent-feedback", message: "Agent mode is disabled by MDM policy.", kind: "err")
+                return
+            }
             if let p = body["policy"] as? String, let policy = AgentPolicy(rawValue: p) {
                 store?.setActivePolicy(policy)
                 hydrateInternalDashboard()
@@ -124,12 +161,16 @@ extension TabWebViewHost {
             let kind = dec.verdict == "allow" ? "ok" : (dec.requires_hitl ? "warn" : "err")
             sendFeedback(id: "camel-test-result", message: "\(dec.owasp_id.map { "[\($0)] " } ?? "")\(dec.reason)", kind: kind)
         case "runPool":
+            if store?.mdm.disableAgentMode == true {
+                sendFeedback(id: "pool-result", message: "Agent mode is disabled by MDM policy.", kind: "err")
+                return
+            }
             let rawURLs = (body["urls"] as? String ?? "")
                 .split(whereSeparator: { $0.isNewline || $0 == "," })
                 .map { String($0).trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             sendFeedback(id: "pool-result", message: "Running \(rawURLs.count) zero-paint workers (with visual fallback)…", kind: "warn")
-            actionHandler?.requestRunBatch(urls: rawURLs, profile: store?.activeSpace.policy.rawValue ?? "agent_readonly") { [weak self] obj in
+            actionHandler?.requestRunBatch(urls: rawURLs, profile: store?.activeSpace.policy.rawValue ?? "readonly") { [weak self] obj in
                 let ok = obj["zero_paint_ok"] ?? 0
                 let fb = obj["visual_fallbacks"] ?? 0
                 let prom = obj["visual_promoted_count"] ?? 0
@@ -151,6 +192,10 @@ extension TabWebViewHost {
                 hydrateInternalDashboard()
             }
         case "triageAI":
+            if store?.mdm.disableAgentMode == true {
+                sendFeedback(id: "ai-feedback", message: "Agent mode is disabled by MDM policy.", kind: "err")
+                return
+            }
             let prompt = (body["prompt"] as? String) ?? "status"
             let tier = KestrelAI.preferredTier()
             KestrelAI.runPrompt(tier: tier, prompt: prompt) { [weak self] msg in

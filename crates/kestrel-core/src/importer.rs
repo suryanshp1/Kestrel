@@ -1,7 +1,23 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+const MAX_IMPORT_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn is_safe_imported_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn read_bounded_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_IMPORT_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedBrowser {
@@ -193,7 +209,7 @@ pub fn run_import(browser_id: &str) -> ImportResult {
 }
 
 fn parse_chromium_bookmarks(path: &Path) -> Vec<ImportedBookmark> {
-    let Ok(data) = fs::read_to_string(path) else {
+    let Some(data) = read_bounded_file(path) else {
         return Vec::new();
     };
     let Ok(root) = serde_json::from_str::<Value>(&data) else {
@@ -214,7 +230,7 @@ fn walk_chromium_node(node: &Value, folder: &str, out: &mut Vec<ImportedBookmark
     }
     let kind = node.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "url" {
-        if let Some(url) = node.get("url").and_then(Value::as_str) {
+        if let Some(url) = node.get("url").and_then(Value::as_str).filter(|u| is_safe_imported_url(u)) {
             let title = node
                 .get("name")
                 .and_then(Value::as_str)
@@ -239,7 +255,7 @@ fn walk_chromium_node(node: &Value, folder: &str, out: &mut Vec<ImportedBookmark
 }
 
 fn parse_arc_sidebar(path: &Path) -> (Vec<String>, Vec<ImportedBookmark>) {
-    let Ok(data) = fs::read_to_string(path) else {
+    let Some(data) = read_bounded_file(path) else {
         return (vec![], vec![]);
     };
     let Ok(root) = serde_json::from_str::<Value>(&data) else {
@@ -266,6 +282,7 @@ fn parse_arc_sidebar(path: &Path) -> (Vec<String>, Vec<ImportedBookmark>) {
                     if let Some(url) = item
                         .pointer("/data/tab/savedURL")
                         .and_then(Value::as_str)
+                        .filter(|u| is_safe_imported_url(u))
                     {
                         let title = item
                             .get("title")
@@ -290,6 +307,12 @@ fn parse_arc_sidebar(path: &Path) -> (Vec<String>, Vec<ImportedBookmark>) {
 }
 
 fn parse_safari_plist(path: &Path) -> Vec<ImportedBookmark> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Vec::new();
+    }
     let Ok(val) = plist::Value::from_file(path) else {
         return Vec::new();
     };
@@ -303,7 +326,7 @@ fn walk_safari_plist(val: &plist::Value, folder: &str, out: &mut Vec<ImportedBoo
         return;
     }
     if let Some(dict) = val.as_dictionary() {
-        if let Some(url) = dict.get("URLString").and_then(|v| v.as_string()) {
+        if let Some(url) = dict.get("URLString").and_then(|v| v.as_string()).filter(|u| is_safe_imported_url(u)) {
             let title = dict
                 .get("URIDictionary")
                 .and_then(|u| u.as_dictionary())
@@ -353,8 +376,13 @@ where
         uuid::Uuid::new_v4().simple()
     ));
     fs::create_dir_all(&dir).ok()?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let _guard = TempDirGuard(dir.clone());
 
+    let meta = fs::symlink_metadata(sqlite_path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
     let db_name = sqlite_path.file_name()?.to_string_lossy().into_owned();
     let dest = dir.join(&db_name);
     fs::copy(sqlite_path, &dest).ok()?;
@@ -364,7 +392,7 @@ where
         let mut side_src = sqlite_path.as_os_str().to_os_string();
         side_src.push(suffix);
         let side_path = PathBuf::from(side_src);
-        if side_path.exists() {
+        if fs::symlink_metadata(&side_path).map(|m| m.file_type().is_file()).unwrap_or(false) {
             let side_dest = dir.join(format!("{}{}", db_name, suffix));
             let _ = fs::copy(&side_path, &side_dest);
         }

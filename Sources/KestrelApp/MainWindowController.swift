@@ -852,7 +852,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     func selectTabAtIndex(_ idx: Int) { store.selectTabAtIndex(idx) }
     func requestPeek(url: URL) {
         let space = store.activeSpace
-        let ctrl = PeekOverlayController(url: url, dataStore: store.dataStore(for: space), ruleLists: store.compiledRuleLists)
+        let activeLockdown = store.activeTab?.isLockdown ?? false
+        let ctrl = PeekOverlayController(url: url, dataStore: store.dataStore(for: space), ruleLists: store.compiledRuleLists, isLockdown: activeLockdown)
         ctrl.onOpenInTab = { [weak self] u in self?.store.openTab(urlString: u) }
         ctrl.onOpenInSplit = { [weak self] u in
             guard let self else { return }

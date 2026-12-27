@@ -47,38 +47,35 @@ pub fn run_bidi_server(port: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let h = if lower.starts_with('[') {
+        lower.split(']').next().map(|s| format!("{}]", s)).unwrap_or_default()
+    } else {
+        lower.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
 fn is_allowed_origin(origin: Option<&str>) -> bool {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return true; // Non-browser local CLI/SDK client
     };
-    let lower = raw.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
-        // Reject `null`, `file://`, `https://`, and arbitrary schemes from browser contexts.
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority.split(']').next().map(|h| format!("{}]", h)).unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or("").to_string()
-    };
-    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
-}
-
-fn extract_query_token(request_line: &str) -> Option<String> {
-    let target = request_line.split_whitespace().nth(1)?;
-    let query = target.split_once('?')?.1;
-    for pair in query.split('&') {
-        if let Some(val) = pair.strip_prefix("token=") {
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
+    // Reject all browser origins unless explicitly allowlisted via KESTREL_BIDI_ALLOWED_ORIGINS.
+    let allowlist = std::env::var("KESTREL_BIDI_ALLOWED_ORIGINS").unwrap_or_default();
+    allowlist
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| entry.eq_ignore_ascii_case(raw))
 }
 
 fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -86,22 +83,22 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
     let Some(head) = util::parse_http_request_head(&mut reader, 64) else {
         return;
     };
-    let request_line = head.raw_request_line.clone();
     let ws_key = head.header("sec-websocket-key").map(String::from);
     let origin = head.header("origin").map(String::from);
+    let host = head.header("host");
     let header_token = head.header("authorization").and_then(|val| {
         val.strip_prefix("Bearer ")
             .or_else(|| val.strip_prefix("bearer "))
             .map(|b| b.trim().to_string())
     });
 
-    if !is_allowed_origin(origin.as_deref()) {
+    if !is_loopback_host(host) || !is_allowed_origin(origin.as_deref()) {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
 
-    let query_token = extract_query_token(&request_line);
-    let presented_token = header_token.as_deref().or(query_token.as_deref()).unwrap_or("");
+    // Header-only bearer authentication (no query-string token leakage).
+    let presented_token = header_token.as_deref().unwrap_or("");
     let pre_authed = !presented_token.is_empty()
         && util::constant_time_eq(presented_token.as_bytes(), expected_token.as_bytes());
 
@@ -121,7 +118,7 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
         let _ = stream.flush();
 
         loop {
-            match ws::read_frame(&mut reader, 1024 * 1024) {
+            match ws::read_server_frame(&mut reader, 1024 * 1024) {
                 Ok(ws::WsMessage::Text(txt)) => {
                     if txt.trim().is_empty() {
                         continue;
@@ -139,8 +136,7 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
             }
         }
     } else {
-        // Plain newline-delimited JSON-RPC fallback over loopback only (still token-gated).
-        let _ = writeln!(stream, "{}", process_bidi_json(&request_line, expected_token, header_token.as_deref() == Some(expected_token)));
+        let _ = stream.write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 }
 
@@ -150,7 +146,8 @@ fn process_bidi_json(raw: &str, expected_token: &str, header_authed: bool) -> St
     };
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let tok = msg.get("token").and_then(Value::as_str).unwrap_or("");
-    if !header_authed && tok != expected_token {
+    let tok_ok = !tok.is_empty() && util::constant_time_eq(tok.as_bytes(), expected_token.as_bytes());
+    if !header_authed && !tok_ok {
         return json!({
             "type": "error",
             "id": id,
@@ -199,17 +196,13 @@ mod tests {
         assert!(!is_allowed_origin(Some("null")));
         assert!(!is_allowed_origin(Some("http://localhost.evil.com")));
         assert!(!is_allowed_origin(Some("http://127.0.0.1.evil.com:8080")));
+        assert!(!is_allowed_origin(Some("http://127.0.0.1:8080")));
+        assert!(!is_allowed_origin(Some("http://localhost:3000")));
         assert!(is_allowed_origin(None));
-        assert!(is_allowed_origin(Some("http://127.0.0.1:8080")));
-        assert!(is_allowed_origin(Some("http://localhost:3000")));
-        assert!(is_allowed_origin(Some("http://[::1]:9222")));
-    }
-
-    #[test]
-    fn extracts_query_token() {
-        assert_eq!(extract_query_token("GET /session?token=abc123 HTTP/1.1").as_deref(), Some("abc123"));
-        assert_eq!(extract_query_token("GET /session?foo=1&token=xyz HTTP/1.1").as_deref(), Some("xyz"));
-        assert_eq!(extract_query_token("GET /session HTTP/1.1"), None);
+        assert!(is_loopback_host(Some("127.0.0.1:9222")));
+        assert!(is_loopback_host(Some("localhost:9222")));
+        assert!(is_loopback_host(Some("[::1]:9222")));
+        assert!(!is_loopback_host(Some("evil.example:9222")));
     }
 
     #[test]

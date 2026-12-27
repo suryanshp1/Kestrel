@@ -121,6 +121,13 @@ pub fn append_custom_rule(rule: &str) -> Result<shield::ShieldInitSummary, Strin
     if trimmed.is_empty() {
         return Err("Rule cannot be empty".into());
     }
+    if trimmed.len() > 512 || trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("Invalid filter rule (length or control character violation)".into());
+    }
+    // Block arbitrary scriptlet injections from untrusted sources.
+    if trimmed.contains("##+js(") || trimmed.contains("#@#+js(") {
+        return Err("Scriptlet rules (+js) are not permitted via append_custom_rule".into());
+    }
     let path = filters_dir().join("custom.txt");
     let mut existing = fs::read_to_string(&path).unwrap_or_default();
     if !existing.lines().any(|l| l.trim() == trimmed) {
@@ -148,16 +155,21 @@ pub fn update_filter_lists() -> FilterUpdateSummary {
             continue;
         }
         let dest = dir.join(filename);
-        let tmp = dir.join(format!("{}.tmp", filename));
+        let tmp = dir.join(format!("{}.{}.tmp", filename, uuid::Uuid::new_v4().simple()));
         let status = Command::new("/usr/bin/curl")
             .args([
                 "-fsSL",
+                "--proto",
+                "=https",
                 "--max-time",
                 "20",
+                "--max-filesize",
+                "15728640",
                 "--retry",
                 "1",
                 "-o",
                 &tmp.to_string_lossy(),
+                "--",
                 url,
             ])
             .status();
