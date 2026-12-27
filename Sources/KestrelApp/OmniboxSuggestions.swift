@@ -36,11 +36,11 @@ struct OmniboxSuggestion: Identifiable, Equatable, Sendable {
 }
 
 enum OmniboxSuggestionRanker {
-    nonisolated static func defaultSearchURL(for query: String) -> String {
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&=+?/#")
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
-        return "https://duckduckgo.com/?q=\(encoded)"
+    nonisolated static func defaultSearchURL(
+        for query: String,
+        searchEngine: SearchEngineConfig = SearchEngineConfig()
+    ) -> String {
+        searchEngine.searchURL(for: query)
     }
 
     nonisolated private static func dedupKey(_ raw: String) -> String {
@@ -58,7 +58,8 @@ enum OmniboxSuggestionRanker {
         bookmarks: [BookmarkItem],
         history: [HistoryEntry],
         maxTotal: Int = 8,
-        now: Date = Date()
+        now: Date = Date(),
+        searchEngine: SearchEngineConfig = SearchEngineConfig()
     ) -> [OmniboxSuggestion] {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, maxTotal > 0 else { return [] }
@@ -145,12 +146,12 @@ enum OmniboxSuggestionRanker {
 
         // 4. Default Search Query
         if reserveSearchSlot {
-            let searchURL = defaultSearchURL(for: query)
+            let searchURL = defaultSearchURL(for: query, searchEngine: searchEngine)
             results.append(OmniboxSuggestion(
                 id: "search:\(q)",
                 kind: .search,
                 title: query,
-                subtitle: "Search DuckDuckGo",
+                subtitle: "Search \(searchEngine.activeDisplayName)",
                 url: searchURL,
                 targetTabID: nil,
                 host: nil

@@ -1397,7 +1397,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             activeTabID: store.activeTabID,
             bookmarks: store.bookmarksStore.items,
             history: store.isPrivate ? [] : store.historyStore.items,
-            maxTotal: 8
+            maxTotal: 8,
+            searchEngine: store.searchEngine
         )
         suggestionsController.update(suggestions: ranked, anchorView: omnibox)
     }

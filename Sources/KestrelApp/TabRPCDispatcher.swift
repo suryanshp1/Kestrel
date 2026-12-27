@@ -96,6 +96,24 @@ extension TabWebViewHost {
                 store?.setHibernationMinutes(mins)
                 sendFeedback(id: "omni-feedback", message: "Auto-hibernation set to \(mins) minutes.", kind: "ok")
             }
+        case "setSearchEngine":
+            guard let store, !store.isPrivate else {
+                sendFeedback(id: "search-engine-feedback", message: "Switch to a normal window to change the search engine.", kind: "warn")
+                return
+            }
+            guard let presetRaw = body["preset"] as? String,
+                  let preset = SearchEnginePreset(rawValue: presetRaw) else {
+                sendFeedback(id: "search-engine-feedback", message: "Choose a valid search engine preset.", kind: "err")
+                return
+            }
+            let customTemplate = (body["customTemplate"] as? String) ?? ""
+            let nextConfig = SearchEngineConfig(preset: preset, customTemplate: customTemplate)
+            guard store.setSearchEngine(nextConfig) else {
+                sendFeedback(id: "search-engine-feedback", message: "Custom template must use https://, have a valid host, contain no userinfo@, and include %s in the path or query.", kind: "err")
+                return
+            }
+            pushSearchEngineToInternalPage()
+            sendFeedback(id: "search-engine-feedback", message: "Search engine set to \(store.searchEngine.activeDisplayName).", kind: "ok")
         case "isDefaultBrowser":
             pushDefaultBrowserToInternalPage()
         case "setDefaultBrowser":

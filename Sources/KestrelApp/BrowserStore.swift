@@ -48,6 +48,7 @@ final class BrowserStore {
     private var siteZoomOrder: [String] = []
     private(set) var sitePermissions: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
     private var sitePermissionOrder: [String] = []
+    private(set) var searchEngine: SearchEngineConfig = SearchEngineConfig()
     var importedBookmarks: [ImportBookmarkDTO] = []
     var hibernationMinutes: Int
     var hasCompletedOnboarding: Bool
@@ -112,6 +113,7 @@ final class BrowserStore {
         let themeAppearance: String?
         let siteZoomLevels: [String: Double]?
         let sitePermissions: [String: [String: String]]?
+        let searchEngine: SearchEngineConfig?
     }
     private static var stateURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -199,6 +201,9 @@ final class BrowserStore {
                 let sanitized = Self.sanitizeSitePermissions(savedPerms)
                 self.sitePermissions = sanitized
                 self.sitePermissionOrder = sanitized.keys.sorted()
+            }
+            if let savedEngine = saved.searchEngine {
+                self.searchEngine = savedEngine.sanitized()
             }
             self.hibernationMinutes = max(1, saved.hibernationMinutes)
             self.hasCompletedOnboarding = saved.hasCompletedOnboarding ?? false
@@ -374,7 +379,8 @@ final class BrowserStore {
             themeAccentHex: themeAccentHex,
             themeAppearance: themeAppearance.rawValue,
             siteZoomLevels: siteZoomLevels.isEmpty ? nil : siteZoomLevels,
-            sitePermissions: encodedPerms.isEmpty ? nil : encodedPerms
+            sitePermissions: encodedPerms.isEmpty ? nil : encodedPerms,
+            searchEngine: searchEngine
         )
         let targetURL = Self.stateURL
         let encodedData = try? Self.stateEncoder.encode(persisted)
@@ -399,6 +405,31 @@ final class BrowserStore {
     func setHibernationMinutes(_ minutes: Int) {
         hibernationMinutes = max(1, min(240, minutes))
         scheduleSave()
+    }
+
+    @discardableResult
+    func setSearchEngine(_ config: SearchEngineConfig) -> Bool {
+        if config.preset == .custom {
+            guard let valid = SearchEngineConfig.validateCustomTemplate(config.customTemplate) else {
+                return false
+            }
+            searchEngine = SearchEngineConfig(preset: .custom, customTemplate: valid)
+        } else {
+            let validCustom = SearchEngineConfig.validateCustomTemplate(config.customTemplate) ?? ""
+            searchEngine = SearchEngineConfig(preset: config.preset, customTemplate: validCustom)
+        }
+        scheduleSave()
+        recordEvent(
+            actor: "user",
+            action: "search_engine_change",
+            target: searchEngine.activeDisplayName,
+            status: "ok",
+            detail: "Default search engine set to \(searchEngine.activeDisplayName)",
+            tokens: 0,
+            owasp: nil
+        )
+        markDirty(.data)
+        return true
     }
 
     nonisolated static func clampedZoom(_ value: Double) -> Double {

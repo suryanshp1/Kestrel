@@ -321,6 +321,29 @@
         </form>
 
         <div class="k-section-head">
+          <h2>Search engine</h2>
+          <p class="k-note">Used when you type plain search terms in the address bar. Defaults to DuckDuckGo with zero search telemetry.</p>
+        </div>
+        <div class="k-theme-card" id="search-engine-card">
+          <div class="k-theme-row">
+            <label for="search-engine-select" class="k-theme-label">Default engine</label>
+            <select id="search-engine-select" class="k-select" aria-label="Default search engine">
+              <option value="duckduckgo">DuckDuckGo</option>
+              <option value="brave">Brave Search</option>
+              <option value="kagi">Kagi</option>
+              <option value="startpage">Startpage</option>
+              <option value="google">Google</option>
+              <option value="custom">Custom (HTTPS)</option>
+            </select>
+          </div>
+          <form class="k-form-row" id="search-engine-custom-form" hidden style="margin-top:0">
+            <input id="search-engine-custom-template" class="k-input k-input-grow k-mono" type="url" placeholder="https://example.com/search?q=%s" aria-label="Custom HTTPS search template">
+            <button type="submit" class="k-btn k-btn-primary" id="btn-save-search-engine">Save</button>
+          </form>
+        </div>
+        <div id="search-engine-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-section-head">
           <h2>Default browser</h2>
           <p class="k-note">Open web links from other apps in Kestrel. macOS will ask you to confirm.</p>
         </div>

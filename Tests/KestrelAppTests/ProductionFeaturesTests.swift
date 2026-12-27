@@ -1081,4 +1081,140 @@ struct ProductionFeaturesTests {
         #expect(!AppDelegate.matchesBundleURL(otherURL, bundleURL: appURL))
         #expect(!AppDelegate.matchesBundleURL(nil, bundleURL: appURL))
     }
+
+    @Test func searchEnginePresetsResolveQueriesWithEncoding() {
+        let def = SearchEngineConfig()
+        #expect(def.preset == .duckduckgo)
+        #expect(def.activeDisplayName == "DuckDuckGo")
+
+        let cases: [(SearchEnginePreset, String, String)] = [
+            (.duckduckgo, "DuckDuckGo", "https://duckduckgo.com/?q=a%26b%2Bc%20d%3De%3Ff%23g%2Fh"),
+            (.brave, "Brave Search", "https://search.brave.com/search?q=a%26b%2Bc%20d%3De%3Ff%23g%2Fh"),
+            (.kagi, "Kagi", "https://kagi.com/search?q=a%26b%2Bc%20d%3De%3Ff%23g%2Fh"),
+            (.startpage, "Startpage", "https://www.startpage.com/sp/search?query=a%26b%2Bc%20d%3De%3Ff%23g%2Fh"),
+            (.google, "Google", "https://www.google.com/search?q=a%26b%2Bc%20d%3De%3Ff%23g%2Fh"),
+        ]
+        for (preset, name, expected) in cases {
+            let cfg = SearchEngineConfig(preset: preset)
+            #expect(cfg.activeDisplayName == name)
+            #expect(cfg.resolve(input: "a&b+c d=e?f#g/h") == expected)
+        }
+
+        let custom = SearchEngineConfig(preset: .custom, customTemplate: "https://search.example.org/find?q=%s&safe=1")
+        #expect(custom.activeDisplayName == "Custom")
+        #expect(custom.resolve(input: "a&b+c") == "https://search.example.org/find?q=a%26b%2Bc&safe=1")
+
+        let customPath = SearchEngineConfig(preset: .custom, customTemplate: "https://search.example.org/q/%s")
+        #expect(customPath.resolve(input: "hello world") == "https://search.example.org/q/hello%20world")
+    }
+
+    @Test func searchEngineCustomTemplateValidationAndFallback() {
+        #expect(SearchEngineConfig.validateCustomTemplate("https://search.example.org/?q=%s") == "https://search.example.org/?q=%s")
+        #expect(SearchEngineConfig.validateCustomTemplate("https://search.example.org/search/%s?a=@user") == "https://search.example.org/search/%s?a=@user")
+        #expect(SearchEngineConfig.validateCustomTemplate("  HTTPS://search.example.org/?q=%s  ") == "https://search.example.org/?q=%s")
+        #expect(SearchEngineConfig.validateCustomTemplate("https://search.example.org/?q=%s&alt=%s") == "https://search.example.org/?q=%s&alt=%s")
+
+        let rejected = [
+            "",
+            "   ",
+            "http://example.com/?q=%s",
+            "javascript:alert(%s)",
+            "data:text/html,%s",
+            "file:///%s",
+            "https://example.com/search",
+            "https:///?q=%s",
+            "https://user:pass@example.com/?q=%s",
+            "https://google.com@evil.com/?q=%s",
+            "https://@example.com/?q=%s",
+            "https://%s.example.com/search",
+            "https://example.com/?q=%s\n",
+            "https://example.com/?q=%s\r",
+            "https://example.com/?q=%s\0",
+            "https://example.com/search?q= %s",
+            "ftp://example.com/?q=%s",
+        ]
+        for raw in rejected {
+            #expect(SearchEngineConfig.validateCustomTemplate(raw) == nil)
+        }
+
+        // Invalid custom template falls back safely to DuckDuckGo.
+        let bad = SearchEngineConfig(preset: .custom, customTemplate: "http://evil.example/?q=%s")
+        #expect(bad.activeDisplayName == "DuckDuckGo")
+        #expect(bad.resolve(input: "swift concurrency") == "https://duckduckgo.com/?q=swift%20concurrency")
+    }
+
+    @Test func searchEnginePassthroughForURLsAndExplicitSchemes() {
+        let cfg = SearchEngineConfig(preset: .kagi)
+        let passthroughInputs = [
+            "github.com",
+            "sub.example.org/path?x=1",
+            "kestrel://start",
+            "kestrel://start#profiles",
+            "about:blank",
+            "http://example.com",
+            "https://example.com/docs",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+            "vbscript:msgbox(1)",
+            "  https://EXAMPLE.COM/test  ",
+            "query\nwith\nctrl",
+        ]
+        for raw in passthroughInputs {
+            let expected = raw.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+                ? raw
+                : raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(cfg.resolve(input: raw) == expected)
+        }
+
+        // Contains dot AND space -> treated as search query, not URL host.
+        #expect(cfg.resolve(input: "swift 6.2 concurrency") == "https://kagi.com/search?q=swift%206.2%20concurrency")
+    }
+
+    @MainActor
+    @Test func searchEngineStoreValidationOmniboxAndPrivateNonPersistence() throws {
+        let stateURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kestrel/state.json")
+        let existedBefore = FileManager.default.fileExists(atPath: stateURL.path)
+        let bytesBefore = existedBefore ? (try? Data(contentsOf: stateURL)) : nil
+
+        let store = BrowserStore(isPrivate: true)
+        #expect(store.searchEngine == SearchEngineConfig())
+
+        // Reject invalid custom template without mutating.
+        #expect(!store.setSearchEngine(SearchEngineConfig(preset: .custom, customTemplate: "javascript:alert(%s)")))
+        #expect(store.searchEngine.preset == .duckduckgo)
+
+        // Valid preset update (in-memory only in Private mode).
+        #expect(store.setSearchEngine(SearchEngineConfig(preset: .brave)))
+        #expect(store.searchEngine.preset == .brave)
+
+        // Omnibox ranker reflects active search engine name & URL.
+        let ranked = OmniboxSuggestionRanker.build(
+            query: "rust",
+            tabs: [],
+            activeTabID: nil,
+            bookmarks: [],
+            history: [],
+            maxTotal: 8,
+            searchEngine: store.searchEngine
+        )
+        #expect(ranked.count == 1)
+        #expect(ranked[0].subtitle == "Search Brave Search")
+        #expect(ranked[0].url == "https://search.brave.com/search?q=rust")
+
+        // Private mode MUST NOT persist to disk.
+        store.scheduleSave()
+        store.saveState(sync: true)
+        #expect(FileManager.default.fileExists(atPath: stateURL.path) == existedBefore)
+        if existedBefore {
+            #expect((try? Data(contentsOf: stateURL)) == bytesBefore)
+        }
+
+        // Codable round-trip.
+        let custom = SearchEngineConfig(preset: .custom, customTemplate: "https://kagi.com/search?q=%s")
+        let encoded = try JSONEncoder().encode(custom)
+        let decoded = try JSONDecoder().decode(SearchEngineConfig.self, from: encoded)
+        #expect(decoded == custom)
+    }
 }

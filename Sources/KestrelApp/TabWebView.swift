@@ -532,10 +532,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func load(urlString: String) {
         lastFailedURL = nil
-        let validation = KestrelCoreBridge.validateURL(urlString, profile: "human")
+        let resolved = store?.searchEngine.resolve(input: urlString) ?? SearchEngineConfig().resolve(input: urlString)
+        let validation = KestrelCoreBridge.validateURL(resolved, profile: "human")
         guard validation.allowed, let norm = validation.normalized_url else {
-            store?.recordEvent(actor: "url_guard", action: "block_nav", target: urlString, status: "blocked", detail: validation.reason ?? "Unsafe URL", tokens: 0, owasp: validation.owasp_id)
-            renderErrorPage(title: "Navigation blocked", detail: validation.reason ?? "Unsafe URL scheme or authority component.", failedURL: urlString)
+            store?.recordEvent(actor: "url_guard", action: "block_nav", target: resolved, status: "blocked", detail: validation.reason ?? "Unsafe URL", tokens: 0, owasp: validation.owasp_id)
+            renderErrorPage(title: "Navigation blocked", detail: validation.reason ?? "Unsafe URL scheme or authority component.", failedURL: resolved)
             return
         }
         let cleaned = KestrelCoreBridge.cleanTracking(norm)
@@ -655,6 +656,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             payload["activeSpace"] = activeSpaceName
             payload["isPrivate"] = self.store?.isPrivate ?? false
             payload["isDefaultBrowser"] = AppDelegate.isDefaultBrowser()
+            if let engine = self.store?.searchEngine {
+                payload["searchEngine"] = engine.toPayloadDictionary()
+            }
             payload["policy"] = activePolicyRaw
             payload["activeAgents"] = self.actionHandler?.activeAgentCount() ?? 0
             payload["spaces"] = spacesPayload
@@ -744,6 +748,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard webView.url?.absoluteString.hasPrefix("kestrel://") == true else { return }
         let flag = AppDelegate.isDefaultBrowser() ? "true" : "false"
         webView.evaluateJavaScript("window.__kestrelUpdateDefaultBrowser && window.__kestrelUpdateDefaultBrowser(\(flag));")
+    }
+
+    func pushSearchEngineToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let store else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: store.searchEngine.toPayloadDictionary()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateSearchEngine && window.__kestrelUpdateSearchEngine(\(json));")
     }
 
     func pushHistoryToInternalPage() {

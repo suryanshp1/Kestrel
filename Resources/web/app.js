@@ -21,6 +21,19 @@
     view: 'home',
     isPrivate: false,
     isDefaultBrowser: false,
+    searchEngine: {
+      preset: 'duckduckgo',
+      customTemplate: '',
+      displayName: 'DuckDuckGo',
+      presets: [
+        { id: 'duckduckgo', name: 'DuckDuckGo', template: 'https://duckduckgo.com/?q=%s' },
+        { id: 'brave', name: 'Brave Search', template: 'https://search.brave.com/search?q=%s' },
+        { id: 'kagi', name: 'Kagi', template: 'https://kagi.com/search?q=%s' },
+        { id: 'startpage', name: 'Startpage', template: 'https://www.startpage.com/sp/search?query=%s' },
+        { id: 'google', name: 'Google', template: 'https://www.google.com/search?q=%s' },
+        { id: 'custom', name: 'Custom', template: '' }
+      ]
+    },
     policy: 'readonly',
     activeSpace: 'Personal',
     activeAgents: 0,
@@ -192,6 +205,9 @@
     if (incoming.activeSpace) state.activeSpace = incoming.activeSpace;
     if (typeof incoming.isPrivate === 'boolean') state.isPrivate = incoming.isPrivate;
     if (typeof incoming.isDefaultBrowser === 'boolean') state.isDefaultBrowser = incoming.isDefaultBrowser;
+    if (incoming.searchEngine && typeof incoming.searchEngine === 'object') {
+      state.searchEngine = { ...state.searchEngine, ...incoming.searchEngine };
+    }
     if (incoming.policy) {
       state.policy = incoming.policy;
       const sel = document.getElementById('policy-select');
@@ -242,6 +258,12 @@
     if (typeof isDefault !== 'boolean') return;
     state.isDefaultBrowser = isDefault;
     renderDefaultBrowser();
+  };
+
+  window.__kestrelUpdateSearchEngine = (incoming) => {
+    if (!incoming || typeof incoming !== 'object') return;
+    state.searchEngine = { ...state.searchEngine, ...incoming };
+    renderSearchEngine();
   };
 
   window.__kestrelUpdateDownloads = (incomingDownloads) => {
@@ -778,6 +800,30 @@
     }
   }
 
+  function renderSearchEngine() {
+    const sel = document.getElementById('search-engine-select');
+    const customForm = document.getElementById('search-engine-custom-form');
+    const customInput = document.getElementById('search-engine-custom-template');
+    const saveBtn = document.getElementById('btn-save-search-engine');
+    if (!sel || !customForm || !customInput) return;
+
+    const se = state.searchEngine || {};
+    const preset = String(se.preset || 'duckduckgo');
+    const presets = Array.isArray(se.presets) ? se.presets : [];
+    if (presets.length && sel.options.length !== presets.length) {
+      sel.innerHTML = '';
+      for (const p of presets) {
+        sel.appendChild(el('option', { value: p.id, textContent: p.name }));
+      }
+    }
+    sel.value = preset;
+    sel.disabled = Boolean(state.isPrivate);
+    customInput.value = String(se.customTemplate || '');
+    customInput.disabled = Boolean(state.isPrivate);
+    if (saveBtn) saveBtn.disabled = Boolean(state.isPrivate);
+    customForm.hidden = preset !== 'custom';
+  }
+
   function renderDefaultBrowser() {
     const statusEl = document.getElementById('default-browser-status');
     const btn = document.getElementById('btn-set-default-browser');
@@ -1165,6 +1211,7 @@
     renderNTP();
     renderFacts();
     renderTheme();
+    renderSearchEngine();
     renderDefaultBrowser();
     renderBookmarks();
     renderHistory();
@@ -1370,6 +1417,52 @@
   document.getElementById('hib-minutes')?.addEventListener('change', (ev) => {
     const mins = Math.max(1, Number(ev.target.value || 15));
     postNative('setHibernationMinutes', { minutes: mins });
+  });
+
+  document.getElementById('search-engine-select')?.addEventListener('change', (ev) => {
+    const preset = String(ev.target.value || 'duckduckgo');
+    const customForm = document.getElementById('search-engine-custom-form');
+    const customInput = document.getElementById('search-engine-custom-template');
+    if (state.isPrivate) {
+      renderSearchEngine();
+      window.__kestrelFeedback('search-engine-feedback', 'Switch to a normal window to change the search engine.', 'warn');
+      return;
+    }
+    if (preset === 'custom') {
+      if (customForm) customForm.hidden = false;
+      customInput?.focus();
+      return;
+    }
+    if (customForm) customForm.hidden = true;
+    const customTemplate = String(customInput?.value || '');
+    if (hasNativeBridge) {
+      postNative('setSearchEngine', { preset, customTemplate });
+    } else {
+      state.searchEngine = { ...state.searchEngine, preset };
+      renderSearchEngine();
+      window.__kestrelFeedback('search-engine-feedback', 'Preview: search engine set to ' + preset + '.', 'ok');
+    }
+  });
+
+  document.getElementById('search-engine-custom-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (state.isPrivate) {
+      window.__kestrelFeedback('search-engine-feedback', 'Switch to a normal window to change the search engine.', 'warn');
+      return;
+    }
+    const customTemplate = String(document.getElementById('search-engine-custom-template')?.value || '').trim();
+    if (hasNativeBridge) {
+      postNative('setSearchEngine', { preset: 'custom', customTemplate });
+    } else {
+      const ok = /^https:\/\/[^/@\s]+(?:\/|\?|#).*%s/i.test(customTemplate);
+      if (!ok) {
+        window.__kestrelFeedback('search-engine-feedback', 'Custom template must use https://, have a valid host, contain no userinfo@, and include %s in the path or query.', 'err');
+        return;
+      }
+      state.searchEngine = { ...state.searchEngine, preset: 'custom', customTemplate, displayName: 'Custom' };
+      renderSearchEngine();
+      window.__kestrelFeedback('search-engine-feedback', 'Preview: custom search engine saved.', 'ok');
+    }
   });
 
   document.getElementById('btn-set-default-browser')?.addEventListener('click', () => {
