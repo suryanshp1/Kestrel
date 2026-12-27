@@ -1185,6 +1185,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
     func requestOpenNewTab(url: String) { store.openTab(urlString: url) }
     func requestOpenChildTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID) }
+    func requestOpenBackgroundTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID, activate: false) }
     func requestCreatePopupWebView(configuration: WKWebViewConfiguration, url: String, parentID: UUID) -> WKWebView? {
         let tab = store.openTab(urlString: url, parentID: parentID)
         let space = store.spaces.first(where: { $0.id == tab.spaceID }) ?? store.activeSpace

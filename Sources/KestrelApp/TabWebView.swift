@@ -135,7 +135,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var isCurrentlyLoading = false
     private var hasCompletedAnyLoad = false
     private var lastLoadSucceeded = false
+    private var lastCrashAt: Date?
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
+
+    nonisolated static func shouldAutoRetryCrash(
+        lastCrashAt: Date?,
+        now: Date = Date(),
+        cooldownSeconds: TimeInterval = 10
+    ) -> Bool {
+        guard let lastCrashAt else { return true }
+        return now.timeIntervalSince(lastCrashAt) > cooldownSeconds
+    }
 
     func teardown() {
         progressObservation?.invalidate()
@@ -617,13 +627,21 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
 
+        let isBackgroundTabClick = navigationAction.navigationType == .linkActivated
+            && (navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber == 2)
+
         let s = url.absoluteString
         if s.hasPrefix("about:") { decisionHandler(.allow); return }
-        if s.hasPrefix("kestrel://") {
+        if url.scheme?.lowercased() == "kestrel" {
             let srcScheme = webView.url?.scheme?.lowercased()
             // Prevent external web pages from navigating or framing privileged kestrel:// routes.
             if srcScheme == nil || srcScheme == "kestrel" || navigationAction.navigationType == .other && (webView.url == nil || webView.url?.absoluteString == "about:blank") {
-                decisionHandler(.allow)
+                if isBackgroundTabClick && srcScheme == "kestrel" {
+                    actionHandler?.requestOpenBackgroundTab(url: s, parentID: tabID)
+                    decisionHandler(.cancel)
+                } else {
+                    decisionHandler(.allow)
+                }
             } else {
                 decisionHandler(.cancel)
             }
@@ -643,6 +661,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let v = KestrelCoreBridge.validateURL(s, profile: "human")
         if !v.allowed {
             store?.recordEvent(actor: "url_guard", action: "block_nav", target: s, status: "blocked", detail: v.reason ?? "Blocked URL", tokens: 0, owasp: v.owasp_id)
+            decisionHandler(.cancel)
+            return
+        }
+        if isBackgroundTabClick {
+            actionHandler?.requestOpenBackgroundTab(url: v.normalized_url ?? s, parentID: tabID)
             decisionHandler(.cancel)
             return
         }
@@ -667,6 +690,35 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         store?.downloadManager.attach(download, suggestedSourceURL: navigationResponse.response.url?.absoluteString)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = Date()
+        let shouldAutoRetry = Self.shouldAutoRetryCrash(lastCrashAt: lastCrashAt, now: now)
+        lastCrashAt = now
+        store?.recordEvent(
+            actor: "system",
+            action: "webcontent_crash",
+            target: webView.url?.absoluteString ?? "tab",
+            status: "warn",
+            detail: shouldAutoRetry ? "WebContent terminated; reloading once" : "Repeated crash; showing recovery page",
+            tokens: 0,
+            owasp: nil
+        )
+        if shouldAutoRetry, let u = webView.url, !u.absoluteString.hasPrefix("about:") {
+            webView.reload()
+        } else {
+            cancelPendingLoadWaiters()
+            renderErrorPage(
+                title: "This tab stopped responding",
+                detail: "The web process exited unexpectedly. Click Reload (⌘R) to try again.",
+                failedURL: webView.url?.absoluteString ?? ""
+            )
+        }
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        store?.closeTab(id: tabID)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -859,6 +911,7 @@ protocol TabHostActionDelegate: AnyObject {
     func tabProgressChanged(tabID: UUID, progress: Double)
     func requestOpenNewTab(url: String)
     func requestOpenChildTab(url: String, parentID: UUID)
+    func requestOpenBackgroundTab(url: String, parentID: UUID)
     func requestCreatePopupWebView(configuration: WKWebViewConfiguration, url: String, parentID: UUID) -> WKWebView?
     func requestPeek(url: URL)
     func requestEditSpaceIdentity(space: SpaceModel)

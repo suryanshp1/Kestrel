@@ -399,4 +399,32 @@ struct ProductionFeaturesTests {
         let decoded = try? JSONDecoder().decode(DataRetentionPolicy.self, from: legacyJSON)
         #expect(decoded?.historyRetentionDays == 90)
     }
+
+    @Test @MainActor func openTabBackgroundDoesNotStealFocus() {
+        let store = BrowserStore(isPrivate: true)
+        let firstSpaceID = store.activeSpaceID
+        let firstID = store.activeTabID
+        let bg = store.openTab(urlString: "https://example.com", activate: false)
+        #expect(store.activeTabID == firstID)
+        #expect(store.activeSpaceID == firstSpaceID)
+        #expect(store.tabs.contains(where: { $0.id == bg.id }))
+    }
+
+    @Test func crashAutoRetryCooldownLogic() {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        // First crash ever -> auto-retry once.
+        #expect(TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: nil, now: base))
+        // Repeated crash within 10 s (including exact boundary 10 s) -> show recovery page.
+        #expect(!TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(0)))
+        #expect(!TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(5)))
+        #expect(!TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(10)))
+        // Clock skew (now < lastCrashAt) -> fail safe, do not retry.
+        #expect(!TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(-1)))
+        // Crash after cooldown expires -> auto-retry allowed again.
+        #expect(TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(10.01)))
+        #expect(TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(60)))
+        // Custom cooldown window.
+        #expect(!TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(30), cooldownSeconds: 30))
+        #expect(TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(31), cooldownSeconds: 30))
+    }
 }
