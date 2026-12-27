@@ -238,6 +238,12 @@
     renderTheme();
   };
 
+  window.__kestrelUpdateDefaultBrowser = (isDefault) => {
+    if (typeof isDefault !== 'boolean') return;
+    state.isDefaultBrowser = isDefault;
+    renderDefaultBrowser();
+  };
+
   window.__kestrelUpdateDownloads = (incomingDownloads) => {
     if (!incomingDownloads || typeof incomingDownloads !== 'object') return;
     state.downloads = { ...state.downloads, ...incomingDownloads };

@@ -1060,11 +1060,19 @@ struct ProductionFeaturesTests {
     }
 
     @Test func classifyExternalOpenURLRejectsControlCharacters() {
+        #expect(AppDelegate.containsControlCharacters("https://example.com/\n"))
+        #expect(AppDelegate.containsControlCharacters("https://example.com/\r"))
+        #expect(AppDelegate.containsControlCharacters("https://example.com/\t"))
+        #expect(AppDelegate.containsControlCharacters("https://example.com/\0"))
+        #expect(AppDelegate.containsControlCharacters("https://example.com/\u{7F}"))
+        #expect(!AppDelegate.containsControlCharacters("https://example.com/path?a=1&b=2#top"))
+        #expect(!AppDelegate.containsControlCharacters("kestrel://start#bookmarks"))
+
         let base = URL(string: "https://example.com/a%0Ab")!
         let ctrlPath = URL(string: "https://example.com/a%00b")!
-        // Percent-encoded %0A/%00 are valid RFC characters; verify raw control chars via raw-string helper if parsed
         #expect(AppDelegate.classifyExternalOpenURL(base) == .open(normalizedURL: "https://example.com/a%0Ab"))
         #expect(AppDelegate.classifyExternalOpenURL(ctrlPath) == .open(normalizedURL: "https://example.com/a%00b"))
+
         // Verify matchesBundleURL standardizes paths properly
         let appURL = URL(fileURLWithPath: "/Applications/Kestrel.app")
         let sameWithTrailing = URL(fileURLWithPath: "/Applications/Kestrel.app/")

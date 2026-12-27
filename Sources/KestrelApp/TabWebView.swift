@@ -740,6 +740,12 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.evaluateJavaScript("window.__kestrelUpdateBookmarks && window.__kestrelUpdateBookmarks(\(json));")
     }
 
+    func pushDefaultBrowserToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true else { return }
+        let flag = AppDelegate.isDefaultBrowser() ? "true" : "false"
+        webView.evaluateJavaScript("window.__kestrelUpdateDefaultBrowser && window.__kestrelUpdateDefaultBrowser(\(flag));")
+    }
+
     func pushHistoryToInternalPage() {
         guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
               let hs = store?.historyStore else { return }

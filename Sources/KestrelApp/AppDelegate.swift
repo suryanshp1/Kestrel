@@ -19,12 +19,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     nonisolated static func classifyExternalOpenURL(_ url: URL) -> ExternalURLDecision {
-        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let untrimmed = url.absoluteString
+        guard !containsControlCharacters(untrimmed) else {
+            return .reject(reason: "Control characters are not allowed in external URLs")
+        }
+        let raw = untrimmed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
             return .reject(reason: "Empty external URL")
-        }
-        guard !containsControlCharacters(raw) else {
-            return .reject(reason: "Control characters are not allowed in external URLs")
         }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased() else {
@@ -91,8 +92,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     static func isDefaultBrowser() -> Bool {
-        guard let probe = URL(string: "https://example.com") else { return false }
-        return matchesBundleURL(NSWorkspace.shared.urlForApplication(toOpen: probe))
+        guard let httpProbe = URL(string: "http://example.com"),
+              let httpsProbe = URL(string: "https://example.com") else { return false }
+        let ws = NSWorkspace.shared
+        return matchesBundleURL(ws.urlForApplication(toOpen: httpProbe))
+            && matchesBundleURL(ws.urlForApplication(toOpen: httpsProbe))
     }
 
     static func setDefaultBrowser(completion: @escaping @MainActor (Result<Void, Error>) -> Void) {

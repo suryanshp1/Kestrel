@@ -96,6 +96,8 @@ extension TabWebViewHost {
                 store?.setHibernationMinutes(mins)
                 sendFeedback(id: "omni-feedback", message: "Auto-hibernation set to \(mins) minutes.", kind: "ok")
             }
+        case "isDefaultBrowser":
+            pushDefaultBrowserToInternalPage()
         case "setDefaultBrowser":
             guard let store, !store.isPrivate else {
                 sendFeedback(id: "default-browser-feedback", message: "Switch to a normal window to change the default browser.", kind: "warn")
@@ -115,7 +117,7 @@ extension TabWebViewHost {
                         tokens: 0,
                         owasp: nil
                     )
-                    self.hydrateInternalDashboard()
+                    self.pushDefaultBrowserToInternalPage()
                     let isDefault = AppDelegate.isDefaultBrowser()
                     self.sendFeedback(
                         id: "default-browser-feedback",
