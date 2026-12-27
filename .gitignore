@@ -1,0 +1,40 @@
+# Build outputs (Rust & Swift)
+/target/
+/.build/
+/dist/
+*.dSYM/
+*.dmg
+*.app/
+*.swiftmodule
+*.swiftdoc
+
+# Package manager / IDE metadata
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# Local runtime, audit & vault data (never commit secrets or logs)
+*.jsonl
+*.jsonl.lock
+*.vault
+*.enc
+.env
+.env.*
+!.env.example
+
+# Local design-tool artifacts
+/.taste-skill/

@@ -1,0 +1,5 @@
+module CKestrelCore [system] {
+    header "../../crates/kestrel-core/include/kestrel_core.h"
+    link "kestrel_core"
+    export *
+}

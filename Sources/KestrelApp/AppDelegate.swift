@@ -1,0 +1,296 @@
+import AppKit
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var store: BrowserStore!
+    private var agentEngine: AgentEngine!
+    private var mainWindow: MainWindowController!
+    private var privateWindows: [MainWindowController] = []
+    private var statusItem: NSStatusItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let t0 = DispatchTime.now()
+        NSApp.setActivationPolicy(.regular)
+
+        store = BrowserStore()
+        agentEngine = AgentEngine(store: store)
+        mainWindow = MainWindowController(store: store, agentEngine: agentEngine)
+        mainWindow.onNewPrivateWindow = { [weak self] in self?.newPrivateWindow() }
+        agentEngine.attach(windowController: mainWindow)
+        setupMenuBar()
+        setupStatusBarIndicator()
+        agentEngine.onActiveTaskCountChanged = { [weak self] count in
+            self?.updateStatusBarIndicator(activeCount: count)
+            self?.mainWindow.refreshAll()
+        }
+
+        mainWindow.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindow.presentGuidedTourIfNeeded()
+
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000.0
+        store.recordEvent(
+            actor: "system", action: "cold_launch", target: "Kestrel.app",
+            status: "ok", detail: String(format: "Interactive window ready in %.1f ms (zero telemetry)", elapsedMs),
+            tokens: 0, owasp: nil
+        )
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            mainWindow?.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        for pw in privateWindows { pw.store.shutdown() }
+        privateWindows.removeAll()
+        store.shutdown()
+        KestrelCoreBridge.stopProxy()
+        let sock = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kestrel/mcp.sock").path
+        unlink(sock)
+    }
+
+    private func setupStatusBarIndicator() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let img = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: "Kestrel") {
+            img.isTemplate = true
+            item.button?.image = img
+        } else {
+            item.button?.title = "K"
+        }
+        item.button?.toolTip = "Kestrel"
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "Show Kestrel", action: #selector(showMain), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Open WebMCP Demo", action: #selector(openWebMCP), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Kill all agents", action: #selector(killAll), keyEquivalent: ""))
+        item.menu = menu
+        statusItem = item
+    }
+
+    private func updateStatusBarIndicator(activeCount: Int) {
+        guard let btn = statusItem?.button else { return }
+        if activeCount > 0 {
+            btn.title = " \(activeCount)"
+            btn.toolTip = "Kestrel — \(activeCount) active agent task(s)"
+            btn.contentTintColor = KestrelTheme.accent
+        } else {
+            btn.title = ""
+            btn.toolTip = "Kestrel — idle (zero telemetry)"
+            btn.contentTintColor = nil
+        }
+    }
+
+    private func setupMenuBar() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "About Kestrel", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "Hide Kestrel", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthers)
+        appMenu.addItem(NSMenuItem(title: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit Kestrel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        // Edit Menu (CRITICAL: routes ⌘C/⌘V/⌘X/⌘A/⌘Z/⇧⌘Z to First Responder across AppKit & WKWebView)
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redo)
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        let pasteMatch = NSMenuItem(title: "Paste and Match Style", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "v")
+        pasteMatch.keyEquivalentModifierMask = [.command, .option, .shift]
+        editMenu.addItem(pasteMatch)
+        editMenu.addItem(NSMenuItem(title: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(NSMenuItem(title: "Find in Page…", action: #selector(findInPage), keyEquivalent: "f"))
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        // Tabs / File Menu
+        let fileItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "Tabs")
+        fileMenu.addItem(NSMenuItem(title: "New Tab", action: #selector(newTab), keyEquivalent: "t"))
+        let privateWinItem = NSMenuItem(title: "New Private Window", action: #selector(newPrivateWindow), keyEquivalent: "n")
+        privateWinItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(privateWinItem)
+        let reopen = NSMenuItem(title: "Reopen Closed Tab", action: #selector(reopenTab), keyEquivalent: "t")
+        reopen.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(reopen)
+        fileMenu.addItem(NSMenuItem(title: "Focus Address Bar", action: #selector(focusURL), keyEquivalent: "l"))
+        fileMenu.addItem(NSMenuItem(title: "Close Tab", action: #selector(closeTab), keyEquivalent: "w"))
+        fileMenu.addItem(NSMenuItem.separator())
+        fileMenu.addItem(NSMenuItem(title: "Back", action: #selector(goBack), keyEquivalent: "["))
+        fileMenu.addItem(NSMenuItem(title: "Forward", action: #selector(goForward), keyEquivalent: "]"))
+        fileMenu.addItem(NSMenuItem(title: "Reload Page", action: #selector(reloadPage), keyEquivalent: "r"))
+        let hardReload = NSMenuItem(title: "Force Reload Page", action: #selector(forceReloadPage), keyEquivalent: "r")
+        hardReload.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(hardReload)
+        fileMenu.addItem(NSMenuItem.separator())
+        let prevSp = NSMenuItem(title: "Previous Space", action: #selector(prevSpace), keyEquivalent: "[")
+        prevSp.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(prevSp)
+        let nextSp = NSMenuItem(title: "Next Space", action: #selector(nextSpace), keyEquivalent: "]")
+        nextSp.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(nextSp)
+        fileMenu.addItem(NSMenuItem.separator())
+        fileMenu.addItem(NSMenuItem(title: "Command Palette…", action: #selector(openPalette), keyEquivalent: "k"))
+        fileMenu.addItem(NSMenuItem.separator())
+        for n in 1...9 {
+            let item = NSMenuItem(title: "Tab \(n)", action: #selector(selectTabShortcut(_:)), keyEquivalent: "\(n)")
+            item.tag = n
+            fileMenu.addItem(item)
+        }
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
+
+        // View Menu
+        let viewItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(NSMenuItem(title: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s"))
+        viewMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(NSMenuItem(title: "Cycle Split View (1 / 2 / 4)", action: #selector(cycleSplit), keyEquivalent: "d"))
+        viewMenu.addItem(NSMenuItem.separator())
+        viewMenu.addItem(NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+"))
+        viewMenu.addItem(NSMenuItem(title: "Zoom Out", action: #selector(zoomOut), keyEquivalent: "-"))
+        viewMenu.addItem(NSMenuItem(title: "Actual Size", action: #selector(zoomReset), keyEquivalent: "0"))
+        viewMenu.addItem(NSMenuItem.separator())
+        let devToolsItem = NSMenuItem(title: "Toggle Developer Tools", action: #selector(toggleDevTools), keyEquivalent: "i")
+        devToolsItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(devToolsItem)
+        let inspectItem = NSMenuItem(title: "Inspect Element", action: #selector(toggleElementPicker), keyEquivalent: "c")
+        inspectItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(inspectItem)
+        let consoleItem = NSMenuItem(title: "JavaScript Console", action: #selector(openJSConsole), keyEquivalent: "j")
+        consoleItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(consoleItem)
+        let sourceItem = NSMenuItem(title: "View Page Source", action: #selector(viewPageSource), keyEquivalent: "u")
+        sourceItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(sourceItem)
+        viewItem.submenu = viewMenu
+        mainMenu.addItem(viewItem)
+
+        // Agents Menu
+        let agentItem = NSMenuItem()
+        let agentMenu = NSMenu(title: "Agents")
+        let drawerItem = NSMenuItem(title: "Toggle Agent Activity Drawer", action: #selector(toggleDrawer), keyEquivalent: "a")
+        drawerItem.keyEquivalentModifierMask = [.command, .shift]
+        agentMenu.addItem(drawerItem)
+        agentMenu.addItem(NSMenuItem.separator())
+        let killItem = NSMenuItem(title: "Kill All Agents", action: #selector(killAll), keyEquivalent: "\u{1b}")
+        killItem.keyEquivalentModifierMask = [.command, .shift]
+        agentMenu.addItem(killItem)
+        agentItem.submenu = agentMenu
+        mainMenu.addItem(agentItem)
+
+        // Window Menu
+        let winItem = NSMenuItem()
+        let winMenu = NSMenu(title: "Window")
+        winMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        winMenu.addItem(NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""))
+        winMenu.addItem(NSMenuItem.separator())
+        winMenu.addItem(NSMenuItem(title: "Show Kestrel", action: #selector(showMain), keyEquivalent: ""))
+        winMenu.addItem(NSMenuItem(title: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: ""))
+        winItem.submenu = winMenu
+        mainMenu.addItem(winItem)
+        NSApp.windowsMenu = winMenu
+
+        // Help Menu
+        let helpItem = NSMenuItem()
+        let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(NSMenuItem(title: "Guided Tour…", action: #selector(showGuidedTour), keyEquivalent: ""))
+        helpItem.submenu = helpMenu
+        mainMenu.addItem(helpItem)
+        NSApp.helpMenu = helpMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private var targetWindow: MainWindowController {
+        if let key = NSApp.keyWindow,
+           let match = privateWindows.first(where: { $0.window === key }) {
+            return match
+        }
+        return mainWindow
+    }
+
+    @objc private func showMain() { mainWindow.showWindow(nil); NSApp.activate(ignoringOtherApps: true) }
+    @objc private func newTab() {
+        let win = targetWindow
+        win.store.openTab(urlString: "kestrel://start")
+        win.focusAddressBar()
+    }
+    @objc private func newPrivateWindow() {
+        let privStore = BrowserStore(
+            isPrivate: true,
+            sharedRuleLists: store.compiledRuleLists,
+            sharedShieldStats: store.latestShieldStats
+        )
+        let privWin = MainWindowController(store: privStore, agentEngine: agentEngine)
+        privWin.onNewPrivateWindow = { [weak self] in self?.newPrivateWindow() }
+        privWin.onWindowClosed = { [weak self] closed in
+            self?.privateWindows.removeAll { $0 === closed }
+        }
+        privateWindows.append(privWin)
+        privWin.showWindow(nil)
+        privWin.focusAddressBar()
+    }
+    @objc private func reopenTab() {
+        guard !targetWindow.store.isPrivate else { return }
+        targetWindow.store.reopenLastClosed()
+    }
+    @objc private func focusURL() { targetWindow.focusAddressBar() }
+    @objc private func closeTab() { targetWindow.closeActiveTab() }
+    @objc private func goBack() { targetWindow.navigateBack() }
+    @objc private func goForward() { targetWindow.navigateForward() }
+    @objc private func reloadPage() { targetWindow.reloadActivePage(force: false) }
+    @objc private func forceReloadPage() { targetWindow.reloadActivePage(force: true) }
+    @objc private func findInPage() { targetWindow.promptFindInPage() }
+    @objc private func zoomIn() { targetWindow.adjustZoom(delta: 0.1) }
+    @objc private func zoomOut() { targetWindow.adjustZoom(delta: -0.1) }
+    @objc private func zoomReset() { targetWindow.resetZoom() }
+    @objc private func toggleSidebar() { targetWindow.toggleSidebar() }
+    @objc private func toggleDevTools() { targetWindow.toggleDevTools() }
+    @objc private func toggleElementPicker() { targetWindow.toggleElementPicker() }
+    @objc private func openJSConsole() { targetWindow.openDevTools(tab: .console) }
+    @objc private func viewPageSource() { targetWindow.viewActivePageSource() }
+    @objc private func prevSpace() {
+        guard !targetWindow.store.isPrivate else { return }
+        targetWindow.store.cycleSpace(delta: -1)
+    }
+    @objc private func nextSpace() {
+        guard !targetWindow.store.isPrivate else { return }
+        targetWindow.store.cycleSpace(delta: 1)
+    }
+    @objc private func cycleSplit() { targetWindow.store.cycleSplitLayout() }
+    @objc private func openPalette() { targetWindow.showCommandPalette() }
+    @objc private func toggleDrawer() {
+        guard !targetWindow.store.isPrivate else { return }
+        targetWindow.toggleAgentDrawer()
+    }
+    @objc private func openWebMCP() { mainWindow.openOrFocusDashboard(url: "kestrel://webmcp-demo") }
+    @objc private func showGuidedTour() {
+        mainWindow.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindow.presentGuidedTourIfNeeded(force: true)
+    }
+    @objc private func killAll() { agentEngine.killAll() }
+    @objc private func selectTabShortcut(_ sender: NSMenuItem) { targetWindow.selectTabAtIndex(sender.tag) }
+}

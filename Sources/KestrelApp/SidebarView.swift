@@ -1,0 +1,841 @@
+import AppKit
+
+/// Pure sizing & snap-to-collapse rules for the resizable tab/space sidebar.
+enum SidebarResizePolicy {
+    nonisolated static let persistenceKey = "kestrel.sidebarWidth"
+    nonisolated static let defaultWidth: CGFloat = 232
+    nonisolated static let minWidth: CGFloat = 176
+    nonisolated static let maxWidth: CGFloat = 360
+    nonisolated static let collapseThreshold: CGFloat = 112
+    nonisolated static let minViewportWidth: CGFloat = 520
+
+    enum DragResult: Equatable, Sendable {
+        case expanded(CGFloat)
+        case collapsed
+    }
+
+    nonisolated static func effectiveMaxWidth(windowWidth: CGFloat, reservedTrailingWidth: CGFloat = 0) -> CGFloat {
+        let available = windowWidth - reservedTrailingWidth - minViewportWidth
+        return max(minWidth, min(maxWidth, available))
+    }
+
+    nonisolated static func resolveDrag(
+        proposedWidth: CGFloat,
+        windowWidth: CGFloat,
+        reservedTrailingWidth: CGFloat = 0
+    ) -> DragResult {
+        if proposedWidth < collapseThreshold {
+            return .collapsed
+        }
+        let maxW = effectiveMaxWidth(windowWidth: windowWidth, reservedTrailingWidth: reservedTrailingWidth)
+        let clamped = max(minWidth, min(maxW, proposedWidth.rounded()))
+        return .expanded(clamped)
+    }
+
+    nonisolated static func clampPersistedWidth(_ stored: Double) -> CGFloat {
+        guard stored.isFinite, stored > 0 else { return defaultWidth }
+        return max(minWidth, min(maxWidth, CGFloat(stored).rounded()))
+    }
+}
+
+/// Reusable borderless icon button with subtle hover pill and press-down feedback.
+@MainActor
+final class HoverPillButton: NSButton {
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+    var hoverCornerRadius: CGFloat = 6
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        isBordered = false
+        layer?.cornerRadius = hoverCornerRadius
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(ta)
+        trackingAreaRef = ta
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updatePill(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+        updatePill(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        updatePill(animated: false)
+        super.mouseDown(with: event)
+        isPressed = false
+        updatePill(animated: true)
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.36
+            if !isEnabled { isHovered = false; isPressed = false }
+            updatePill(animated: false)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePill(animated: false)
+    }
+
+    private func updatePill(animated: Bool) {
+        let color: NSColor
+        if !isEnabled {
+            color = .clear
+        } else if isPressed {
+            color = KestrelTheme.ink.withAlphaComponent(0.11)
+        } else if isHovered {
+            color = KestrelTheme.ink.withAlphaComponent(0.065)
+        } else {
+            color = .clear
+        }
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                self.layer?.backgroundColor = color.cgColor
+            }
+        } else {
+            layer?.backgroundColor = color.cgColor
+        }
+    }
+}
+
+/// Interactive vertical divider handle between the tab/space sidebar and the browser viewport.
+/// Reveals a subtle forest-slate accent rule on hover/drag; double-click resets to default width.
+@MainActor
+final class SidebarResizeHandleView: NSView {
+    private let indicatorLine = NSView()
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    private var isDragging = false
+    private var hasPushedCursor = false
+
+    var onDragWidth: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
+    var onDoubleClickReset: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setAccessibilityRole(.splitter)
+        setAccessibilityLabel("Resize sidebar")
+
+        indicatorLine.wantsLayer = true
+        indicatorLine.layer?.cornerRadius = 1
+        indicatorLine.layer?.backgroundColor = KestrelTheme.accent.cgColor
+        indicatorLine.alphaValue = 0
+        indicatorLine.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(indicatorLine)
+
+        NSLayoutConstraint.activate([
+            indicatorLine.centerXAnchor.constraint(equalTo: centerXAnchor),
+            indicatorLine.topAnchor.constraint(equalTo: topAnchor),
+            indicatorLine.bottomAnchor.constraint(equalTo: bottomAnchor),
+            indicatorLine.widthAnchor.constraint(equalToConstant: 2),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(ta)
+        trackingAreaRef = ta
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateIndicator()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateIndicator()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onDoubleClickReset?()
+            return
+        }
+        isDragging = true
+        updateIndicator()
+        if !hasPushedCursor {
+            NSCursor.resizeLeftRight.push()
+            hasPushedCursor = true
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        onDragWidth?(max(0, event.locationInWindow.x))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        if hasPushedCursor {
+            NSCursor.pop()
+            hasPushedCursor = false
+        }
+        updateIndicator()
+        onDragEnded?()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        indicatorLine.layer?.backgroundColor = KestrelTheme.accent.cgColor
+    }
+
+    private func updateIndicator() {
+        let target: CGFloat = isDragging ? 0.95 : (isHovered ? 0.55 : 0.0)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = isDragging ? 0.06 : 0.14
+            indicatorLine.animator().alphaValue = target
+        }
+    }
+}
+
+/// Clean vertical sidebar designed for Chrome, Safari, Brave, and Edge switchers:
+/// single Profile dropdown (zero truncated pills), collapsible Pinned row (hidden when empty),
+/// SF Symbol status glyphs, hover-reveal close buttons, middle-click close, and calm two-item footer.
+@MainActor
+final class SidebarView: NSView {
+    private let store: BrowserStore
+    private let tabCountLabel = NSTextField(labelWithString: "")
+    private let profilePopup = NSPopUpButton()
+    private let privateBadge = NSView()
+    private let pinnedScroll = NSScrollView()
+    private let pinnedStack = NSStackView()
+    private let listDivider = NSBox()
+    private var pinnedHeightConstraint: NSLayoutConstraint!
+    private var pinnedTopConstraint: NSLayoutConstraint!
+    private var dividerTopConstraint: NSLayoutConstraint!
+    private var topRowLeadingConstraint: NSLayoutConstraint!
+    private var topRowTrailingConstraint: NSLayoutConstraint!
+    private var scrollLeadingConstraint: NSLayoutConstraint!
+    private var scrollTrailingConstraint: NSLayoutConstraint!
+    private let tabsStack = NSStackView()
+    private let shieldFooterBtn = NSButton()
+    private var lastRenderSignature = ""
+    private var profileSpaceIDs: [UUID] = []
+    private var currentSidebarWidth: CGFloat = SidebarResizePolicy.defaultWidth
+
+    var onSelectTab: ((UUID) -> Void)?
+    var onCloseTab: ((UUID) -> Void)?
+    var onNewTab: (() -> Void)?
+    var onNewSpace: (() -> Void)?
+    var onEditSpace: ((SpaceModel) -> Void)?
+    var onSwitchSpace: ((UUID) -> Void)?
+    var onOpenDashboard: ((String) -> Void)?
+
+    init(store: BrowserStore) {
+        self.store = store
+        super.init(frame: .zero)
+        buildUI()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = KestrelTheme.sidebar.cgColor
+        privateBadge.layer?.backgroundColor = KestrelTheme.surface.cgColor
+        privateBadge.layer?.borderColor = KestrelTheme.hairline.cgColor
+        lastRenderSignature = ""
+        reload()
+    }
+
+    private func buildUI() {
+        wantsLayer = true
+        layer?.backgroundColor = KestrelTheme.sidebar.cgColor
+        clipsToBounds = true
+
+        let rightLine = NSBox()
+        rightLine.boxType = .separator
+        rightLine.translatesAutoresizingMaskIntoConstraints = false
+
+        let brand = NSTextField(labelWithString: "Kestrel")
+        brand.font = KestrelTheme.uiFont(size: 13.5, weight: .semibold)
+        brand.textColor = KestrelTheme.ink
+
+        tabCountLabel.font = KestrelTheme.monoFont(size: 10.5, weight: .medium)
+        tabCountLabel.textColor = KestrelTheme.inkMuted
+        tabCountLabel.alphaValue = 0.72
+        tabCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+        tabCountLabel.isHidden = true
+
+        let brandGroup = NSStackView(views: [brand, tabCountLabel])
+        brandGroup.orientation = .horizontal
+        brandGroup.alignment = .firstBaseline
+        brandGroup.spacing = 6
+
+        let newTabBtn = HoverPillButton()
+        newTabBtn.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New Tab")
+        newTabBtn.contentTintColor = KestrelTheme.ink
+        newTabBtn.toolTip = "New Tab (⌘T)"
+        newTabBtn.target = self
+        newTabBtn.action = #selector(newTabTapped)
+        newTabBtn.translatesAutoresizingMaskIntoConstraints = false
+        newTabBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        newTabBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        let topRow = NSStackView(views: [brandGroup, newTabBtn])
+        topRow.orientation = .horizontal
+        topRow.distribution = .equalSpacing
+        topRow.alignment = .centerY
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+
+        profilePopup.bezelStyle = .recessed
+        profilePopup.controlSize = .small
+        profilePopup.font = KestrelTheme.uiFont(size: 12, weight: .medium)
+        profilePopup.toolTip = "Switch profile or customize cookies, proxy, and safety rules"
+        profilePopup.target = self
+        profilePopup.action = #selector(profilePopupChanged)
+        profilePopup.translatesAutoresizingMaskIntoConstraints = false
+        profilePopup.isHidden = store.isPrivate
+
+        privateBadge.wantsLayer = true
+        privateBadge.layer?.cornerRadius = 6
+        privateBadge.layer?.backgroundColor = KestrelTheme.surface.cgColor
+        privateBadge.layer?.borderWidth = 1
+        privateBadge.layer?.borderColor = KestrelTheme.hairline.cgColor
+        privateBadge.translatesAutoresizingMaskIntoConstraints = false
+        privateBadge.isHidden = !store.isPrivate
+
+        let privIcon = NSImageView(image: NSImage(systemSymbolName: "eye.slash.fill", accessibilityDescription: "Private Browsing")!)
+        privIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        privIcon.contentTintColor = KestrelTheme.accent
+        privIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        let privLabel = NSTextField(labelWithString: "Private Browsing")
+        privLabel.font = KestrelTheme.uiFont(size: 11.5, weight: .semibold)
+        privLabel.textColor = KestrelTheme.ink
+        privLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        privateBadge.addSubview(privIcon)
+        privateBadge.addSubview(privLabel)
+        NSLayoutConstraint.activate([
+            privIcon.leadingAnchor.constraint(equalTo: privateBadge.leadingAnchor, constant: 9),
+            privIcon.centerYAnchor.constraint(equalTo: privateBadge.centerYAnchor),
+            privLabel.leadingAnchor.constraint(equalTo: privIcon.trailingAnchor, constant: 6),
+            privLabel.centerYAnchor.constraint(equalTo: privateBadge.centerYAnchor),
+            privLabel.trailingAnchor.constraint(lessThanOrEqualTo: privateBadge.trailingAnchor, constant: -8),
+        ])
+
+        pinnedStack.orientation = .horizontal
+        pinnedStack.spacing = 5
+        pinnedStack.alignment = .centerY
+        pinnedStack.translatesAutoresizingMaskIntoConstraints = false
+
+        pinnedScroll.documentView = pinnedStack
+        pinnedScroll.hasHorizontalScroller = false
+        pinnedScroll.hasVerticalScroller = false
+        pinnedScroll.drawsBackground = false
+        pinnedScroll.translatesAutoresizingMaskIntoConstraints = false
+        pinnedStack.heightAnchor.constraint(equalTo: pinnedScroll.heightAnchor).isActive = true
+
+        listDivider.boxType = .separator
+        listDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        tabsStack.orientation = .vertical
+        tabsStack.alignment = .leading
+        tabsStack.spacing = 2
+        tabsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let docView = FlippedView()
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(tabsStack)
+        NSLayoutConstraint.activate([
+            tabsStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: 4),
+            tabsStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            tabsStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            tabsStack.bottomAnchor.constraint(lessThanOrEqualTo: docView.bottomAnchor),
+        ])
+
+        let scroll = NSScrollView()
+        scroll.documentView = docView
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        docView.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+
+        let footerDivider = NSBox()
+        footerDivider.boxType = .separator
+        footerDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        shieldFooterBtn.image = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: "Shields")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+        shieldFooterBtn.imagePosition = .imageLeading
+        shieldFooterBtn.title = " Shields on"
+        shieldFooterBtn.isBordered = false
+        shieldFooterBtn.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
+        shieldFooterBtn.contentTintColor = KestrelTheme.inkMuted
+        shieldFooterBtn.toolTip = "Open privacy & ad blocking settings"
+        shieldFooterBtn.target = self
+        shieldFooterBtn.action = #selector(openShields)
+
+        let settingsBtn = NSButton()
+        settingsBtn.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
+        settingsBtn.imagePosition = .imageLeading
+        settingsBtn.title = " Settings"
+        settingsBtn.isBordered = false
+        settingsBtn.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
+        settingsBtn.contentTintColor = KestrelTheme.inkMuted
+        settingsBtn.toolTip = "Open Settings (Profiles, Shields, Import)"
+        settingsBtn.target = self
+        settingsBtn.action = #selector(openSettings)
+
+        settingsBtn.isHidden = store.isPrivate
+        let footerRow = NSStackView(views: [shieldFooterBtn, settingsBtn])
+        footerRow.orientation = .horizontal
+        footerRow.distribution = .equalSpacing
+        footerRow.alignment = .centerY
+        footerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(topRow)
+        addSubview(profilePopup)
+        addSubview(privateBadge)
+        addSubview(pinnedScroll)
+        addSubview(listDivider)
+        addSubview(scroll)
+        addSubview(footerDivider)
+        addSubview(footerRow)
+        addSubview(rightLine)
+
+        pinnedTopConstraint = pinnedScroll.topAnchor.constraint(equalTo: profilePopup.bottomAnchor, constant: 0)
+        pinnedHeightConstraint = pinnedScroll.heightAnchor.constraint(equalToConstant: 0)
+        dividerTopConstraint = listDivider.topAnchor.constraint(equalTo: pinnedScroll.bottomAnchor, constant: 8)
+        topRowLeadingConstraint = topRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12)
+        topRowTrailingConstraint = topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
+        scrollLeadingConstraint = scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
+        scrollTrailingConstraint = scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+
+        NSLayoutConstraint.activate([
+            rightLine.topAnchor.constraint(equalTo: topAnchor),
+            rightLine.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rightLine.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rightLine.widthAnchor.constraint(equalToConstant: 1),
+
+            topRow.topAnchor.constraint(equalTo: topAnchor, constant: 42),
+            topRowLeadingConstraint,
+            topRowTrailingConstraint,
+
+            profilePopup.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
+            profilePopup.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            profilePopup.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            profilePopup.heightAnchor.constraint(equalToConstant: 26),
+
+            privateBadge.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
+            privateBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            privateBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            privateBadge.heightAnchor.constraint(equalToConstant: 26),
+
+            pinnedTopConstraint,
+            pinnedScroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            pinnedScroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            pinnedHeightConstraint,
+
+            dividerTopConstraint,
+            listDivider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            listDivider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+
+            scroll.topAnchor.constraint(equalTo: listDivider.bottomAnchor, constant: 6),
+            scrollLeadingConstraint,
+            scrollTrailingConstraint,
+            scroll.bottomAnchor.constraint(equalTo: footerDivider.topAnchor, constant: -8),
+
+            footerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            footerDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            footerDivider.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -8),
+
+            footerRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            footerRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            footerRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -11),
+        ])
+    }
+
+    func updateLayoutDensity(width: CGFloat) {
+        currentSidebarWidth = width
+        let compact = width < 200
+        topRowLeadingConstraint.constant = compact ? 9 : 12
+        topRowTrailingConstraint.constant = compact ? -9 : -12
+        scrollLeadingConstraint.constant = compact ? 5 : 8
+        scrollTrailingConstraint.constant = compact ? -5 : -8
+        refreshTabCountVisibility()
+    }
+
+    private func refreshTabCountVisibility() {
+        let count = store.tabsInActiveSpace.count
+        tabCountLabel.stringValue = "\(count)"
+        tabCountLabel.isHidden = (count <= 1) || (currentSidebarWidth < 194)
+    }
+
+    func reload() {
+        let stats = store.latestShieldStats
+        if stats.blocked_requests > 0 {
+            shieldFooterBtn.title = " \(stats.blocked_requests) blocked"
+            shieldFooterBtn.contentTintColor = KestrelTheme.accent
+        } else {
+            shieldFooterBtn.title = " Shields on"
+            shieldFooterBtn.contentTintColor = KestrelTheme.inkMuted
+        }
+
+        let spacesSig = store.spaces.map { "\($0.id):\($0.name):\($0.policy.rawValue)" }.joined(separator: "|")
+        let tabsSig = store.tabsInActiveSpace.map { "\($0.id):\($0.title):\($0.urlString):\($0.isPinned):\($0.isHibernated):\($0.isLockdown):\($0.isAgentOwned):\($0.parentTabID?.uuidString ?? "")" }.joined(separator: "|")
+        let sig = "\(store.activeSpaceID)|\(store.activeTabID?.uuidString ?? "")|\(spacesSig)|\(tabsSig)"
+        guard sig != lastRenderSignature else { return }
+        lastRenderSignature = sig
+        refreshTabCountVisibility()
+
+        // Rebuild crisp Profile dropdown menu (no truncated pill text)
+        profileSpaceIDs = store.spaces.map(\.id)
+        let menu = NSMenu()
+        for sp in store.spaces {
+            let item = NSMenuItem(title: sp.name, action: nil, keyEquivalent: "")
+            let dotColor: NSColor = sp.policy == .lockdown ? KestrelTheme.danger : (sp.policy == .trusted ? KestrelTheme.accent : KestrelTheme.inkMuted)
+            item.image = Self.dotImage(color: dotColor)
+            item.tag = 0
+            item.representedObject = sp.id
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let customizeItem = NSMenuItem(title: "Customize Profile…", action: nil, keyEquivalent: "")
+        customizeItem.tag = 1001
+        menu.addItem(customizeItem)
+        let newProfileItem = NSMenuItem(title: "New Profile…", action: nil, keyEquivalent: "")
+        newProfileItem.tag = 1002
+        menu.addItem(newProfileItem)
+        profilePopup.menu = menu
+        if let activeIdx = profileSpaceIDs.firstIndex(of: store.activeSpaceID) {
+            profilePopup.selectItem(at: activeIdx)
+        }
+
+        // Collapse empty Pinned row completely so tabs start higher with zero dead space
+        pinnedStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let essentials = store.pinnedEssentials
+        if essentials.isEmpty {
+            pinnedScroll.isHidden = true
+            pinnedTopConstraint.constant = 0
+            pinnedHeightConstraint.constant = 0
+            dividerTopConstraint.constant = 8
+        } else {
+            pinnedScroll.isHidden = false
+            pinnedTopConstraint.constant = 8
+            pinnedHeightConstraint.constant = 32
+            dividerTopConstraint.constant = 8
+            for pin in essentials {
+                let tile = PinTileButton(tab: pin, isActive: pin.id == store.activeTabID)
+                tile.onClick = { [weak self] in self?.onSelectTab?(pin.id) }
+                pinnedStack.addArrangedSubview(tile)
+            }
+        }
+
+        tabsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for tab in store.tabsInActiveSpace {
+            let row = TabRowView(tab: tab, isActive: tab.id == store.activeTabID, isPrivate: store.isPrivate)
+            row.onSelect = { [weak self] in self?.onSelectTab?(tab.id) }
+            row.onClose = { [weak self] in self?.onCloseTab?(tab.id) }
+            row.onTogglePin = { [weak self] in self?.store.togglePin(tabID: tab.id) }
+            row.onHibernate = { [weak self] in self?.store.hibernateTab(id: tab.id) }
+            row.onCloseChildren = { [weak self] in self?.store.closeChildTabs(of: tab.id) }
+            tabsStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: tabsStack.widthAnchor).isActive = true
+        }
+    }
+
+    private static func dotImage(color: NSColor) -> NSImage {
+        let size = NSSize(width: 8, height: 8)
+        let img = NSImage(size: size)
+        img.lockFocus()
+        color.setFill()
+        NSBezierPath(ovalIn: NSRect(origin: .zero, size: size)).fill()
+        img.unlockFocus()
+        img.isTemplate = false
+        return img
+    }
+
+    @objc private func profilePopupChanged() {
+        guard let item = profilePopup.selectedItem else { return }
+        if item.tag == 1001 {
+            onEditSpace?(store.activeSpace)
+            if let idx = profileSpaceIDs.firstIndex(of: store.activeSpaceID) {
+                profilePopup.selectItem(at: idx)
+            }
+        } else if item.tag == 1002 {
+            onNewSpace?()
+            if let idx = profileSpaceIDs.firstIndex(of: store.activeSpaceID) {
+                profilePopup.selectItem(at: idx)
+            }
+        } else if let sid = item.representedObject as? UUID {
+            onSwitchSpace?(sid)
+        }
+    }
+
+    @objc private func newTabTapped() { onNewTab?() }
+    @objc private func openShields() { onOpenDashboard?("kestrel://start#shields") }
+    @objc private func openSettings() { onOpenDashboard?("kestrel://start#profiles") }
+}
+
+private final class FlippedView: NSView { override var isFlipped: Bool { true } }
+
+private final class PinTileButton: NSView {
+    private let isActiveState: Bool
+    var onClick: (() -> Void)?
+
+    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false) {
+        self.isActiveState = isActive
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        toolTip = "\(tab.title)\n\(tab.urlString)"
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let glyphName = tab.urlString.hasPrefix("kestrel://") ? "sparkles" : "globe"
+        let icon = NSImageView(image: NSImage(systemSymbolName: glyphName, accessibilityDescription: tab.title)!)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        icon.contentTintColor = isActive ? KestrelTheme.accent : KestrelTheme.inkMuted
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let code = String(tab.title.prefix(6))
+        let lbl = NSTextField(labelWithString: code)
+        lbl.font = KestrelTheme.uiFont(size: 10.5, weight: isActive ? .semibold : .regular)
+        lbl.textColor = isActive ? KestrelTheme.ink : KestrelTheme.inkMuted
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(icon)
+        addSubview(lbl)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 28),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            lbl.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 4),
+            lbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            lbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        layer?.backgroundColor = isActiveState ? KestrelTheme.surface.cgColor : KestrelTheme.ground.withAlphaComponent(0.6).cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = (isActiveState ? KestrelTheme.accent.withAlphaComponent(0.55) : KestrelTheme.hairline).cgColor
+    }
+}
+
+private final class TabRowView: NSView {
+    private let isActiveState: Bool
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+    private let closeBtn = HoverPillButton()
+    private let activeStripe = NSView()
+    var onSelect: (() -> Void)?
+    var onClose: (() -> Void)?
+    var onTogglePin: (() -> Void)?
+    var onHibernate: (() -> Void)?
+    var onCloseChildren: (() -> Void)?
+
+    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false) {
+        self.isActiveState = isActive
+        super.init(frame: .zero)
+        let ctx = NSMenu()
+        ctx.addItem(NSMenuItem(title: tab.isPinned ? "Unpin Tab" : "Pin Tab", action: #selector(pinTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: "Pause Tab to Save Memory", action: #selector(hibernateTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: "Close Related Tabs", action: #selector(closeChildrenTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem.separator())
+        ctx.addItem(NSMenuItem(title: "Close Tab", action: #selector(closeTapped), keyEquivalent: ""))
+        ctx.items.forEach { $0.target = self }
+        self.menu = ctx
+        self.toolTip = tab.urlString.isEmpty ? tab.title : "\(tab.title)\n\(tab.urlString)"
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        activeStripe.wantsLayer = true
+        activeStripe.layer?.backgroundColor = KestrelTheme.accent.cgColor
+        activeStripe.layer?.cornerRadius = 1
+        activeStripe.isHidden = !isActive
+        activeStripe.translatesAutoresizingMaskIntoConstraints = false
+
+        let (sym, tint): (String, NSColor) = {
+            if tab.isLockdown { return ("lock.fill", KestrelTheme.danger) }
+            if tab.isAgentOwned { return ("cpu", KestrelTheme.accent) }
+            if tab.isHibernated { return ("moon.zzz", KestrelTheme.inkMuted) }
+            if tab.isPinned { return ("pin.fill", KestrelTheme.inkMuted) }
+            if tab.urlString.hasPrefix("kestrel://start#shields") { return ("shield.lefthalf.filled", KestrelTheme.inkMuted) }
+            if tab.urlString.hasPrefix("kestrel://start#profiles") || tab.urlString.hasPrefix("kestrel://start#spaces") { return ("person.crop.circle", KestrelTheme.inkMuted) }
+            if tab.urlString.hasPrefix("kestrel://start#extensions") { return ("puzzlepiece.extension", KestrelTheme.inkMuted) }
+            if tab.urlString.hasPrefix("kestrel://start#import") { return ("tray.and.arrow.down", KestrelTheme.inkMuted) }
+            if tab.urlString.hasPrefix("kestrel://start#automation") || tab.urlString.hasPrefix("kestrel://start#agents") { return ("slider.horizontal.3", KestrelTheme.inkMuted) }
+            if tab.urlString.hasPrefix("kestrel://") {
+                return (isPrivate ? "eye.slash" : "square.grid.2x2", KestrelTheme.inkMuted)
+            }
+            return ("globe", KestrelTheme.inkMuted)
+        }()
+
+        let icon = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: tab.title)!)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+        icon.contentTintColor = isActive && !tab.isLockdown ? KestrelTheme.accent : tint
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: tab.title)
+        label.font = KestrelTheme.uiFont(size: 12.5, weight: isActive ? .medium : .regular)
+        label.textColor = tab.isHibernated ? KestrelTheme.inkMuted : KestrelTheme.ink
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close \(tab.title)")
+        closeBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        closeBtn.hoverCornerRadius = 8
+        closeBtn.contentTintColor = KestrelTheme.inkMuted
+        closeBtn.toolTip = "Close tab (middle-click anywhere on row)"
+        closeBtn.target = self
+        closeBtn.action = #selector(closeTapped)
+        closeBtn.alphaValue = isActive ? 0.72 : 0.0
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(activeStripe)
+        addSubview(icon)
+        addSubview(label)
+        addSubview(closeBtn)
+
+        let indent: CGFloat = tab.parentTabID == nil ? 9 : 22
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 30),
+            activeStripe.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            activeStripe.centerYAnchor.constraint(equalTo: centerYAnchor),
+            activeStripe.widthAnchor.constraint(equalToConstant: 2.5),
+            activeStripe.heightAnchor.constraint(equalToConstant: 14),
+
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: indent),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 14),
+            icon.heightAnchor.constraint(equalToConstant: 14),
+
+            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -4),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            closeBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            closeBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeBtn.widthAnchor.constraint(equalToConstant: 16),
+            closeBtn.heightAnchor.constraint(equalToConstant: 16),
+        ])
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let ta = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(ta)
+        trackingAreaRef = ta
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; updateColors(animated: true) }
+    override func mouseExited(with event: NSEvent) { isHovered = false; updateColors(animated: true) }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onSelect?() }
+    }
+    override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onClose?()
+        } else {
+            super.otherMouseUp(with: event)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors(animated: false)
+    }
+
+    private func updateColors(animated: Bool = false) {
+        let bg: CGColor
+        let borderW: CGFloat
+        let borderC: CGColor?
+        let closeAlpha: CGFloat
+        if isActiveState {
+            bg = KestrelTheme.surface.cgColor
+            borderW = 1
+            borderC = KestrelTheme.hairline.cgColor
+            closeAlpha = isHovered ? 1.0 : 0.72
+        } else if isHovered {
+            bg = KestrelTheme.surface.withAlphaComponent(0.58).cgColor
+            borderW = 0
+            borderC = nil
+            closeAlpha = 0.85
+        } else {
+            bg = NSColor.clear.cgColor
+            borderW = 0
+            borderC = nil
+            closeAlpha = 0.0
+        }
+        layer?.borderWidth = borderW
+        layer?.borderColor = borderC
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                self.layer?.backgroundColor = bg
+                self.closeBtn.animator().alphaValue = closeAlpha
+            }
+        } else {
+            layer?.backgroundColor = bg
+            closeBtn.alphaValue = closeAlpha
+        }
+    }
+
+    @objc private func closeTapped() { onClose?() }
+    @objc private func pinTapped() { onTogglePin?() }
+    @objc private func hibernateTapped() { onHibernate?() }
+    @objc private func closeChildrenTapped() { onCloseChildren?() }
+}

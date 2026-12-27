@@ -1,0 +1,892 @@
+(() => {
+  'use strict';
+
+  const hasNativeBridge = Boolean(
+    window.webkit &&
+    window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.kestrel
+  );
+
+  const SHORTCUTS_KEY = 'kestrel_ntp_shortcuts_v1';
+  const DEFAULT_SHORTCUTS = [
+    { name: 'GitHub', url: 'https://github.com', builtin: true },
+    { name: 'Hacker News', url: 'https://news.ycombinator.com', builtin: true },
+    { name: 'YouTube', url: 'https://www.youtube.com', builtin: true },
+    { name: 'WebKit Docs', url: 'https://developer.apple.com/documentation/webkit', builtin: true },
+    { name: 'AdBlock Tester', url: 'https://d3ward.github.io/toolz/adblock', builtin: true }
+  ];
+
+  // Sample fallback strictly for standalone preview outside Kestrel.app (disclosed in UI).
+  const state = {
+    view: 'home',
+    isPrivate: false,
+    policy: 'readonly',
+    activeSpace: 'Personal',
+    activeAgents: 0,
+    shieldStats: {
+      raw_rule_count: 118,
+      compiled_rule_count: 96,
+      skipped_rule_count: 22,
+      slot_count: 1,
+      max_capacity: 750000,
+      blocked_requests: 0,
+      avg_lookup_us: 4.8
+    },
+    spaces: [
+      { id: 'personal', name: 'Personal', storeId: 'store-personal', tabs: 2, hibernated: 0, policy: 'Read-only', detail: 'Separate logins, cookies, and browsing data for everyday use.' },
+      { id: 'work', name: 'Work', storeId: 'store-work', tabs: 1, hibernated: 0, policy: 'Trusted', detail: 'Keeps work accounts signed in separately from personal sites.' },
+      { id: 'agent', name: 'Agent Sandbox', storeId: 'ephemeral', tabs: 0, hibernated: 0, policy: 'Strict', detail: 'Temporary session that clears itself when closed.' }
+    ],
+    audit: [
+      { id: 'a1', action: 'shield_init', target: 'Blocking engine', status: 'ok', detail: 'Loaded default ad and tracker filter rules.', hash: '9e2c14f8a0…' },
+      { id: 'a2', action: 'proxy_start', target: 'Localhost guard', status: 'ok', detail: 'Privacy guard ready for temporary agent sessions.', hash: '4b81dc3372…' }
+    ],
+    extensions: [
+      { name: 'Bitwarden', mv: 3, status: 'Verified', detail: 'Storage and popup autofill work cleanly.' },
+      { name: '1Password', mv: 3, status: 'Verified', detail: 'Compatible on Developer ID builds.' },
+      { name: 'Dark Reader', mv: 3, status: 'Verified', detail: 'Works without chrome.debugger.' },
+      { name: 'Refined GitHub', mv: 3, status: 'Verified', detail: 'Content scripts run inside isolated worlds.' },
+      { name: 'DevTools Inspector', mv: 3, status: 'Unsupported', detail: 'Requires chrome.debugger, which WebKit does not support.' }
+    ],
+    browsers: [
+      { id: 'arc', name: 'Arc', path: '~/Library/Application Support/Arc/StorableSidebar.json', detected: true, items: 0, spaces: true },
+      { id: 'chrome', name: 'Google Chrome', path: '~/Library/Application Support/Google/Chrome/Default/Bookmarks', detected: true, items: 0, spaces: false },
+      { id: 'safari', name: 'Safari', path: '~/Library/Safari/Bookmarks.plist', detected: true, items: 0, spaces: false },
+      { id: 'brave', name: 'Brave', path: '~/Library/Application Support/BraveSoftware/Brave-Browser/Default/Bookmarks', detected: false, items: 0, spaces: false },
+      { id: 'zen', name: 'Zen Browser', path: '~/Library/Application Support/zen/Profiles', detected: false, items: 0, spaces: true }
+    ],
+    filterLists: [
+      { id: 'easylist', name: 'EasyList (Ads)', cached_rules: 0, cached_bytes: 0 },
+      { id: 'easyprivacy', name: 'EasyPrivacy (Trackers)', cached_rules: 0, cached_bytes: 0 },
+      { id: 'peterlowe', name: "Peter Lowe's Ad & Tracking List", cached_rules: 0, cached_bytes: 0 },
+      { id: 'ubo_annoyances', name: 'Cookie & Annoyance Banners', cached_rules: 0, cached_bytes: 0 }
+    ],
+    aiProviders: [
+      { id: 'apple_on_device', label: 'Apple On-Device Model', configured: false, keychainStored: false },
+      { id: 'ollama_local', label: 'Local Ollama (127.0.0.1)', configured: true, keychainStored: false },
+      { id: 'anthropic_byo', label: 'Claude (Keychain)', configured: false, keychainStored: false }
+    ],
+    disabledShieldHosts: [],
+    shieldBlockLog: [],
+    workerRuns: []
+  };
+
+  function postNative(type, payload) {
+    if (hasNativeBridge) {
+      window.webkit.messageHandlers.kestrel.postMessage({ type, ...(payload || {}) });
+    }
+  }
+
+  function loadShortcuts() {
+    try {
+      const raw = localStorage.getItem(SHORTCUTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length) return parsed;
+      }
+    } catch (_) {}
+    return DEFAULT_SHORTCUTS.slice();
+  }
+
+  function saveShortcuts(list) {
+    try {
+      localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(list));
+    } catch (_) {}
+  }
+
+  function normalizeView(raw) {
+    const v = String(raw || '').toLowerCase().trim();
+    if (v === 'spaces') return 'profiles';
+    if (v === 'agents') return 'automation';
+    if (v === 'settings') return 'profiles';
+    if (['home', 'shields', 'profiles', 'extensions', 'import', 'automation'].includes(v)) return v;
+    return 'home';
+  }
+
+  const VIEW_TITLES = {
+    home: 'New Tab',
+    shields: 'Shields',
+    profiles: 'Profiles',
+    extensions: 'Extensions',
+    import: 'Import',
+    automation: 'Automation'
+  };
+
+  const VIEW_SCOPES = {
+    shields: 'Blocks ads and trackers privately on this Mac.',
+    profiles: 'Each profile keeps its own cookies, history, and sign-ins.',
+    extensions: 'Manage browser extensions compatible with macOS WebKit.',
+    import: 'Read bookmarks directly from other browsers on this Mac.',
+    automation: 'Optional AI tools and safety permissions. Nothing runs without you.'
+  };
+
+  window.__kestrelHydrate = (incoming) => {
+    if (!incoming || typeof incoming !== 'object') return;
+    if (incoming.activeSpace) state.activeSpace = incoming.activeSpace;
+    if (typeof incoming.isPrivate === 'boolean') state.isPrivate = incoming.isPrivate;
+    if (incoming.policy) {
+      state.policy = incoming.policy;
+      const sel = document.getElementById('policy-select');
+      if (sel) sel.value = incoming.policy;
+    }
+    if (typeof incoming.activeAgents === 'number') state.activeAgents = incoming.activeAgents;
+    if (incoming.shieldStats) state.shieldStats = incoming.shieldStats;
+    if (Array.isArray(incoming.spaces)) state.spaces = incoming.spaces;
+    if (Array.isArray(incoming.audit)) state.audit = incoming.audit;
+    if (Array.isArray(incoming.browsers)) state.browsers = incoming.browsers;
+    if (Array.isArray(incoming.filterLists)) state.filterLists = incoming.filterLists;
+    if (Array.isArray(incoming.aiProviders)) state.aiProviders = incoming.aiProviders;
+    if (Array.isArray(incoming.extensions) && incoming.extensions.length > 0) state.extensions = incoming.extensions;
+    if (Array.isArray(incoming.disabledShieldHosts)) state.disabledShieldHosts = incoming.disabledShieldHosts;
+    if (Array.isArray(incoming.shieldBlockLog)) state.shieldBlockLog = incoming.shieldBlockLog;
+    if (Array.isArray(incoming.workerRuns)) state.workerRuns = incoming.workerRuns;
+    if (typeof incoming.hibernationMinutes === 'number') {
+      const hm = document.getElementById('hib-minutes');
+      if (hm) hm.value = String(incoming.hibernationMinutes);
+    }
+    renderAll();
+  };
+
+  window.__kestrelFeedback = (targetId, message, kind) => {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    el.hidden = false;
+    el.textContent = message;
+    el.className = 'k-feedback ' + (kind === 'err' ? 'k-feedback-err' : kind === 'warn' ? 'k-feedback-warn' : 'k-feedback-ok');
+  };
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'textContent') node.textContent = v;
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        if (typeof child === 'string') node.appendChild(document.createTextNode(child));
+        else if (child) node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function switchView(rawNext, focusTab, notifyNative = true) {
+    const nextView = normalizeView(rawNext);
+    state.view = nextView;
+
+    const ntpEl = document.getElementById('view-ntp');
+    const settingsEl = document.getElementById('view-settings');
+    const isHome = nextView === 'home';
+
+    if (ntpEl) ntpEl.hidden = !isHome;
+    if (settingsEl) settingsEl.hidden = isHome;
+
+    const title = (isHome && state.isPrivate) ? 'Private Tab' : (VIEW_TITLES[nextView] || 'New Tab');
+    document.title = title;
+
+    if (!isHome) {
+      const vt = document.getElementById('view-title');
+      if (vt) vt.textContent = title;
+      const scope = document.getElementById('scope-summary');
+      if (scope && VIEW_SCOPES[nextView]) scope.textContent = VIEW_SCOPES[nextView];
+
+      document.querySelectorAll('.k-tab').forEach((tab) => {
+        const active = tab.dataset.view === nextView;
+        tab.setAttribute('aria-selected', String(active));
+        const panel = document.getElementById(tab.getAttribute('aria-controls'));
+        if (panel) panel.hidden = !active;
+        if (active && focusTab) tab.focus();
+      });
+    }
+
+    const nextHash = isHome ? '' : '#' + nextView;
+    const nextURL = 'kestrel://start' + nextHash;
+    if (history && history.replaceState) {
+      history.replaceState(null, '', nextHash || location.pathname);
+    }
+    if (notifyNative) {
+      postNative('viewChanged', { url: nextURL, title });
+    }
+    updateStopButtons();
+  }
+
+  function updateStopButtons() {
+    const hasActive = state.activeAgents > 0;
+    const ntpStop = document.getElementById('btn-kill-ntp');
+    const settingsStop = document.getElementById('btn-kill-all');
+    if (ntpStop) {
+      ntpStop.hidden = !hasActive;
+      if (hasActive) ntpStop.textContent = 'Stop agents (' + state.activeAgents + ')';
+    }
+    if (settingsStop) {
+      settingsStop.hidden = !hasActive && state.view !== 'automation';
+      settingsStop.textContent = hasActive ? 'Stop agents (' + state.activeAgents + ')' : 'Stop agents';
+    }
+  }
+
+  const expandedSpaceIDs = new Set();
+
+  function wireRowToggle(btn, detailEl, persistKey) {
+    btn.addEventListener('click', () => {
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      btn.setAttribute('aria-expanded', String(!expanded));
+      detailEl.hidden = expanded;
+      if (persistKey) {
+        if (expanded) expandedSpaceIDs.delete(persistKey);
+        else expandedSpaceIDs.add(persistKey);
+      }
+      if (expanded) btn.focus();
+    });
+  }
+
+  function renderNTP() {
+    const isPriv = state.isPrivate;
+    const profileNameEl = document.getElementById('ntp-profile-name');
+    const profileDot = document.getElementById('ntp-profile-dot');
+    const settingsBtn = document.getElementById('btn-open-settings');
+    const headingEl = document.getElementById('ntp-heading');
+    const hintEl = document.getElementById('ntp-hint');
+    const privIcon = document.getElementById('ntp-private-icon');
+    const privNote = document.getElementById('ntp-private-note');
+    const shortcutsSection = document.getElementById('ntp-shortcuts-section');
+    const linksNav = document.querySelector('.ntp-links');
+
+    if (profileNameEl) profileNameEl.textContent = isPriv ? 'Private Browsing' : state.activeSpace;
+    if (profileDot) {
+      if (isPriv) {
+        profileDot.className = 'ntp-dot';
+      } else {
+        const activeObj = state.spaces.find((s) => s.name === state.activeSpace);
+        const pol = (activeObj && activeObj.policy || state.policy || '').toLowerCase();
+        profileDot.className = 'ntp-dot' + (pol.includes('lock') || pol.includes('strict') ? ' ntp-dot-danger' : pol.includes('read') ? ' ntp-dot-muted' : '');
+      }
+    }
+    if (settingsBtn) settingsBtn.hidden = isPriv;
+    if (privIcon) privIcon.hidden = !isPriv;
+    if (privNote) privNote.hidden = !isPriv;
+    if (shortcutsSection) shortcutsSection.hidden = isPriv;
+    if (headingEl) headingEl.textContent = isPriv ? 'Private Browsing' : 'Kestrel';
+    if (hintEl) {
+      hintEl.textContent = isPriv
+        ? 'Kestrel doesn’t save your tabs, cookies, or site data in this window.'
+        : 'Search or enter a website in the bar above.';
+    }
+    if (linksNav) {
+      linksNav.querySelectorAll('[data-goto]').forEach((btn) => {
+        const target = btn.dataset.goto;
+        btn.hidden = isPriv && target !== 'shields';
+      });
+    }
+
+    const blocked = Number(state.shieldStats.blocked_requests || 0);
+    const privEl = document.getElementById('ntp-privacy-summary');
+    if (privEl) {
+      privEl.innerHTML = '';
+      if (isPriv) {
+        privEl.textContent = blocked > 0
+          ? 'Closes clean · Trackers blocked: ' + blocked.toLocaleString()
+          : 'Closes clean · Nothing saved to disk · Shields on';
+      } else if (blocked > 0) {
+        privEl.appendChild(document.createTextNode('Trackers blocked: '));
+        privEl.appendChild(el('strong', { textContent: blocked.toLocaleString() }));
+        privEl.appendChild(document.createTextNode(' · Private on this Mac'));
+      } else {
+        privEl.textContent = 'Ad & tracker blocking is on · Private on this Mac';
+      }
+    }
+
+    if (isPriv) return;
+
+    const grid = document.getElementById('ntp-shortcuts-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    const list = loadShortcuts();
+
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const letter = String(item.name || item.url || '?').trim().charAt(0).toUpperCase() || 'W';
+      const tile = el('button', { type: 'button', className: 'ntp-tile', title: item.url }, [
+        el('span', { className: 'ntp-monogram', 'aria-hidden': 'true', textContent: letter }),
+        el('span', { className: 'ntp-tile-label', textContent: item.name })
+      ]);
+      tile.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('navigateCurrent', { url: item.url });
+        else window.open(item.url, '_blank', 'noopener');
+      });
+
+      const wrap = el('div', { className: 'ntp-tile-wrap' }, [tile]);
+      if (!item.builtin) {
+        const rm = el('button', {
+          type: 'button',
+          className: 'ntp-tile-remove',
+          'aria-label': 'Remove ' + item.name,
+          title: 'Remove shortcut',
+          textContent: '×'
+        });
+        rm.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const next = loadShortcuts().filter((_, idx) => idx !== i);
+          saveShortcuts(next);
+          renderNTP();
+        });
+        wrap.appendChild(rm);
+      }
+      grid.appendChild(wrap);
+    }
+
+    const addBtn = el('button', { type: 'button', className: 'ntp-tile ntp-tile-add', 'aria-label': 'Add favorite shortcut' }, [
+      el('span', { className: 'ntp-monogram', 'aria-hidden': 'true', textContent: '+' }),
+      el('span', { className: 'ntp-tile-label', textContent: 'Add' })
+    ]);
+    addBtn.addEventListener('click', () => {
+      const form = document.getElementById('ntp-add-form');
+      if (form) {
+        form.hidden = false;
+        const nameInput = document.getElementById('ntp-shortcut-name');
+        if (nameInput) nameInput.focus();
+      }
+    });
+    grid.appendChild(addBtn);
+  }
+
+  function renderFacts() {
+    const spaceEl = document.getElementById('fact-space');
+    if (spaceEl) spaceEl.textContent = state.activeSpace;
+    const rulesEl = document.getElementById('fact-rules');
+    if (rulesEl) rulesEl.textContent = Number(state.shieldStats.compiled_rule_count || 0).toLocaleString();
+    const blkEl = document.getElementById('fact-blocked');
+    if (blkEl) blkEl.textContent = Number(state.shieldStats.blocked_requests || 0).toLocaleString();
+    const labelMap = { readonly: 'Read-only', trusted: 'Trusted', lockdown: 'Strict' };
+    const polEl = document.getElementById('fact-policy');
+    if (polEl) polEl.textContent = labelMap[state.policy] || state.policy;
+  }
+
+  function switchSubView(nextSub) {
+    document.querySelectorAll('.k-subtab').forEach((t) => {
+      t.setAttribute('aria-selected', String(t.dataset.subview === nextSub));
+    });
+    document.querySelectorAll('.k-subpanel').forEach((p) => {
+      p.hidden = p.dataset.subpanel !== nextSub;
+    });
+  }
+
+  function renderSpaces() {
+    const list = document.getElementById('spaces-list');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const sp of state.spaces) {
+      const isExpanded = expandedSpaceIDs.has(sp.id);
+      const badgeSuffix = Array.isArray(sp.badges) && sp.badges.length ? ' · ' + sp.badges.join(' · ') : '';
+      const detail = el('div', { className: 'k-row-detail' }, [
+        el('div', { textContent: sp.detail }),
+        el('div', { className: 'k-form-row' }, [
+          (() => {
+            const b = el('button', { type: 'button', className: 'k-btn k-btn-primary', textContent: 'Switch profile' });
+            b.addEventListener('click', () => {
+              state.activeSpace = sp.name;
+              renderAll();
+              postNative('switchSpace', { spaceId: sp.id });
+              window.__kestrelFeedback('omni-feedback', 'Switched to ' + sp.name + '.', 'ok');
+            });
+            return b;
+          })(),
+          (() => {
+            const edit = el('button', { type: 'button', className: 'k-btn', textContent: 'Customize…' });
+            edit.addEventListener('click', () => {
+              if (hasNativeBridge) postNative('editSpaceIdentity', { spaceId: sp.id });
+              else window.__kestrelFeedback('omni-feedback', 'Preview mode: inside Kestrel.app opens proxy, User-Agent, and local-network options.', 'warn');
+            });
+            return edit;
+          })(),
+          el('span', { className: 'k-note', textContent: sp.hibernated > 0 ? sp.hibernated + ' paused' : '' })
+        ])
+      ]);
+      detail.hidden = !isExpanded;
+      const toggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': String(isExpanded), 'aria-label': 'Manage ' + sp.name, textContent: 'Manage' });
+      wireRowToggle(toggle, detail, sp.id);
+      const isActive = sp.name === state.activeSpace;
+      const tabLabel = sp.tabs === 1 ? '1 tab' : sp.tabs + ' tabs';
+      const head = el('div', { className: 'k-row-head' }, [
+        el('div', { className: 'k-row-title', textContent: sp.name }),
+        el('div', { className: 'k-row-sub', textContent: tabLabel + ' · ' + sp.policy + badgeSuffix }),
+        el('div', { className: 'k-state ' + (isActive ? 'k-state-ok' : 'k-state-muted'), textContent: isActive ? 'Active' : 'Separate' }),
+        toggle
+      ]);
+      list.appendChild(el('div', { className: 'k-row' }, [head, detail]));
+    }
+  }
+
+  function renderShieldExceptions() {
+    const list = document.getElementById('shield-exceptions-list');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!state.disabledShieldHosts.length) {
+      list.appendChild(el('div', { className: 'k-empty', textContent: 'Protection is on for every website.' }));
+      return;
+    }
+    for (const host of state.disabledShieldHosts) {
+      const btn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Turn on' });
+      btn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('enableShieldHost', { host });
+        else {
+          state.disabledShieldHosts = state.disabledShieldHosts.filter((h) => h !== host);
+          renderShieldExceptions();
+        }
+      });
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title k-mono', textContent: host }),
+          el('div', { className: 'k-row-sub', textContent: 'Blocking paused' }),
+          el('div', { className: 'k-state k-state-warn', textContent: 'Paused' }),
+          btn
+        ])
+      ]));
+    }
+  }
+
+  function renderShieldBlocks() {
+    const list = document.getElementById('shield-blocks-list');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!state.shieldBlockLog.length) {
+      list.appendChild(el('div', { className: 'k-empty', textContent: 'No blocked requests logged in this session yet.' }));
+      return;
+    }
+    for (const b of state.shieldBlockLog.slice(0, 20)) {
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title k-mono', textContent: b.url }),
+          el('div', { className: 'k-row-sub k-mono', textContent: b.rule }),
+          el('div', { className: 'k-state k-state-block', textContent: b.layer }),
+          el('span', { className: 'k-note k-mono', textContent: Number(b.latency_us || 0).toFixed(1) + ' µs' })
+        ])
+      ]));
+    }
+  }
+
+  function renderWorkerRuns() {
+    const list = document.getElementById('worker-runs-list');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!state.workerRuns.length) {
+      list.appendChild(el('div', { className: 'k-empty', textContent: 'No batch tasks run in this session.' }));
+      return;
+    }
+    for (const w of state.workerRuns) {
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: w.urls + ' page(s) · ' + w.ok + ' fast' }),
+          el('div', { className: 'k-row-sub', textContent: w.promoted + ' rendered · ' + w.blocked + ' blocked · ~' + w.tokens + ' tok' }),
+          el('div', { className: 'k-state k-state-ok', textContent: 'Done' }),
+          el('span', { className: 'k-note k-mono', textContent: w.ms + ' ms' })
+        ])
+      ]));
+    }
+  }
+
+  function renderShieldLayers() {
+    const list = document.getElementById('shield-layers-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const s = state.shieldStats;
+    const layers = [
+      {
+        name: 'Network content blocking',
+        sub: s.slot_count + ' / 5 slots · ' + Number(s.compiled_rule_count || 0).toLocaleString() + ' rules',
+        state: 'On',
+        detail: 'Runs inside the system WebKit networking process. Capacity: ' + Number(s.max_capacity || 750000).toLocaleString() + ' rules.'
+      },
+      {
+        name: 'Cosmetic hiding & scriptlets',
+        sub: 'Ad elements · Cookie banner cleanup',
+        state: 'On',
+        detail: 'Runs inside an isolated script world. Mean lookup time: ' + Number(s.avg_lookup_us || 0).toFixed(1) + ' µs.'
+      },
+      {
+        name: 'Private session request guard',
+        sub: 'Tracking parameter cleanup · Agent Sandbox',
+        state: 'Ready',
+        detail: 'Checks domain allowlists and removes tracking query parameters for isolated agent sessions.'
+      }
+    ];
+    for (const l of layers) {
+      const detail = el('div', { className: 'k-row-detail', hidden: '' }, [el('div', { textContent: l.detail })]);
+      const toggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': 'false', 'aria-label': 'Details for ' + l.name, textContent: 'Details' });
+      wireRowToggle(toggle, detail);
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: l.name }),
+          el('div', { className: 'k-row-sub', textContent: l.sub }),
+          el('div', { className: 'k-state k-state-ok', textContent: l.state }),
+          toggle
+        ]),
+        detail
+      ]));
+    }
+  }
+
+  function renderAudit() {
+    const list = document.getElementById('audit-list');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const e of state.audit) {
+      const ok = e.status === 'ok' || e.status === 'allowed';
+      const detail = el('div', { className: 'k-row-detail', hidden: '' }, [
+        el('div', { textContent: e.detail }),
+        el('div', { className: 'k-note k-mono', textContent: 'Chain hash: ' + e.hash })
+      ]);
+      const toggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': 'false', 'aria-label': 'Details for ' + e.action, textContent: 'Proof' });
+      wireRowToggle(toggle, detail);
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: e.action }),
+          el('div', { className: 'k-row-sub', textContent: e.target }),
+          el('div', { className: 'k-state ' + (ok ? 'k-state-ok' : 'k-state-block'), textContent: e.status }),
+          toggle
+        ]),
+        detail
+      ]));
+    }
+  }
+
+  function renderExtensions() {
+    const list = document.getElementById('extensions-list');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const ext of state.extensions) {
+      const detail = el('div', { className: 'k-row-detail', hidden: '' }, [el('div', { textContent: ext.detail })]);
+      const toggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': 'false', 'aria-label': 'Notes for ' + ext.name, textContent: 'Notes' });
+      wireRowToggle(toggle, detail);
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: ext.name }),
+          el('div', { className: 'k-row-sub', textContent: 'Manifest V' + ext.mv }),
+          el('div', { className: 'k-state ' + (ext.status === 'Verified' || ext.status === 'Loaded' ? 'k-state-ok' : 'k-state-block'), textContent: ext.status }),
+          toggle
+        ]),
+        detail
+      ]));
+    }
+  }
+
+  function renderBrowsers() {
+    const list = document.getElementById('browsers-list');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const b of state.browsers) {
+      const actionBtn = el('button', {
+        type: 'button',
+        className: 'k-row-btn',
+        'aria-label': b.detected ? 'Import from ' + b.name : b.name + ' not found',
+        textContent: b.detected ? 'Import' : 'Not found'
+      });
+      if (!b.detected) actionBtn.disabled = true;
+      actionBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('importBrowser', { browserId: b.id });
+        else window.__kestrelFeedback('import-feedback', 'Preview mode: inside Kestrel.app reads ' + b.path + ' locally with 0 bytes uploaded.', 'warn');
+      });
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: b.name }),
+          el('div', { className: 'k-row-sub', textContent: b.spaces ? 'Bookmarks & folders' : 'Bookmarks' }),
+          el('div', { className: 'k-state ' + (b.detected ? 'k-state-ok' : 'k-state-muted'), textContent: b.detected ? 'Found' : 'Not installed' }),
+          actionBtn
+        ])
+      ]));
+    }
+  }
+
+  function renderFilterLists() {
+    const list = document.getElementById('filter-lists');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const fl of state.filterLists) {
+      const cached = (fl.cached_rules || 0) > 0;
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: fl.name }),
+          el('div', { className: 'k-row-sub', textContent: cached ? (fl.cached_rules.toLocaleString() + ' rules downloaded') : 'Built-in list active' }),
+          el('div', { className: 'k-state ' + (cached ? 'k-state-ok' : 'k-state-muted'), textContent: cached ? 'Updated' : 'Built-in' }),
+          el('span', { className: 'k-note', textContent: '' })
+        ])
+      ]));
+    }
+  }
+
+  function renderAIProviders() {
+    const list = document.getElementById('ai-providers-list');
+    if (!list) return;
+    list.innerHTML = '';
+    for (const p of state.aiProviders) {
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: p.label }),
+          el('div', { className: 'k-row-sub', textContent: p.keychainStored ? 'Saved in macOS Keychain' : 'No API key required' }),
+          el('div', { className: 'k-state ' + (p.configured ? 'k-state-ok' : 'k-state-muted'), textContent: p.configured ? 'Ready' : 'Off' }),
+          el('span', { className: 'k-note', textContent: '' })
+        ])
+      ]));
+    }
+  }
+
+  function renderAll() {
+    renderNTP();
+    renderFacts();
+    renderSpaces();
+    renderShieldLayers();
+    renderShieldExceptions();
+    renderShieldBlocks();
+    renderWorkerRuns();
+    renderFilterLists();
+    renderAIProviders();
+    renderAudit();
+    renderExtensions();
+    renderBrowsers();
+    updateStopButtons();
+  }
+
+  // NTP navigation & shortcut events
+  document.getElementById('btn-open-settings')?.addEventListener('click', () => switchView('profiles', false));
+  document.getElementById('btn-back-ntp')?.addEventListener('click', () => switchView('home', false));
+  document.querySelectorAll('.ntp-link[data-goto]').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.goto, false));
+  });
+
+  document.getElementById('btn-cancel-shortcut')?.addEventListener('click', () => {
+    const form = document.getElementById('ntp-add-form');
+    if (form) form.hidden = true;
+  });
+
+  document.getElementById('ntp-add-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const nameInput = document.getElementById('ntp-shortcut-name');
+    const urlInput = document.getElementById('ntp-shortcut-url');
+    const rawUrl = (urlInput?.value || '').trim();
+    if (!rawUrl) return;
+    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : 'https://' + rawUrl;
+    let name = (nameInput?.value || '').trim();
+    if (!name) {
+      try { name = new URL(url).hostname.replace(/^www\./, ''); }
+      catch (_) { name = rawUrl; }
+    }
+    const list = loadShortcuts();
+    list.push({ name, url, builtin: false });
+    saveShortcuts(list);
+    if (nameInput) nameInput.value = '';
+    if (urlInput) urlInput.value = '';
+    const form = document.getElementById('ntp-add-form');
+    if (form) form.hidden = true;
+    renderNTP();
+  });
+
+  // Sub-tabs inside Automation
+  document.querySelectorAll('.k-subtab').forEach((sub) => {
+    sub.addEventListener('click', () => switchSubView(sub.dataset.subview));
+  });
+
+  document.getElementById('btn-copy-mcp-slim')?.addEventListener('click', () => {
+    const txt = JSON.stringify({ mcpServers: { kestrel: { command: 'kestrel', args: ['mcp', '--slim'] } } }, null, 2);
+    if (hasNativeBridge) postNative('copyText', { text: txt });
+    else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => {
+        window.__kestrelFeedback('agent-feedback', 'Copied --slim MCP configuration (8 core tools).', 'ok');
+      }).catch(() => {
+        window.__kestrelFeedback('agent-feedback', 'Clipboard access denied — copy snippet manually.', 'warn');
+      });
+    }
+  });
+
+  // Settings tab bar
+  document.querySelectorAll('.k-tab').forEach((tab) => {
+    tab.addEventListener('click', () => switchView(tab.dataset.view, false));
+    tab.addEventListener('keydown', (ev) => {
+      const tabs = Array.from(document.querySelectorAll('.k-tab'));
+      const idx = tabs.indexOf(tab);
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        switchView(tabs[(idx + 1) % tabs.length].dataset.view, true);
+      } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        switchView(tabs[(idx - 1 + tabs.length) % tabs.length].dataset.view, true);
+      } else if (ev.key === 'Home') {
+        ev.preventDefault();
+        switchView(tabs[0].dataset.view, true);
+      } else if (ev.key === 'End') {
+        ev.preventDefault();
+        switchView(tabs[tabs.length - 1].dataset.view, true);
+      }
+    });
+  });
+
+  document.getElementById('btn-hibernate')?.addEventListener('click', () => {
+    postNative('hibernateIdle');
+    window.__kestrelFeedback('omni-feedback', hasNativeBridge ? 'Paused unused tabs to free memory.' : 'Preview mode: pauses inactive tabs to free memory.', 'ok');
+  });
+
+  const handleStopAgents = () => {
+    postNative('killAllAgents');
+    state.activeAgents = 0;
+    updateStopButtons();
+    switchView('automation', false);
+    window.__kestrelFeedback('agent-feedback', 'All automated tasks stopped.', 'err');
+  };
+  document.getElementById('btn-kill-all')?.addEventListener('click', handleStopAgents);
+  document.getElementById('btn-kill-ntp')?.addEventListener('click', handleStopAgents);
+
+  document.getElementById('shield-test-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const url = document.getElementById('shield-test-url').value.trim();
+    if (hasNativeBridge) {
+      postNative('checkShieldUrl', { url });
+    } else {
+      const blocked = /(doubleclick|googlesyndication|google-analytics|criteo|taboola|outbrain)/i.test(url);
+      window.__kestrelFeedback(
+        'shield-test-feedback',
+        blocked ? 'Blocked by filter rule (' + url + ').' : 'Allowed in preview (' + url + ').',
+        blocked ? 'ok' : 'warn'
+      );
+    }
+  });
+
+  document.getElementById('btn-reload-rules')?.addEventListener('click', () => {
+    const rules = document.getElementById('custom-rules').value;
+    if (hasNativeBridge) postNative('reloadRules', { rules });
+    else document.getElementById('rules-feedback').textContent = 'Preview mode: rules apply live inside Kestrel.app.';
+  });
+
+  document.getElementById('policy-select')?.addEventListener('change', (ev) => {
+    state.policy = ev.target.value;
+    renderFacts();
+    postNative('setPolicy', { policy: state.policy });
+    window.__kestrelFeedback('agent-feedback', 'Permission level updated to ' + ev.target.options[ev.target.selectedIndex].text + '.', 'ok');
+  });
+
+  document.getElementById('btn-verify-audit')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('verifyAudit');
+    else window.__kestrelFeedback('agent-feedback', 'Activity log chain looks intact (preview).', 'ok');
+  });
+
+  document.getElementById('btn-copy-mcp')?.addEventListener('click', () => {
+    const txt = document.getElementById('mcp-snippet').textContent;
+    if (hasNativeBridge) postNative('copyText', { text: txt });
+    else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => {
+        window.__kestrelFeedback('agent-feedback', 'Copied MCP configuration.', 'ok');
+      }).catch(() => {
+        window.__kestrelFeedback('agent-feedback', 'Clipboard access denied — copy manually.', 'warn');
+      });
+    }
+  });
+
+  document.getElementById('camel-test-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const action = document.getElementById('camel-action').value;
+    const url = document.getElementById('camel-url').value.trim();
+    const sensitivity = document.getElementById('camel-sensitivity').value;
+    if (hasNativeBridge) {
+      postNative('evalCamel', { action, url, sensitivity });
+    } else {
+      if (action === 'shell') {
+        window.__kestrelFeedback('camel-test-result', 'Blocked: shell commands are disabled in Kestrel.', 'err');
+      } else if (sensitivity === 'secret' && (action === 'fetch_external' || action === 'send_email')) {
+        window.__kestrelFeedback('camel-test-result', 'Blocked: secret data cannot be sent to ' + url + '.', 'err');
+      } else if (action === 'payment' || action === 'send_email') {
+        window.__kestrelFeedback('camel-test-result', 'Requires Touch ID approval before continuing.', 'warn');
+      } else {
+        window.__kestrelFeedback('camel-test-result', 'Allowed under ' + state.policy + ' permissions.', 'ok');
+      }
+    }
+  });
+
+  document.getElementById('btn-audit-manifest')?.addEventListener('click', () => {
+    const raw = document.getElementById('manifest-input').value;
+    if (hasNativeBridge) {
+      postNative('auditManifest', { manifest: raw });
+    } else {
+      try {
+        const parsed = JSON.parse(raw);
+        const perms = [].concat(parsed.permissions || []);
+        const bad = perms.filter((p) => p === 'debugger' || p === 'pageCapture' || p === 'webRequestBlocking');
+        if (parsed.devtools_page) bad.push('devtools_page');
+        if (bad.length) window.__kestrelFeedback('manifest-result', 'Unsupported APIs: ' + bad.join(', ') + '.', 'err');
+        else window.__kestrelFeedback('manifest-result', 'Compatible: no unsupported APIs found for ' + (parsed.name || 'extension') + '.', 'ok');
+      } catch (e) {
+        window.__kestrelFeedback('manifest-result', 'Invalid JSON: ' + e.message, 'err');
+      }
+    }
+  });
+
+  document.getElementById('space-create-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const input = document.getElementById('new-space-name');
+    const name = (input.value || '').trim();
+    if (!name) return;
+    input.value = '';
+    if (hasNativeBridge) postNative('createSpace', { name });
+    else {
+      state.spaces.push({ id: name.toLowerCase(), name, storeId: 'store-' + name.toLowerCase(), tabs: 0, hibernated: 0, policy: 'Read-only', detail: 'Separate logins, cookies, and browsing data.' });
+      renderSpaces();
+    }
+  });
+
+  document.getElementById('hib-minutes')?.addEventListener('change', (ev) => {
+    const mins = Math.max(1, Number(ev.target.value || 15));
+    postNative('setHibernationMinutes', { minutes: mins });
+  });
+
+  document.getElementById('btn-update-filters')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('updateFilters');
+    else {
+      const el = document.getElementById('shield-test-result');
+      if (el) el.textContent = 'Preview mode: downloads EasyList, EasyPrivacy, Peter Lowe, and cookie lists inside Kestrel.app.';
+    }
+  });
+
+  document.getElementById('btn-run-pool')?.addEventListener('click', () => {
+    const urls = document.getElementById('pool-urls').value;
+    if (hasNativeBridge) postNative('runPool', { urls });
+    else window.__kestrelFeedback('pool-result', 'Preview mode: runs up to 5 parallel fetches inside Kestrel.app.', 'ok');
+  });
+
+  document.getElementById('btn-save-ai-key')?.addEventListener('click', () => {
+    const provider = document.getElementById('ai-provider').value;
+    const apiKey = document.getElementById('ai-key').value.trim();
+    document.getElementById('ai-key').value = '';
+    if (hasNativeBridge) postNative('saveAIKey', { provider, apiKey });
+    else window.__kestrelFeedback('ai-feedback', 'Preview mode: saves key securely in macOS Keychain.', 'ok');
+  });
+
+  document.getElementById('btn-triage-ai')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('triageAI');
+    else window.__kestrelFeedback('ai-feedback', 'Preview mode: checks on-device Apple model and local Ollama.', 'ok');
+  });
+
+  document.getElementById('btn-export-vault')?.addEventListener('click', () => {
+    const passphrase = document.getElementById('vault-pass').value;
+    document.getElementById('vault-pass').value = '';
+    if (passphrase.length < 8) {
+      window.__kestrelFeedback('vault-feedback', 'Use a passphrase of at least 8 characters.', 'err');
+      return;
+    }
+    if (hasNativeBridge) postNative('exportVault', { passphrase });
+    else window.__kestrelFeedback('vault-feedback', 'Preview mode: encrypts profiles and bookmarks locally.', 'ok');
+  });
+
+  document.getElementById('btn-load-extension')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('loadExtension');
+    else window.__kestrelFeedback('manifest-result', 'Preview mode: opens folder picker inside Kestrel.app.', 'warn');
+  });
+
+  // Boot
+  if (!hasNativeBridge) {
+    const ind = document.getElementById('sample-indicator');
+    if (ind) ind.hidden = false;
+  }
+  const initialHash = (location.hash || '').replace('#', '');
+  switchView(initialHash || 'home', false, false);
+  renderAll();
+  postNative('ready');
+})();

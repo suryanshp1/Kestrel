@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Jamf / Kandji Enterprise MDM Configuration Profile for dev.kestrel.browser (PRD FR-13) -->
+    <key>KestrelDisableAgentMode</key>
+    <false/>
+    <key>KestrelForceDLP</key>
+    <true/>
+    <key>KestrelMinPolicy</key>
+    <string>readonly</string>
+    <key>KestrelHibernationMinutes</key>
+    <integer>15</integer>
+    <key>KestrelAllowedDomains</key>
+    <array>
+        <string>github.com</string>
+        <string>linear.app</string>
+        <string>notion.so</string>
+        <string>docs.rs</string>
+    </array>
+</dict>
+</plist>

@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "15.4"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-swift:
+    name: Build, Test & Verify (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show macOS & Swift toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          swift --version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting (advisory until baseline fmt PR lands)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy (advisory until baseline warnings are resolved)
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets
+
+      - name: Run Rust workspace tests
+        env:
+          KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-rust-audit.jsonl
+        run: cargo test --workspace
+
+      - name: Build release app bundle & DMG
+        run: make dmg
+
+      - name: Run Swift Testing suite
+        env:
+          KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-swift-audit.jsonl
+        run: make test-swift
+
+      - name: Verify metrics, signature & OWASP red-team SLAs
+        env:
+          KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-metrics-audit.jsonl
+        run: |
+          chmod +x scripts/verify-metrics.sh
+          ./scripts/verify-metrics.sh
+
+      - name: Upload DMG artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kestrel-arm64-dmg
+          path: dist/Kestrel-*-arm64.dmg
+          retention-days: 7

@@ -1,0 +1,216 @@
+<div align="center">
+
+<img src="docs/assets/icon.png" alt="Kestrel" width="104" height="104" />
+
+# Kestrel
+
+**Lightweight, adblock-native, agentic-first macOS browser.**
+
+System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking + MCP / WebDriver BiDi for AI agents.  
+**Zero Chromium fork · Zero Electron · Zero telemetry.**
+
+<p>
+  <a href="https://github.com/kestrel-browser/kestrel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kestrel-browser/kestrel/ci.yml?style=flat-square&label=CI&color=68B0A1" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-181A1D?style=flat-square" alt="License: Apache-2.0" /></a>
+  <a href="#prerequisites"><img src="https://img.shields.io/badge/macOS-15.4%2B%20Apple%20Silicon-181A1D?style=flat-square" alt="macOS 15.4+ Apple Silicon" /></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/OWASP%20ASI01--10-12%2F12%20pass-68B0A1?style=flat-square" alt="OWASP ASI01-ASI10: 12/12 pass" /></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/telemetry-0%20B-68B0A1?style=flat-square" alt="Zero telemetry" /></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#highlights">Highlights</a> ·
+  <a href="#connect-agents-via-mcp">MCP Setup</a> ·
+  <a href="#cli-cheat-sheet">CLI</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="SECURITY.md">Security</a>
+</p>
+
+<br />
+
+| Footprint | Memory (idle) | Shield Lookup | CLI Startup | OWASP ASI01–ASI10 | Telemetry |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **`12 MB` `.app` · `5.4 MB` `.dmg`** | **`~43 MB` RSS** | **`1.85 µs` / lookup** | **`20 ms`** | **`12/12` (`0%` exploit)** | **`0 B`** |
+
+</div>
+
+> Targets **macOS 15.4+ (Sequoia)** on Apple Silicon (`arm64`). Ad-hoc signed with Hardened Runtime.
+
+---
+
+## Highlights
+
+| Area | What Kestrel Ships |
+| :--- | :--- |
+| **Native macOS Shell**<br />`Sources/KestrelApp` | Swift 6 / AppKit over system `WKWebView` with traffic-light-safe collapsing sidebar, precision `OmniboxView`, inline `FindBarView`, resizable `NSSplitView` (`1×` / `2×` / `4×`), Peek overlay, Space Identity editor (`${ENV_VAR}` proxy interpolation), fuzzy `CommandPalette`, live-preview Agent Activity Drawer, and **self-contained lazy zero-cost native DevTools** (Elements picker + Box Model, Console REPL, Network timing + Shield blocks, Page/Storage metadata, View Source; `isInspectable = false` with no external Safari inspector bridge). |
+| **3-Layer Adblock Shield**<br />`kestrel-core::shield` & `proxy` | `brave/adblock-rust` 0.13 compiling up to 5 `WKContentRuleList` slots (`750,000` rules max) + isolated cosmetic/scriptlet world (YouTube ad-skip, cookie auto-reject) + token-authenticated Layer-3 loopback egress DLP proxy (`127.0.0.1`, `407` auth guard). |
+| **CaMeL Security Engine**<br />`kestrel-core::camel` | Privileged/Quarantined dual-LLM boundary, taint tracking, policy profiles (`readonly`, `trusted`, `lockdown`), CometJacking URL/base64 guards, deterministic Touch ID HITL approval sheets (persuasion prose stripped), hidden macOS Keychain autofill (`autofill_login`), and `flock`-serialized SHA-256 hash-chained JSONL audit log. |
+| **Adaptive Task Router**<br />`kestrel-core::router` | Semantic AXTree serializer (`@eN` refs, ~17–120 tokens/step), GFM Markdown converter, optional Lightpanda CDP WebSocket sidecar (`kestrel-core::ws`), and automatic fallback to an isolated offscreen `WKWebView` awaiting `WKNavigationDelegate` completion. |
+| **Extensions, Importer & Vault**<br />`kestrel-core` | Upfront `manifest.json` auditor for `WKWebExtension` compatibility (top-30 curated list, explicit consent), offline importer for Arc / Chrome / Safari / Brave / Firefox / Zen / Dia (`0` outbound bytes), and AES-256-GCM zero-knowledge vault (PBKDF2-HMAC-SHA256, 600,000 rounds, v2 with v1 read compatibility). |
+| **Internal UI**<br />`Resources/web/` | Built with `Instrument Sans` (SIL OFL 1.1), warm-stone / charcoal palette, responsive across `1440` → `320px`. |
+
+---
+
+## Architecture
+
+Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module map, C ABI bridge, and build flow.
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│  Human Lane · Sources/KestrelApp (Swift 6 + AppKit + WKWebView)      │
+│  Sidebar · Spaces · Omnibox · FindBar · SplitView · Peek · Drawer    │
+└──────────────────────────┬───────────────────────────────────────────┘
+                           │  C ABI bridge + 0600 Unix mcp.sock
+┌──────────────────────────▼───────────────────────────────────────────┐
+│  Shared Rust Core · crates/kestrel-core                              │
+│  3-Layer Shield · CaMeL + flock Audit · Router · Vault · Ext Auditor │
+└──────────────────────────┬───────────────────────────────────────────┘
+                           │
+┌──────────────────────────▼───────────────────────────────────────────┐
+│  CLI & Agent Transports · crates/kestrel-cli                         │
+│  kestrel mcp (stdio / --slim / --http) · kestrel bidi · fetch · cli  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Prerequisites
+
+- **macOS 15.4+ (Sequoia)** on Apple Silicon (`arm64`)
+- **Rust** stable toolchain (`rustup`, tested with `1.92.0`)
+- **Swift 6.2+** (Xcode or macOS Command Line Tools; `make test-swift` handles CLT-only setups automatically)
+
+## Quick Start
+
+```bash
+# 1. Run Rust (42/42), Swift Testing (37/37), and isolated OWASP red-team tests
+make test
+
+# 2. Build signed app bundle (dist/Kestrel.app) and DMG (dist/Kestrel-0.1.0-arm64.dmg)
+make dmg
+
+# 3. Install to /Applications and launch
+rm -rf /Applications/Kestrel.app && ditto dist/Kestrel.app /Applications/Kestrel.app
+open -a /Applications/Kestrel.app
+```
+
+<details>
+<summary><b>Other useful build targets</b></summary>
+
+```bash
+make app                      # Build dist/Kestrel.app only
+make test-swift               # Run Swift Testing suite (auto-handles CLT-only macOS)
+make verify-web               # Audit Resources/web/ across 1440 / 1024 / 768 / 390 / 320px (requires LOOK_SCRIPT)
+./scripts/verify-metrics.sh   # Verify size, signature, latency, red-team & telemetry SLAs
+```
+
+</details>
+
+---
+
+## Connect Agents via MCP
+
+Attach Claude Code, Cursor, or Codex to Kestrel's `0600` Unix socket (`~/Library/Application Support/Kestrel/mcp.sock`). Add `--slim` to cut the tool schema payload by ~67% (`24` → `8` core tools):
+
+```json
+{
+  "mcpServers": {
+    "kestrel": {
+      "command": "/Applications/Kestrel.app/Contents/MacOS/kestrel",
+      "args": ["mcp", "--slim"]
+    }
+  }
+}
+```
+
+### Exposed MCP Tools
+
+| Mode | Count | Tools |
+| :--- | :---: | :--- |
+| **Full** (`kestrel mcp`) | 24 | `navigate`, `ax_snapshot`, `click_ref`, `fill_ref`, `extract_markdown`, `tabs_list`, `webmcp_tools`, `webmcp_invoke`, `batch_extract`, `camel_plan`, `autofill_login`, `camel_ai_plan`, `filters_update`, `shield_stats`, `agent_kill`, `screenshot`, `browser_links`, `browser_detect_forms`, `browser_network_requests`, `browser_console_messages`, `scroll_and_wait`, `wait_for_selector`, `handoff_to_human`, `handoff_status` |
+| **Slim** (`kestrel mcp --slim`) | 8 | `navigate`, `ax_snapshot`, `click_ref`, `fill_ref`, `extract_markdown`, `tabs_list`, `webmcp_invoke`, `agent_kill` |
+
+`navigate` awaits page load completion before returning (`loaded: true`), and blocked/failed tool responses propagate `isError: true`.
+
+<details>
+<summary><b>Optional loopback HTTP MCP & WebDriver BiDi</b></summary>
+
+```bash
+# Authenticated loopback-only HTTP MCP (requires >= 32-char token + Origin allowlist)
+export KESTREL_MCP_TOKEN="$(openssl rand -hex 32)"
+kestrel mcp --http --port 3000 --slim
+
+# Origin-guarded WebDriver BiDi RFC 6455 server (127.0.0.1 only, pre-upgrade Bearer/?token= auth)
+kestrel bidi 9222
+```
+
+</details>
+
+---
+
+## CLI Cheat Sheet
+
+```bash
+kestrel status                                                           # Live rule count, audit chain, telemetry_bytes
+kestrel fetch https://example.com --dump markdown                        # Structured GFM Markdown
+kestrel fetch https://example.com --dump links                           # Extracted links JSON
+kestrel fetch http://127.0.0.1:8080 --allow-private-network --dump ax    # Local dev opt-in (SSRF blocked by default)
+kestrel filters status                                                   # Inspect filter list cache (offline by default)
+kestrel filters update                                                   # Opt-in HTTPS download of EasyList/EasyPrivacy/etc.
+kestrel shield https://doubleclick.net/pixel.js https://example.com
+kestrel ext-audit '{"name":"Ext","manifest_version":3,"permissions":["debugger"]}'
+KESTREL_VAULT_PASS='...' kestrel vault encrypt secrets.json              # AES-256-GCM encrypted vault
+kestrel redteam                                                          # OWASP ASI01–ASI10 suite
+kestrel bench                                                            # adblock-rust lookup microbenchmark
+kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04 SHA-256 binary pin
+```
+
+> [!TIP]
+> **Test isolation:** Set `KESTREL_AUDIT_PATH=/path/to/temp.jsonl` to direct audit log writes away from `~/Library/Application Support/Kestrel/audit/session_audit.jsonl`.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action | Shortcut | Action |
+| :--- | :--- | :--- | :--- |
+| `⌘T` / `⌘⇧T` | New tab / Reopen closed tab | `⌘1`–`⌘9` | Jump to tab |
+| `⌘W` | Close tab | `⌘K` | Fuzzy Command Palette |
+| `⌘L` | Focus address bar (Omnibox) | `⌘⇧S` | Toggle Sidebar |
+| `⌘F` | Inline Find-in-Page | `⌘D` | Cycle Split View (`1×` / `2×` / `4×`) |
+| `⌘[` / `⌘]` | Back / Forward | `⌘+` / `⌘-` / `⌘0` | Zoom in / out / reset |
+| `⌘R` / `⌘⇧R` | Reload / Force reload | `⌘⇧A` | Toggle Agent Activity Drawer |
+| `⌘⇧[` / `⌘⇧]` | Previous / Next Space | `⌘⇧⎋` | Global Kill Switch (halt all active agent tabs & workers) |
+| `⌘⌥I` / `⌘⌥C` | Toggle DevTools / Element Picker | `⌘⌥J` / `⌘⌥U` | JavaScript Console / View Page Source |
+
+---
+
+## Verification
+
+| Check | Status | Coverage |
+| :--- | :---: | :--- |
+| `cargo test --workspace` | **`42/42`** | `29` `kestrel-core` + `13` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
+| `make test-swift` | **`37/37`** | Swift Testing on both Xcode and CLT-only macOS: DevTools formatters, sidebar resize clamping/collapse, Network status enrichment, safe cURL stub, `toolbarTrafficLightSafeInset`, `OmniboxView`, `FuzzyMatcher`, `${ENV_VAR}` fail-closed template resolution, network/shield/console ring buffers, tab isolation, JS escaping, Rust bridge. |
+| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint, Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA, OWASP ASI01–ASI10 (`12/12`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~23 ms`), and `telemetry_bytes: 0`. |
+| `make verify-web` | **Pass** | Confirms `Resources/web/` renders cleanly across `1440`, `1024`, `768`, `390`, and `320px`. |
+
+> [!NOTE]
+> **Privacy default:** Remote filter lists stay offline (`cached_rules: 0`) until you explicitly run `kestrel filters update` so cold launch makes zero outbound requests.
+
+---
+
+## Contributing & Community
+
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for local setup, coding standards, and pull request workflow.
+- Architecture and module boundaries are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- Release history lives in [`CHANGELOG.md`](CHANGELOG.md).
+- Participation is governed by our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
+## Security
+
+Do **not** report security issues publicly. Follow [`SECURITY.md`](SECURITY.md) to submit a private vulnerability advisory.
+
+## License
+
+Kestrel is licensed under the [Apache License 2.0](LICENSE). Third-party notices (including bundled `Instrument Sans` under SIL OFL 1.1 and `brave/adblock-rust` under MPL-2.0) are listed in [`NOTICE`](NOTICE) and [`Resources/web/OFL.txt`](Resources/web/OFL.txt).

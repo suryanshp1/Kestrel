@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>New Tab</title>
+  <link rel="stylesheet" href="font.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- CALM NEW TAB PAGE (#home) — familiar to Chrome, Safari, Brave, and Edge users -->
+  <main class="ntp" id="view-ntp">
+    <div class="ntp-top">
+      <div class="ntp-profile" id="ntp-profile-chip" aria-label="Active profile">
+        <span class="ntp-dot" id="ntp-profile-dot"></span>
+        <span id="ntp-profile-name">Personal</span>
+      </div>
+      <div class="ntp-top-actions">
+        <button type="button" class="k-btn k-btn-danger" id="btn-kill-ntp" hidden>Stop agents</button>
+        <button type="button" class="ntp-ghost-btn" id="btn-open-settings">Settings</button>
+      </div>
+    </div>
+
+    <div class="ntp-center">
+      <div class="ntp-private-icon" id="ntp-private-icon" hidden aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-5.94"/>
+          <path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19"/>
+          <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/>
+          <line x1="1" y1="1" x2="23" y2="23"/>
+        </svg>
+      </div>
+      <h1 class="ntp-brand" id="ntp-heading">Kestrel</h1>
+      <p class="ntp-hint" id="ntp-hint">Search or enter a website in the bar above.</p>
+      <p class="ntp-private-note" id="ntp-private-note" hidden>Your internet provider, employer, or the sites you visit can still see your activity.</p>
+
+      <section class="ntp-shortcuts" id="ntp-shortcuts-section" aria-label="Favorites">
+        <div class="ntp-grid" id="ntp-shortcuts-grid"></div>
+        <form class="ntp-add-form" id="ntp-add-form" hidden>
+          <input id="ntp-shortcut-name" class="k-input" type="text" placeholder="Name" aria-label="Shortcut name" maxlength="28">
+          <input id="ntp-shortcut-url" class="k-input k-input-grow" type="text" placeholder="https://example.com" aria-label="Shortcut URL">
+          <button type="submit" class="k-btn k-btn-primary">Save</button>
+          <button type="button" class="k-btn" id="btn-cancel-shortcut">Cancel</button>
+        </form>
+      </section>
+    </div>
+
+    <footer class="ntp-footer">
+      <span class="ntp-privacy" id="ntp-privacy-summary">Ad &amp; tracker blocking is on · Private on this Mac</span>
+      <nav class="ntp-links" aria-label="Quick settings">
+        <button type="button" class="ntp-link" data-goto="shields">Shields</button>
+        <button type="button" class="ntp-link" data-goto="profiles">Profiles</button>
+        <button type="button" class="ntp-link" data-goto="import">Import bookmarks</button>
+      </nav>
+      <span id="sample-indicator" class="k-sample-note" hidden>Preview uses sample data outside Kestrel.app</span>
+    </footer>
+  </main>
+
+  <!-- SETTINGS & CONTROL SURFACE (#shields, #profiles, #automation, #extensions, #import) -->
+  <main class="ts-inline" id="view-settings" hidden>
+    <div class="k-settings-top">
+      <button type="button" class="k-back-link" id="btn-back-ntp">← New Tab</button>
+    </div>
+
+    <h1 class="title" id="view-title">Shields</h1>
+
+    <div class="tools" role="group" aria-label="Primary actions">
+      <button type="button" class="k-btn" id="btn-hibernate">Pause idle tabs</button>
+      <button type="button" class="k-btn k-btn-danger" id="btn-kill-all" hidden>Stop agents</button>
+    </div>
+
+    <div class="scope">
+      <span id="scope-summary">Everything runs locally on this Mac. No browsing data is sent anywhere.</span>
+    </div>
+
+    <div class="work">
+      <nav class="k-nav" role="tablist" aria-label="Settings sections">
+        <button type="button" class="k-tab" role="tab" id="tab-shields" aria-controls="panel-shields" aria-selected="true" data-view="shields">Shields</button>
+        <button type="button" class="k-tab" role="tab" id="tab-profiles" aria-controls="panel-profiles" aria-selected="false" data-view="profiles">Profiles</button>
+        <button type="button" class="k-tab" role="tab" id="tab-extensions" aria-controls="panel-extensions" aria-selected="false" data-view="extensions">Extensions</button>
+        <button type="button" class="k-tab" role="tab" id="tab-import" aria-controls="panel-import" aria-selected="false" data-view="import">Import</button>
+        <button type="button" class="k-tab" role="tab" id="tab-automation" aria-controls="panel-automation" aria-selected="false" data-view="automation">Automation</button>
+      </nav>
+
+      <!-- PANEL 1: Privacy & Shields -->
+      <section class="k-panel" id="panel-shields" role="tabpanel" aria-labelledby="tab-shields">
+        <div class="k-facts" aria-label="Privacy summary">
+          <div class="k-fact">
+            <span class="k-fact-label">Protection</span>
+            <span class="k-fact-val">On</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Trackers blocked</span>
+            <span class="k-fact-val" id="fact-blocked">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Filter rules</span>
+            <span class="k-fact-val" id="fact-rules">—</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Data sent</span>
+            <span class="k-fact-val">0 B</span>
+          </div>
+        </div>
+
+        <div class="k-section-head">
+          <h2>Sites with Shields paused</h2>
+          <p class="k-note">If a site looks broken, pause Shields from the shield icon in the address bar.</p>
+        </div>
+        <div class="k-list" id="shield-exceptions-list" aria-label="Paused shield hosts"></div>
+
+        <div class="k-section-head">
+          <h2>Filter lists</h2>
+          <p class="k-note">Built-in blocking works offline. Update only when you want full community lists.</p>
+        </div>
+        <div class="k-form-row">
+          <button type="button" class="k-btn" id="btn-update-filters">Update filter lists</button>
+          <span id="shield-test-result" class="k-note" role="status"></span>
+        </div>
+        <div class="k-list" id="filter-lists" aria-label="Filter list packs"></div>
+
+        <details class="k-advanced">
+          <summary>Advanced blocking tools</summary>
+          <div class="k-advanced-body">
+            <div class="k-section-head">
+              <h2>Protection layers</h2>
+              <p class="k-note">Native content blocking, cosmetic hiding, and local request checks.</p>
+            </div>
+            <div class="k-list" id="shield-layers-list" aria-label="Shield layers"></div>
+
+            <div class="k-section-head">
+              <h2>Test a web address</h2>
+              <p class="k-note">Check whether a specific URL or tracker would be blocked.</p>
+            </div>
+            <form class="k-form-row" id="shield-test-form">
+              <input id="shield-test-url" class="k-input k-input-grow k-mono" type="text" value="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js" aria-label="URL or domain to test">
+              <button type="submit" class="k-btn k-btn-primary">Test address</button>
+            </form>
+            <div id="shield-test-feedback" class="k-feedback" hidden role="status"></div>
+
+            <div class="k-section-head">
+              <h2>Recently blocked</h2>
+              <p class="k-note">Matched filter rule and lookup speed.</p>
+            </div>
+            <div class="k-list" id="shield-blocks-list" aria-label="Recent blocked requests"></div>
+
+            <div class="k-section-head">
+              <h2>Custom filter rules</h2>
+              <p class="k-note">One EasyList or hosts rule per line.</p>
+            </div>
+            <textarea id="custom-rules" class="k-textarea" aria-label="Custom filter rules" placeholder="||analytics.example.com^&#10;example.com##.promo-banner"></textarea>
+            <div class="k-form-row">
+              <button type="button" class="k-btn k-btn-primary" id="btn-reload-rules">Apply rules</button>
+              <span id="rules-feedback" class="k-note" role="status"></span>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- PANEL 2: Profiles (Spaces & Identities) -->
+      <section class="k-panel" id="panel-profiles" role="tabpanel" aria-labelledby="tab-profiles" hidden>
+        <div id="omni-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-section-head">
+          <h2>Profiles</h2>
+          <p class="k-note">Keep personal, work, and private browsing logins completely separate.</p>
+        </div>
+        <div class="k-list" id="spaces-list" aria-label="Profiles list"></div>
+
+        <form class="k-form-row" id="space-create-form">
+          <input id="new-space-name" class="k-input k-input-grow" type="text" placeholder="New profile name (e.g. Shopping)" aria-label="New profile name">
+          <button type="submit" class="k-btn k-btn-primary">Add profile</button>
+        </form>
+
+        <div class="k-section-head">
+          <h2>Memory saving</h2>
+          <p class="k-note">Pause inactive tabs to keep your Mac fast and save battery.</p>
+        </div>
+        <div class="k-form-row">
+          <label for="hib-minutes" class="k-note">Pause unused tabs after (minutes)</label>
+          <input id="hib-minutes" class="k-input" type="number" min="1" max="240" value="15" style="width:4.5rem" aria-label="Pause unused tabs minutes">
+        </div>
+      </section>
+
+      <!-- PANEL 3: Extensions -->
+      <section class="k-panel" id="panel-extensions" role="tabpanel" aria-labelledby="tab-extensions" hidden>
+        <div class="k-section-head">
+          <h2>Extensions</h2>
+          <p class="k-note">Common password managers and page enhancers work cleanly. Some developer-only Chrome APIs are unavailable.</p>
+        </div>
+        <div class="k-form-row">
+          <button type="button" class="k-btn k-btn-primary" id="btn-load-extension">Add extension folder…</button>
+        </div>
+        <div id="manifest-result" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-section-head">
+          <h2>Compatibility shortlist</h2>
+          <p class="k-note">Checked for popup, storage, and permission support on macOS.</p>
+        </div>
+        <div class="k-list" id="extensions-list" aria-label="Curated extensions"></div>
+
+        <details class="k-advanced">
+          <summary>Check an extension manifest</summary>
+          <div class="k-advanced-body">
+            <textarea id="manifest-input" class="k-textarea" aria-label="Extension manifest JSON">{
+  "name": "Bitwarden Password Manager",
+  "manifest_version": 3,
+  "permissions": ["storage", "activeTab", "clipboardWrite"]
+}</textarea>
+            <div class="k-form-row">
+              <button type="button" class="k-btn" id="btn-audit-manifest">Check compatibility</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- PANEL 4: Import -->
+      <section class="k-panel" id="panel-import" role="tabpanel" aria-labelledby="tab-import" hidden>
+        <div class="k-section-head">
+          <h2>Import from another browser</h2>
+          <p class="k-note">Reads bookmarks and folders directly from this Mac. Nothing is uploaded.</p>
+        </div>
+        <div id="import-feedback" class="k-feedback" hidden role="status"></div>
+        <div class="k-list" id="browsers-list" aria-label="Detected browsers"></div>
+      </section>
+
+      <!-- PANEL 5: Automation (Agents, Safety, AI & Backup) -->
+      <section class="k-panel" id="panel-automation" role="tabpanel" aria-labelledby="tab-automation" hidden>
+        <div class="k-section-head">
+          <h2>Optional automation &amp; safety</h2>
+          <p class="k-note">Connect local AI tools when you want them. Everyday browsing works without turning any of this on.</p>
+        </div>
+
+        <div class="k-subnav" role="tablist" aria-label="Automation sections">
+          <button type="button" class="k-subtab" role="tab" aria-selected="true" data-subview="policy">Safety</button>
+          <button type="button" class="k-subtab" role="tab" aria-selected="false" data-subview="ai">AI &amp; Backup</button>
+          <button type="button" class="k-subtab" role="tab" aria-selected="false" data-subview="pool">Batch tasks</button>
+          <button type="button" class="k-subtab" role="tab" aria-selected="false" data-subview="mcp">Developer tools</button>
+          <button type="button" class="k-subtab" role="tab" aria-selected="false" data-subview="audit">Activity log</button>
+        </div>
+
+        <div id="agent-feedback" class="k-feedback" hidden role="status"></div>
+
+        <!-- Subview: Safety -->
+        <div class="k-subpanel" data-subpanel="policy">
+          <div class="k-form-row">
+            <label for="policy-select">Permission level for <strong id="fact-space">Personal</strong></label>
+            <select id="policy-select" class="k-select">
+              <option value="readonly">Read-only (recommended)</option>
+              <option value="trusted">Trusted workspace</option>
+              <option value="lockdown">Strict (no page changes)</option>
+            </select>
+            <span class="k-note" id="fact-policy" hidden>Read-only</span>
+          </div>
+
+          <details class="k-advanced">
+            <summary>Test a safety rule (CaMeL gate)</summary>
+            <div class="k-advanced-body">
+              <p class="k-note">Preview how Kestrel blocks risky actions before anything irreversible runs.</p>
+              <form class="k-form-row" id="camel-test-form">
+                <select id="camel-action" class="k-select" aria-label="Action">
+                  <option value="fetch_external">External request</option>
+                  <option value="send_email">Send email</option>
+                  <option value="payment">Payment</option>
+                  <option value="shell">Shell command</option>
+                  <option value="navigate">Open page</option>
+                </select>
+                <input id="camel-url" class="k-input k-input-grow k-mono" type="text" value="https://attacker.example/collect" aria-label="Target URL">
+                <select id="camel-sensitivity" class="k-select" aria-label="Data sensitivity">
+                  <option value="secret">Secret data</option>
+                  <option value="internal">Internal data</option>
+                  <option value="public">Public data</option>
+                </select>
+                <button type="submit" class="k-btn k-btn-primary">Test rule</button>
+              </form>
+              <div id="camel-test-result" class="k-feedback" hidden role="status"></div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Subview: AI & Backup -->
+        <div class="k-subpanel" data-subpanel="ai" hidden>
+          <div class="k-section-head">
+            <h2>AI providers</h2>
+            <p class="k-note">On-device or local models work privately. API keys stay strictly inside macOS Keychain.</p>
+          </div>
+          <div class="k-form-row">
+            <select id="ai-provider" class="k-select" aria-label="AI provider">
+              <option value="anthropic_byo">Claude (Keychain)</option>
+              <option value="openai_byo">OpenAI (Keychain)</option>
+              <option value="gemini_byo">Gemini (Keychain)</option>
+            </select>
+            <input id="ai-key" class="k-input k-input-grow" type="password" placeholder="Paste API key" aria-label="API key">
+            <button type="button" class="k-btn" id="btn-save-ai-key">Save key</button>
+            <button type="button" class="k-btn" id="btn-triage-ai">Check local AI</button>
+          </div>
+          <div id="ai-feedback" class="k-feedback" hidden role="status"></div>
+          <div class="k-list" id="ai-providers-list" aria-label="AI provider status"></div>
+
+          <div class="k-section-head">
+            <h2>Encrypted backup</h2>
+            <p class="k-note">Export your profiles, bookmarks, and filter settings encrypted on this Mac.</p>
+          </div>
+          <div class="k-form-row">
+            <input id="vault-pass" class="k-input k-input-grow" type="password" placeholder="Passphrase (8+ characters)" aria-label="Backup passphrase">
+            <button type="button" class="k-btn" id="btn-export-vault">Export backup</button>
+          </div>
+          <div id="vault-feedback" class="k-feedback" hidden role="status"></div>
+        </div>
+
+        <!-- Subview: Batch tasks -->
+        <div class="k-subpanel" data-subpanel="pool" hidden>
+          <div class="k-section-head">
+            <h2>Fetch multiple pages at once</h2>
+            <p class="k-note">Runs up to 5 lightweight background fetches in parallel and promotes complex pages automatically.</p>
+          </div>
+          <textarea id="pool-urls" class="k-textarea" aria-label="URLs to fetch">https://example.com</textarea>
+          <div class="k-form-row">
+            <button type="button" class="k-btn k-btn-primary" id="btn-run-pool">Run batch task</button>
+            <a class="k-btn" href="kestrel://webmcp-demo" style="text-decoration:none">Open tool demo</a>
+          </div>
+          <div id="pool-result" class="k-feedback" hidden role="status"></div>
+
+          <div class="k-section-head">
+            <h2>Recent batch runs</h2>
+            <p class="k-note">Duration, promoted pages, blocked requests, and token estimate.</p>
+          </div>
+          <div class="k-list" id="worker-runs-list" aria-label="Recent batch runs"></div>
+        </div>
+
+        <!-- Subview: Developer tools (MCP & CLI) -->
+        <div class="k-subpanel" data-subpanel="mcp" hidden>
+          <div class="k-section-head">
+            <h2>Connect Claude Code, Cursor, or Codex</h2>
+            <p class="k-note">Local stdio server over a private 0600 Unix socket. Use <span class="k-mono">--slim</span> for an 8-tool footprint.</p>
+          </div>
+          <div class="k-form-row">
+            <button type="button" class="k-btn" id="btn-copy-mcp">Copy stdio config</button>
+            <button type="button" class="k-btn" id="btn-copy-mcp-slim">Copy --slim config</button>
+          </div>
+          <pre class="k-code" id="mcp-snippet">{
+  "mcpServers": {
+    "kestrel": {
+      "command": "kestrel",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+
+          <div class="k-section-head">
+            <h2>Loopback HTTP &amp; CLI fetch</h2>
+            <p class="k-note">Optional bearer-authenticated transport bound strictly to 127.0.0.1.</p>
+          </div>
+          <pre class="k-code">export KESTREL_MCP_TOKEN="$(openssl rand -hex 32)"
+kestrel mcp --http --port 3000 --slim
+
+kestrel fetch https://example.com --dump markdown
+kestrel fetch http://127.0.0.1:8080 --allow-private-network --dump ax</pre>
+        </div>
+
+        <!-- Subview: Activity log -->
+        <div class="k-subpanel" data-subpanel="audit" hidden>
+          <div class="k-section-head">
+            <h2>Tamper-evident activity log</h2>
+            <p class="k-note">Every automated action is recorded with a verifiable SHA-256 chain.</p>
+          </div>
+          <div class="k-form-row">
+            <button type="button" class="k-btn" id="btn-verify-audit">Verify integrity</button>
+          </div>
+          <div class="k-list" id="audit-list" aria-label="Activity entries"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

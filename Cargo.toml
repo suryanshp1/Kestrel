@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kestrel-core",
+    "crates/kestrel-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Kestrel Engineering"]
+repository = "https://github.com/kestrel-browser/kestrel"
+homepage = "https://github.com/kestrel-browser/kestrel"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

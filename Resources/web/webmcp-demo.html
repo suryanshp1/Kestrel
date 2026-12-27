@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kestrel — WebMCP Demo</title>
+  <link rel="stylesheet" href="font.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="ts-inline">
+    <h1 class="title">W3C WebMCP demo</h1>
+    <div class="tools">
+      <a class="k-btn" href="kestrel://start#agents" style="text-decoration:none">Back to Agents</a>
+    </div>
+    <div class="scope">
+      <span>Same-origin imperative API · document.modelContext.registerTool()</span>
+    </div>
+    <div class="work">
+      <div class="k-feedback k-feedback-ok" id="status" role="status">Registering tools…</div>
+      <div class="k-list" id="tools-list"></div>
+      <div class="k-section-head">
+        <h2>Try invoking a registered tool</h2>
+        <p class="k-note">MCP clients can also invoke these remotely through kestrel mcp tool webmcp_invoke.</p>
+      </div>
+      <form class="k-form-row" id="calc-form">
+        <input class="k-input k-input-grow" id="calc-steps" type="number" min="1" max="50" value="10" aria-label="Agent steps">
+        <button type="submit" class="k-btn k-btn-primary">Estimate token savings</button>
+      </form>
+      <pre class="k-code" id="calc-out">Click "Estimate token savings" to run the registered WebMCP tool.</pre>
+      <div class="k-section-head">
+        <h2>Invocation history</h2>
+        <p class="k-note">Remote invocation via <span class="k-mono">kestrel mcp --slim</span> tool <span class="k-mono">webmcp_invoke</span>.</p>
+      </div>
+      <div class="k-list" id="history-list"><div class="k-empty">No tool invocations yet.</div></div>
+    </div>
+  </main>
+  <script>
+    (() => {
+      let retries = 0;
+      function boot() {
+        const status = document.getElementById('status');
+        const list = document.getElementById('tools-list');
+        if (!document.modelContext || typeof document.modelContext.registerTool !== 'function') {
+          if (retries < 10) {
+            retries += 1;
+            setTimeout(boot, 50);
+            return;
+          }
+          status.textContent = 'WebMCP runtime unavailable outside Kestrel WKWebView.';
+          status.className = 'k-feedback k-feedback-warn';
+          return;
+        }
+        document.modelContext.registerTool({
+          name: 'estimate_token_savings',
+          description: 'Compare screenshot loop tokens vs AXTree and WebMCP tool calls.',
+          inputSchema: { type: 'object', properties: { steps: { type: 'number' } }, required: ['steps'] },
+          execute: async ({ steps }) => {
+            const n = Math.max(1, Number(steps || 10));
+            const screenshot_tokens = n * 1500;
+            const axtree_tokens = n * 120;
+            const webmcp_tokens = n * 45;
+            return {
+              steps: n,
+              screenshot_tokens,
+              axtree_tokens,
+              webmcp_tokens,
+              savings_vs_vision: (screenshot_tokens / webmcp_tokens).toFixed(1) + 'x modeled',
+              axtree_savings_vs_vision: (screenshot_tokens / axtree_tokens).toFixed(1) + 'x modeled'
+            };
+          }
+        });
+        document.modelContext.registerTool({
+          name: 'workspace_info',
+          description: 'Return same-origin page metadata for this demo tab.',
+          inputSchema: { type: 'object', properties: {} },
+          execute: async () => ({ title: document.title, origin: location.origin, url: location.href })
+        });
+        const tools = document.modelContext.listTools();
+        status.textContent = 'Registered ' + tools.length + ' same-origin WebMCP tools.';
+        list.innerHTML = '';
+        tools.forEach((t) => {
+          const row = document.createElement('div');
+          row.className = 'k-row';
+          const head = document.createElement('div');
+          head.className = 'k-row-head';
+          const title = document.createElement('div');
+          title.className = 'k-row-title';
+          title.textContent = t.name;
+          const sub = document.createElement('div');
+          sub.className = 'k-row-sub';
+          sub.textContent = t.description;
+          const st = document.createElement('div');
+          st.className = 'k-state k-state-ok';
+          st.textContent = 'Registered';
+          head.appendChild(title);
+          head.appendChild(sub);
+          head.appendChild(st);
+          row.appendChild(head);
+          list.appendChild(row);
+        });
+        const historyList = document.getElementById('history-list');
+        let calls = 0;
+        document.getElementById('calc-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const steps = Number(document.getElementById('calc-steps').value || 10);
+          const out = await document.modelContext.invokeTool('estimate_token_savings', { steps });
+          document.getElementById('calc-out').textContent = JSON.stringify(out, null, 2);
+          calls += 1;
+          if (calls === 1) historyList.innerHTML = '';
+          const row = document.createElement('div');
+          row.className = 'k-row';
+          row.innerHTML = '<div class="k-row-head"><div class="k-row-title k-mono">estimate_token_savings</div><div class="k-row-sub">steps=' + steps + '</div><div class="k-state k-state-ok">OK</div><span class="k-note k-mono">' + out.webmcp_tokens + ' tok</span></div>';
+          historyList.prepend(row);
+        });
+      }
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot, { once: true });
+      } else {
+        boot();
+      }
+    })();
+  </script>
+</body>
+</html>

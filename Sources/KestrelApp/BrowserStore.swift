@@ -1,0 +1,863 @@
+import AppKit
+import Network
+import WebKit
+
+/// Central @MainActor state store managing Spaces, cached persistent WKWebsiteDataStore instances,
+/// configurable tab hibernation, 1/2/4-pane split state, per-site shield toggles, imported bookmarks,
+/// debounced state persistence, background audit logging, and MDM policy enforcement.
+@MainActor
+final class BrowserStore {
+    let isPrivate: Bool
+    var spaces: [SpaceModel]
+    var tabs: [BrowserTabModel] = []
+    var activeSpaceID: UUID
+    var activeTabID: UUID?
+    var splitLayout: SplitLayout = .single
+    var splitTabIDs: [UUID] = []
+    var recentlyClosed: [BrowserTabModel] = []
+    var agentEvents: [AgentEventRecord] { agentEventRing.newestFirst() }
+    var networkLog: [NetworkLogEntry] { networkRing.newestFirst() }
+    var networkSeq: UInt64 { networkRing.latestSeq }
+    var consoleLog: [ConsoleLogEntry] { consoleRing.newestFirst() }
+    var shieldBlockLog: [ShieldBlockEntry] { shieldBlockRing.newestFirst() }
+    var workerRuns: [WorkerRunRecord] { workerRunRing.newestFirst() }
+
+    private var agentEventRing = RingBuffer<AgentEventRecord>(capacity: 120)
+    private var networkRing = RingBuffer<NetworkLogEntry>(capacity: 200)
+    private var consoleRing = RingBuffer<ConsoleLogEntry>(capacity: 200)
+    private var shieldBlockRing = RingBuffer<ShieldBlockEntry>(capacity: 200)
+    private var workerRunRing = RingBuffer<WorkerRunRecord>(capacity: 50)
+
+    var activeHandoff: HandoffState?
+    var currentRunAccess = RunDataAccessSummary()
+    var disabledShieldHosts: Set<String> = []
+    var importedBookmarks: [ImportBookmarkDTO] = []
+    var hibernationMinutes: Int
+    var hasCompletedOnboarding: Bool
+    var mdm: MDMPolicy
+    var onChange: (() -> Void)?
+    var onDirty: ((StoreDirtyFlags) -> Void)?
+    var onCloseTab: ((UUID) -> Void)?
+    var onHibernateTab: ((UUID) -> Void)?
+    private(set) var latestShieldStats: ShieldStatsDTO = ShieldStatsDTO(
+        raw_rule_count: 0, compiled_rule_count: 0, skipped_rule_count: 0,
+        slot_count: 1, rules_hash: nil, max_capacity: 750_000, blocked_requests: 0,
+        total_checks: 0, avg_lookup_us: 0, backend: "adblock-rust 0.13"
+    )
+    private var pendingDirty: StoreDirtyFlags = []
+    private var lastStatsFetch: Date = .distantPast
+    private static let stateEncoder = JSONEncoder()
+    private static let stateDecoder = JSONDecoder()
+
+    /// Mandatory ADR-01 cache: instantiating WKWebsiteDataStore(forIdentifier:) twice silently
+    /// creates separate stores and forfeits WebKit process sharing.
+    private var dataStoreCache: [UUID: WKWebsiteDataStore] = [:]
+    private let ephemeralStore = WKWebsiteDataStore.nonPersistent()
+    private var ephemeralProxyConfigured = false
+    private(set) var compiledRuleLists: [WKContentRuleList] = []
+    private var proxyPort: UInt16?
+    private var proxyToken: String?
+    private var hibernationTimer: Timer?
+    private var pendingSaveWork: DispatchWorkItem?
+    private let auditQueue = DispatchQueue(label: "dev.kestrel.audit-writer", qos: .utility)
+    private let saveQueue = DispatchQueue(label: "dev.kestrel.state-writer", qos: .utility)
+
+    private struct PersistedTab: Codable {
+        let id: UUID
+        let spaceID: UUID
+        let title: String
+        let urlString: String
+        let isPinned: Bool
+        let parentTabID: UUID?
+        let scrollY: Double
+    }
+    private struct PersistedState: Codable {
+        let schemaVersion: Int?
+        let spaces: [SpaceModel]
+        let tabs: [PersistedTab]
+        let activeSpaceID: UUID
+        let activeTabID: UUID?
+        let disabledShieldHosts: [String]
+        let hibernationMinutes: Int
+        let hasCompletedOnboarding: Bool?
+    }
+    private static var stateURL: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kestrel")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("state.json")
+    }
+
+    init(
+        isPrivate: Bool = false,
+        sharedRuleLists: [WKContentRuleList] = [],
+        sharedShieldStats: ShieldStatsDTO? = nil
+    ) {
+        self.isPrivate = isPrivate
+        let mdmPolicy = MDMPolicy.current()
+        self.mdm = mdmPolicy
+        self.hibernationMinutes = mdmPolicy.hibernationMinutes
+        self.hasCompletedOnboarding = isPrivate
+
+        if isPrivate {
+            let privateID = UUID()
+            let privateSpace = SpaceModel(
+                id: privateID,
+                name: "Private",
+                dataStoreID: nil,
+                policy: .readonly,
+                isEphemeral: true,
+                shieldEnabled: true
+            )
+            self.spaces = [privateSpace]
+            self.activeSpaceID = privateID
+            self.compiledRuleLists = sharedRuleLists
+            if let sharedShieldStats {
+                self.latestShieldStats = sharedShieldStats
+            }
+            let home = makeTab(spaceID: privateID, title: "Private Tab", url: "kestrel://start", pinned: false)
+            self.tabs = [home]
+            self.activeTabID = home.id
+            if sharedRuleLists.isEmpty {
+                compileContentRuleLists()
+            }
+            refreshShieldStats(force: true)
+            return
+        }
+
+        let personalID = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
+        let workID = UUID(uuidString: "22222222-2222-4222-8222-222222222222")!
+        let sandboxID = UUID(uuidString: "33333333-3333-4333-8333-333333333333")!
+
+        let defaultPol: AgentPolicy = mdmPolicy.minPolicy ?? .readonly
+        let personal = SpaceModel(id: personalID, name: "Personal", dataStoreID: personalID, policy: defaultPol, isEphemeral: false, shieldEnabled: true)
+        let work = SpaceModel(id: workID, name: "Work", dataStoreID: workID, policy: mdmPolicy.minPolicy == .lockdown ? .lockdown : .trusted, isEphemeral: false, shieldEnabled: true)
+        let sandbox = SpaceModel(id: sandboxID, name: "Agent Sandbox", dataStoreID: nil, policy: .lockdown, isEphemeral: true, shieldEnabled: true)
+
+        self.spaces = [personal, work, sandbox]
+        self.activeSpaceID = personalID
+
+        if let saved = Self.loadState() {
+            if !saved.spaces.isEmpty { self.spaces = saved.spaces }
+            self.activeSpaceID = self.spaces.contains(where: { $0.id == saved.activeSpaceID }) ? saved.activeSpaceID : self.spaces[0].id
+            self.disabledShieldHosts = Set(saved.disabledShieldHosts)
+            self.hibernationMinutes = max(1, saved.hibernationMinutes)
+            self.hasCompletedOnboarding = saved.hasCompletedOnboarding ?? false
+            self.tabs = saved.tabs.map { pt in
+                BrowserTabModel(
+                    id: pt.id, spaceID: pt.spaceID, title: pt.title, urlString: pt.urlString,
+                    isPinned: pt.isPinned, isHibernated: false, isLockdown: false, isAgentOwned: false,
+                    parentTabID: pt.parentTabID, lastActiveAt: Date(), blockedCount: 0,
+                    scrollY: pt.scrollY, webMCPTools: []
+                )
+            }
+            if let savedActive = saved.activeTabID, self.tabs.contains(where: { $0.id == savedActive }) {
+                self.activeTabID = savedActive
+            } else {
+                self.activeTabID = self.tabs.first(where: { $0.spaceID == self.activeSpaceID })?.id ?? self.tabs.first?.id
+            }
+        }
+
+        if self.tabs.isEmpty {
+            let home = makeTab(spaceID: personalID, title: "New Tab", url: "kestrel://start", pinned: false)
+            let docs = makeTab(spaceID: workID, title: "New Tab", url: "kestrel://start", pinned: false)
+            self.tabs = [home, docs]
+            self.activeTabID = home.id
+        }
+
+        if let proxy = KestrelCoreBridge.startProxy(allowlist: mdmPolicy.allowedDomains, profile: "lockdown") {
+            self.proxyPort = proxy.port
+            self.proxyToken = proxy.token
+            recordEvent(actor: "system", action: "proxy_start", target: "127.0.0.1:\(proxy.port)", status: "ok", detail: "Authenticated loopback DLP proxy active for Agent Sandbox", tokens: 0, owasp: "ASI07")
+        }
+
+        if mdmPolicy.isManaged {
+            recordEvent(actor: "mdm", action: "policy_loaded", target: "dev.kestrel.browser", status: "ok", detail: "Managed MDM policy active (disableAgents=\(mdmPolicy.disableAgentMode))", tokens: 0, owasp: "ASI03")
+        }
+
+        compileContentRuleLists()
+        startHibernationLoop()
+        refreshShieldStats(force: true)
+    }
+
+    func shutdown() {
+        hibernationTimer?.invalidate()
+        hibernationTimer = nil
+        if isPrivate {
+            clearEphemeralData()
+            return
+        }
+        saveState(sync: true)
+    }
+
+    func clearEphemeralData() {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        ephemeralStore.removeData(ofTypes: types, modifiedSince: .distantPast) {}
+    }
+
+    func refreshShieldStats(force: Bool = false) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastStatsFetch) < 0.5 { return }
+        lastStatsFetch = now
+        latestShieldStats = KestrelCoreBridge.shieldStats()
+    }
+
+    func markDirty(_ flags: StoreDirtyFlags) {
+        let wasEmpty = pendingDirty.isEmpty
+        pendingDirty.formUnion(flags)
+        guard wasEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let flushed = self.pendingDirty
+            self.pendingDirty = []
+            if flushed.contains(.shield) {
+                self.refreshShieldStats(force: false)
+            }
+            if let onDirty = self.onDirty {
+                onDirty(flushed)
+            } else {
+                self.onChange?()
+            }
+        }
+    }
+
+    private func notifyChange() {
+        markDirty(.all)
+    }
+
+    func scheduleSave() {
+        guard !isPrivate else { return }
+        pendingSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.saveState() }
+        }
+        pendingSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func saveState(sync: Bool = false) {
+        guard !isPrivate else { return }
+        pendingSaveWork?.cancel()
+        pendingSaveWork = nil
+        let persistedTabs = tabs.filter { !$0.isAgentOwned }.map {
+            PersistedTab(id: $0.id, spaceID: $0.spaceID, title: $0.title, urlString: $0.urlString, isPinned: $0.isPinned, parentTabID: $0.parentTabID, scrollY: $0.scrollY)
+        }
+        let validActiveID: UUID?
+        if let activeTabID, persistedTabs.contains(where: { $0.id == activeTabID }) {
+            validActiveID = activeTabID
+        } else {
+            validActiveID = persistedTabs.first(where: { $0.spaceID == activeSpaceID })?.id ?? persistedTabs.first?.id
+        }
+        let persisted = PersistedState(
+            schemaVersion: 1,
+            spaces: spaces,
+            tabs: persistedTabs,
+            activeSpaceID: activeSpaceID,
+            activeTabID: validActiveID,
+            disabledShieldHosts: Array(disabledShieldHosts),
+            hibernationMinutes: hibernationMinutes,
+            hasCompletedOnboarding: hasCompletedOnboarding
+        )
+        let targetURL = Self.stateURL
+        let encodedData = try? Self.stateEncoder.encode(persisted)
+        let writeBlock: @Sendable () -> Void = {
+            if let data = encodedData {
+                try? data.write(to: targetURL, options: .atomic)
+            }
+        }
+        if sync {
+            saveQueue.sync(execute: writeBlock)
+        } else {
+            saveQueue.async(execute: writeBlock)
+        }
+    }
+
+    private static func loadState() -> PersistedState? {
+        guard let data = try? Data(contentsOf: stateURL) else { return nil }
+        return try? stateDecoder.decode(PersistedState.self, from: data)
+    }
+
+    func setHibernationMinutes(_ minutes: Int) {
+        hibernationMinutes = max(1, min(240, minutes))
+        scheduleSave()
+    }
+
+    func togglePin(tabID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        tabs[idx].isPinned.toggle()
+        scheduleSave(); onChange?()
+    }
+
+    func closeChildTabs(of parentID: UUID) {
+        let children = tabs.filter { $0.parentTabID == parentID }.map(\.id)
+        for id in children { closeTab(id: id) }
+    }
+
+    func hibernateTab(id: UUID, scrollY: Double = 0) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs[idx].scrollY = scrollY
+        tabs[idx].isHibernated = true
+        onHibernateTab?(id)
+        scheduleSave(); onChange?()
+    }
+
+    func selectTabAtIndex(_ oneBased: Int) {
+        let list = tabsInActiveSpace
+        let idx = oneBased - 1
+        guard idx >= 0 && idx < list.count else { return }
+        activeTabID = list[idx].id
+        scheduleSave(); onChange?()
+    }
+
+    var shouldShowOnboardingOnLaunch: Bool {
+        !isPrivate && !hasCompletedOnboarding
+    }
+
+    func markOnboardingCompleted() {
+        guard !isPrivate else { return }
+        guard !hasCompletedOnboarding else { return }
+        hasCompletedOnboarding = true
+        scheduleSave()
+        recordEvent(
+            actor: "system",
+            action: "onboarding_completed",
+            target: "GuidedTourSheet",
+            status: "ok",
+            detail: "Completed or skipped initial guided tour",
+            tokens: 0,
+            owasp: nil
+        )
+    }
+
+    /// Ensures the active space has a clean, empty usable New Tab (`kestrel://start`) selected.
+    /// Reuses an existing `kestrel://start` tab in the active space rather than duplicating tabs.
+    @discardableResult
+    func ensureEmptyActiveTab() -> BrowserTabModel {
+        if let existing = tabsInActiveSpace.first(where: { $0.urlString == "kestrel://start" }) {
+            if activeTabID != existing.id {
+                activeTabID = existing.id
+                scheduleSave()
+                onChange?()
+            }
+            return existing
+        }
+        return openTab(urlString: "kestrel://start", spaceID: activeSpaceID)
+    }
+
+    var activeSpace: SpaceModel {
+        spaces.first(where: { $0.id == activeSpaceID }) ?? spaces[0]
+    }
+
+    var activeTab: BrowserTabModel? {
+        tabs.first(where: { $0.id == activeTabID })
+    }
+
+    var tabsInActiveSpace: [BrowserTabModel] {
+        tabs.filter { $0.spaceID == activeSpaceID }
+    }
+
+    var pinnedEssentials: [BrowserTabModel] {
+        tabsInActiveSpace.filter { $0.isPinned }
+    }
+
+    func isShieldEnabled(for host: String?) -> Bool {
+        guard activeSpace.shieldEnabled else { return false }
+        guard let h = host?.lowercased(), !h.isEmpty else { return true }
+        return !disabledShieldHosts.contains(h)
+    }
+
+    func toggleShieldForHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        let enabled: Bool
+        if disabledShieldHosts.contains(h) {
+            disabledShieldHosts.remove(h)
+            recordEvent(actor: "shield", action: "site_enable", target: h, status: "ok", detail: "Shield re-enabled for \(h)", tokens: 0, owasp: nil)
+            enabled = true
+        } else {
+            disabledShieldHosts.insert(h)
+            recordEvent(actor: "shield", action: "site_pause", target: h, status: "warn", detail: "Shield paused for \(h)", tokens: 0, owasp: nil)
+            enabled = false
+        }
+        scheduleSave()
+        onChange?()
+        return enabled
+    }
+
+    nonisolated static func resolveEnvTemplate(_ template: String, env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        var result = template
+        while let start = result.range(of: "${") {
+            guard let end = result[start.upperBound...].range(of: "}") else { return nil }
+            let key = String(result[start.upperBound..<end.lowerBound])
+            guard !key.isEmpty, let val = env[key], !val.isEmpty else { return nil }
+            result.replaceSubrange(start.lowerBound..<end.upperBound, with: val)
+        }
+        return result
+    }
+
+    func createSpace(
+        name: String,
+        ephemeral: Bool = false,
+        policy: AgentPolicy? = nil,
+        proxyTemplate: String? = nil,
+        userAgentOverride: String? = nil,
+        timezone: String? = nil,
+        allowPrivateNetwork: Bool = false
+    ) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let sid = UUID()
+        let space = SpaceModel(
+            id: sid, name: clean, dataStoreID: ephemeral ? nil : sid,
+            policy: policy ?? (ephemeral ? .lockdown : .readonly),
+            isEphemeral: ephemeral, shieldEnabled: true,
+            proxyTemplate: proxyTemplate, userAgentOverride: userAgentOverride,
+            timezone: timezone, allowPrivateNetwork: allowPrivateNetwork
+        )
+        spaces.append(space)
+        switchSpace(id: sid)
+    }
+
+    func updateSpaceIdentity(
+        id: UUID,
+        name: String,
+        policy: AgentPolicy,
+        proxyTemplate: String?,
+        userAgentOverride: String?,
+        timezone: String?,
+        allowPrivateNetwork: Bool
+    ) {
+        guard let idx = spaces.firstIndex(where: { $0.id == id }) else { return }
+        spaces[idx].name = name
+        spaces[idx].policy = policy
+        spaces[idx].proxyTemplate = proxyTemplate
+        spaces[idx].userAgentOverride = userAgentOverride
+        spaces[idx].timezone = timezone
+        spaces[idx].allowPrivateNetwork = allowPrivateNetwork
+        scheduleSave()
+        recordEvent(actor: "identity", action: "update_space", target: name, status: "ok", detail: "Updated Identity settings", tokens: 0, owasp: nil)
+        onChange?()
+    }
+
+    func enableShieldForHost(_ host: String) {
+        let h = host.lowercased()
+        guard disabledShieldHosts.remove(h) != nil else { return }
+        recordEvent(actor: "shield", action: "site_enable", target: h, status: "ok", detail: "Shield re-enabled for \(h)", tokens: 0, owasp: nil)
+        scheduleSave()
+        onChange?()
+    }
+
+    func recordNetworkEvent(url: String, method: String, status: String, source: String, detail: String) {
+        let entry = NetworkLogEntry(id: UUID(), timestamp: Date(), url: url, method: method, status: status, source: source, detail: detail)
+        networkRing.append(entry)
+        markDirty(.logs)
+    }
+
+    func networkDelta(sinceSeq: UInt64) -> [NetworkLogEntry] {
+        networkRing.delta(sinceSeq: sinceSeq)
+    }
+
+    func recordConsoleEvent(level: String, message: String, source: String, tabID: UUID? = nil) {
+        consoleRing.append(ConsoleLogEntry(id: UUID(), timestamp: Date(), level: level, message: message, source: source, tabID: tabID))
+        markDirty(.logs)
+    }
+
+    func clearConsoleLogs(for tabID: UUID? = nil) {
+        if let tabID {
+            consoleRing.removeAll { $0.tabID == tabID }
+        } else {
+            consoleRing.clear()
+        }
+        markDirty(.logs)
+    }
+
+    func recordShieldBlock(url: String, rule: String, layer: String, latencyUs: Double) {
+        shieldBlockRing.append(ShieldBlockEntry(id: UUID(), timestamp: Date(), url: url, rule: rule, layer: layer, latencyUs: latencyUs))
+        networkRing.append(NetworkLogEntry(id: UUID(), timestamp: Date(), url: url, method: "GET", status: "blocked", source: layer, detail: rule))
+        markDirty([.shield, .logs])
+    }
+
+    func recordWorkerRun(urlCount: Int, zeroPaintOk: Int, visualPromoted: Int, blockedCount: Int, totalTokens: Int, wallTimeMs: Int) {
+        workerRunRing.append(WorkerRunRecord(id: UUID(), timestamp: Date(), urlCount: urlCount, zeroPaintOk: zeroPaintOk, visualPromoted: visualPromoted, blockedCount: blockedCount, totalTokens: totalTokens, wallTimeMs: wallTimeMs))
+        markDirty([.agents, .logs])
+    }
+
+    func resetRunDataAccess() {
+        currentRunAccess = RunDataAccessSummary()
+        markDirty(.agents)
+    }
+
+    func recordDataAccess(origin: String, keychain: Bool = false, cookiesSpace: String? = nil, blocked: Bool = false) {
+        if blocked {
+            currentRunAccess.blockedActions += 1
+        } else {
+            if let u = URL(string: origin),
+               let scheme = u.scheme?.lowercased(),
+               scheme == "http" || scheme == "https",
+               let host = u.host,
+               !host.isEmpty {
+                currentRunAccess.originsRead.insert(host.lowercased())
+            }
+            if keychain { currentRunAccess.keychainUsed = true }
+            if let cookiesSpace, !cookiesSpace.isEmpty { currentRunAccess.cookiesSpace = cookiesSpace }
+        }
+        markDirty(.agents)
+    }
+
+    func beginHandoff(tabID: UUID, url: String, reason: String) -> HandoffState {
+        let cleanURL = AgentEngine.sanitizeDeltaURL(url)
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeReason = trimmedReason.isEmpty ? "Human action required" : String(trimmedReason.prefix(240))
+        let state = HandoffState(id: UUID(), tabID: tabID, url: cleanURL, reason: safeReason, createdAt: Date(), status: .waiting)
+        activeHandoff = state
+        recordEvent(actor: "hitl", action: "handoff_begin", target: cleanURL, status: "waiting", detail: safeReason, tokens: 0, owasp: "ASI09")
+        notifyChange()
+        return state
+    }
+
+    func resolveHandoff(id: UUID, cancelled: Bool) {
+        guard var current = activeHandoff, current.id == id, current.status == .waiting else { return }
+        current.status = cancelled ? .cancelled : .resolved
+        activeHandoff = current
+        recordEvent(
+            actor: "hitl", action: cancelled ? "handoff_cancelled" : "handoff_resolved",
+            target: current.url, status: cancelled ? "blocked" : "allowed",
+            detail: current.reason, tokens: 0, owasp: "ASI09"
+        )
+        notifyChange()
+    }
+
+    private func makeLoopbackProxyConfig() -> ProxyConfiguration? {
+        guard let port = proxyPort, let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
+        let cfg = ProxyConfiguration(httpCONNECTProxy: endpoint)
+        if let token = proxyToken, !token.isEmpty {
+            cfg.applyCredential(username: "kestrel", password: token)
+        }
+        return cfg
+    }
+
+    func dataStore(for space: SpaceModel) -> WKWebsiteDataStore {
+        guard let sid = space.dataStoreID, !space.isEphemeral, !isPrivate else {
+            // Attach Agent Sandbox DLP proxy only for non-private agent sandboxes (or MDM-forced DLP),
+            // so regular Private Browsing works on all normal websites without allowlist restrictions.
+            let shouldAttachProxy = (!isPrivate || mdm.forceDLP)
+            if shouldAttachProxy, !ephemeralProxyConfigured, let cfg = makeLoopbackProxyConfig() {
+                ephemeralStore.proxyConfigurations = [cfg]
+                ephemeralProxyConfigured = true
+            }
+            return ephemeralStore
+        }
+        if let cached = dataStoreCache[sid] {
+            return cached
+        }
+        let created = WKWebsiteDataStore(forIdentifier: sid)
+        if mdm.forceDLP, let cfg = makeLoopbackProxyConfig() {
+            created.proxyConfigurations = [cfg]
+        }
+        dataStoreCache[sid] = created
+        return created
+    }
+
+    func compileContentRuleLists(completion: (@MainActor () -> Void)? = nil) {
+        let stats = KestrelCoreBridge.shieldStats()
+        latestShieldStats = stats
+        let hash = stats.rules_hash ?? "default"
+        let slotCount = min(5, max(1, KestrelCoreBridge.contentRuleSlotCount()))
+        guard let ruleStore = WKContentRuleListStore.default() else {
+            completion?()
+            return
+        }
+        let group = DispatchGroup()
+        var compiledByIndex: [Int: WKContentRuleList] = [:]
+        let lock = NSLock()
+        var cacheHits = 0
+
+        for idx in 0..<slotCount {
+            let identifier = "kestrel-shield-\(hash)-slot-\(idx)"
+            group.enter()
+            ruleStore.lookUpContentRuleList(forIdentifier: identifier) { cached, _ in
+                if let cached {
+                    lock.lock()
+                    compiledByIndex[idx] = cached
+                    cacheHits += 1
+                    lock.unlock()
+                    group.leave()
+                    return
+                }
+                // Cache miss: fetch single slot JSON directly (no double-encoded JSON array spike).
+                let slotJSON = KestrelCoreBridge.contentRuleSlot(at: idx)
+                ruleStore.compileContentRuleList(
+                    forIdentifier: identifier,
+                    encodedContentRuleList: slotJSON
+                ) { list, _ in
+                    if let list {
+                        lock.lock()
+                        compiledByIndex[idx] = list
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            // Release Rust-side JSON copies now that WebKit owns the compiled bytecode cache.
+            KestrelCoreBridge.releaseContentRuleSlots()
+            let ordered = (0..<slotCount).compactMap { compiledByIndex[$0] }
+            self?.compiledRuleLists = ordered
+            self?.refreshShieldStats(force: true)
+            let detail = cacheHits == slotCount
+                ? "Loaded \(ordered.count) / 5 cached WebKit rule slots (\(hash))"
+                : "Compiled \(ordered.count) / 5 WebKit rule slots (\(cacheHits) cached, hash=\(hash))"
+            self?.recordEvent(
+                actor: "shield", action: "compile_slots", target: "WKContentRuleList",
+                status: "ok", detail: detail,
+                tokens: 0, owasp: nil
+            )
+            self?.notifyChange()
+            completion?()
+        }
+    }
+
+    @discardableResult
+    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false) -> BrowserTabModel {
+        let sid = spaceID ?? activeSpaceID
+        let tab = makeTab(spaceID: sid, title: title ?? displayTitle(for: urlString), url: urlString, pinned: pinned, parentID: parentID, agentOwned: agentOwned)
+        tabs.append(tab)
+        if sid == activeSpaceID {
+            activeTabID = tab.id
+        }
+        scheduleSave()
+        onChange?()
+        return tab
+    }
+
+    func closeTab(id: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let removed = tabs.remove(at: idx)
+        if let h = activeHandoff, h.status == .waiting, h.tabID == id {
+            resolveHandoff(id: h.id, cancelled: true)
+        }
+        onCloseTab?(id)
+        recentlyClosed.insert(removed, at: 0)
+        if recentlyClosed.count > 20 { recentlyClosed.removeLast() }
+        splitTabIDs.removeAll { $0 == id }
+        if splitLayout == .quad && splitTabIDs.count < 4 {
+            splitLayout = splitTabIDs.count >= 2 ? .dual : .single
+        } else if splitTabIDs.count < 2 {
+            splitLayout = .single
+        }
+        if activeTabID == id {
+            let candidates = tabsInActiveSpace
+            activeTabID = candidates.last?.id ?? openTab(urlString: "kestrel://start", spaceID: activeSpaceID).id
+        }
+        scheduleSave()
+        onChange?()
+    }
+
+    func reopenLastClosed() {
+        guard let last = recentlyClosed.first else { return }
+        recentlyClosed.removeFirst()
+        var restored = last
+        restored.isHibernated = false
+        restored.lastActiveAt = Date()
+        tabs.append(restored)
+        activeSpaceID = restored.spaceID
+        activeTabID = restored.id
+        scheduleSave()
+        onChange?()
+    }
+
+    func switchSpace(id: UUID) {
+        guard spaces.contains(where: { $0.id == id }) else { return }
+        activeSpaceID = id
+        splitLayout = .single
+        splitTabIDs = []
+        if let existing = tabsInActiveSpace.first {
+            activeTabID = existing.id
+        } else {
+            activeTabID = openTab(urlString: "kestrel://start", spaceID: id).id
+        }
+        scheduleSave()
+        onChange?()
+    }
+
+    func cycleSpace(delta: Int) {
+        guard let idx = spaces.firstIndex(where: { $0.id == activeSpaceID }) else { return }
+        let next = (idx + delta + spaces.count) % spaces.count
+        switchSpace(id: spaces[next].id)
+    }
+
+    func cycleSplitLayout() {
+        let next: SplitLayout
+        switch splitLayout {
+        case .single: next = .dual
+        case .dual: next = .quad
+        case .quad: next = .single
+        }
+        splitLayout = next
+        guard next != .single else {
+            splitTabIDs = []
+            onChange?()
+            return
+        }
+        var pool: [UUID] = []
+        if let a = activeTabID { pool.append(a) }
+        for t in tabsInActiveSpace where !pool.contains(t.id) && pool.count < next.rawValue {
+            pool.append(t.id)
+        }
+        while pool.count < next.rawValue {
+            let extra = openTab(urlString: pool.count == 1 ? "kestrel://start#shields" : "kestrel://start#agents")
+            pool.append(extra.id)
+        }
+        splitTabIDs = pool
+        onChange?()
+    }
+
+    func hibernateIdleTabs(olderThan seconds: TimeInterval? = nil) {
+        let threshold = seconds ?? TimeInterval(hibernationMinutes * 60)
+        let now = Date()
+        var count = 0
+        for i in tabs.indices {
+            if tabs[i].id == activeTabID || tabs[i].isPinned || tabs[i].isHibernated || tabs[i].urlString.hasPrefix("kestrel://") {
+                continue
+            }
+            if now.timeIntervalSince(tabs[i].lastActiveAt) >= threshold {
+                tabs[i].isHibernated = true
+                onHibernateTab?(tabs[i].id)
+                count += 1
+            }
+        }
+        if count > 0 {
+            recordEvent(actor: "system", action: "hibernate_tabs", target: "\(count) tabs", status: "ok", detail: "Released WebContent memory for inactive tabs", tokens: 0, owasp: nil)
+            onChange?()
+        }
+    }
+
+    func applyImportedData(_ result: ImportResultDTO) {
+        importedBookmarks = result.bookmarks + importedBookmarks
+        if importedBookmarks.count > 200 {
+            importedBookmarks = Array(importedBookmarks.prefix(200))
+        }
+        for spName in result.spaces.prefix(3) where !spaces.contains(where: { $0.name.lowercased() == spName.lowercased() }) {
+            let sid = UUID()
+            spaces.append(SpaceModel(id: sid, name: spName, dataStoreID: sid, policy: .readonly, isEphemeral: false, shieldEnabled: true))
+        }
+        scheduleSave()
+        recordEvent(actor: "importer", action: "import_offline", target: result.browser_id, status: "ok", detail: result.note, tokens: 0, owasp: nil)
+        onChange?()
+    }
+
+    func exportVaultPayloadJSON() -> String {
+        let obj: [String: Any] = [
+            "spaces": spaces.map { ["name": $0.name, "policy": $0.policy.rawValue, "ephemeral": $0.isEphemeral] },
+            "bookmarks": importedBookmarks.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] },
+            "disabledShieldHosts": Array(disabledShieldHosts)
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: data, encoding: .utf8) else { return "{}" }
+        return s
+    }
+
+    func updateTab(id: UUID, url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if let url { tabs[idx].urlString = url }
+        if let title, !title.isEmpty { tabs[idx].title = title }
+        if incrementBlocked > 0 { tabs[idx].blockedCount += incrementBlocked }
+        tabs[idx].lastActiveAt = Date()
+        tabs[idx].isHibernated = false
+        scheduleSave()
+        onChange?()
+    }
+
+    func updateActiveTab(url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
+        guard let id = activeTabID else { return }
+        updateTab(id: id, url: url, title: title, incrementBlocked: incrementBlocked)
+    }
+
+    func toggleLockdownOnActiveTab() {
+        guard let id = activeTabID, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs[idx].isLockdown.toggle()
+        let state = tabs[idx].isLockdown ? "enabled" : "disabled"
+        scheduleSave()
+        recordEvent(actor: "user", action: "lockdown_tab", target: tabs[idx].urlString, status: "ok", detail: "JIT-disabled Lockdown \(state)", tokens: 0, owasp: "ASI05")
+        onChange?()
+    }
+
+    func setActivePolicy(_ policy: AgentPolicy) {
+        guard let idx = spaces.firstIndex(where: { $0.id == activeSpaceID }) else { return }
+        spaces[idx].policy = policy
+        scheduleSave()
+        recordEvent(actor: "user", action: "policy_change", target: spaces[idx].name, status: "ok", detail: "Policy set to \(policy.displayName)", tokens: 0, owasp: nil)
+        onChange?()
+    }
+
+    func recordEvent(
+        actor: String,
+        action: String,
+        target: String,
+        status: String,
+        detail: String,
+        tokens: Int,
+        owasp: String?,
+        originatingPrompt: String? = nil,
+        approvedAt: String? = nil
+    ) {
+        let ev = AgentEventRecord(
+            id: UUID(), timestamp: Date(), actor: actor, action: action,
+            target: target, status: status, detail: detail, tokensUsed: tokens,
+            owaspID: owasp, originatingPrompt: originatingPrompt, approvedAt: approvedAt
+        )
+        agentEventRing.append(ev)
+        let sid = activeSpaceID.uuidString
+        let enrichedDetail: String
+        if let originatingPrompt, !originatingPrompt.isEmpty {
+            enrichedDetail = "\(detail) | prompt=\(String(originatingPrompt.prefix(64)))"
+        } else {
+            enrichedDetail = detail
+        }
+        if !isPrivate {
+            auditQueue.async {
+                KestrelCoreBridge.auditAppend(sessionID: sid, actor: actor, action: action, target: target, status: status, detail: enrichedDetail)
+            }
+        }
+        markDirty([.agents, .logs])
+    }
+
+    private func startHibernationLoop() {
+        hibernationTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.hibernateIdleTabs()
+            }
+        }
+    }
+
+    private func makeTab(spaceID: UUID, title: String, url: String, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false) -> BrowserTabModel {
+        BrowserTabModel(
+            id: UUID(), spaceID: spaceID, title: title, urlString: url,
+            isPinned: pinned, isHibernated: false, isLockdown: false, isAgentOwned: agentOwned,
+            parentTabID: parentID, lastActiveAt: Date(), blockedCount: 0, webMCPTools: []
+        )
+    }
+
+    nonisolated static func friendlyDashboardTitle(for urlString: String) -> String {
+        if urlString.hasPrefix("kestrel://webmcp-demo") { return "WebMCP Demo" }
+        guard urlString.hasPrefix("kestrel://start") else { return "New Tab" }
+        let hash = urlString.split(separator: "#", maxSplits: 1).dropFirst().first.map(String.init)?.lowercased() ?? ""
+        switch hash {
+        case "shields": return "Shields"
+        case "profiles", "spaces", "settings": return "Profiles"
+        case "extensions": return "Extensions"
+        case "import": return "Import"
+        case "automation", "agents": return "Automation"
+        default: return "New Tab"
+        }
+    }
+
+    private func displayTitle(for urlString: String) -> String {
+        if urlString.hasPrefix("kestrel://") {
+            if isPrivate && urlString == "kestrel://start" { return "Private Tab" }
+            return Self.friendlyDashboardTitle(for: urlString)
+        }
+        return URL(string: urlString)?.host ?? (isPrivate ? "Private Tab" : "New Tab")
+    }
+}

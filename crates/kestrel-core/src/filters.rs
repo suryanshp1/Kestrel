@@ -1,0 +1,202 @@
+use crate::shield;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterListSpec {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub filename: String,
+    pub enabled: bool,
+    pub cached_bytes: u64,
+    pub cached_rules: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterUpdateSummary {
+    pub updated_lists: usize,
+    pub failed_lists: Vec<String>,
+    pub total_cached_rules: usize,
+    pub shield_summary: shield::ShieldInitSummary,
+}
+
+pub fn filters_dir() -> PathBuf {
+    let base = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library")
+        .join("Application Support")
+        .join("Kestrel")
+        .join("filters");
+    let _ = fs::create_dir_all(&base);
+    base
+}
+
+fn default_specs() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "easylist",
+            "EasyList",
+            "https://easylist.to/easylist/easylist.txt",
+            "easylist.txt",
+        ),
+        (
+            "easyprivacy",
+            "EasyPrivacy",
+            "https://easylist.to/easylist/easyprivacy.txt",
+            "easyprivacy.txt",
+        ),
+        (
+            "peterlowe",
+            "Peter Lowe's Ad & Tracking List",
+            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=1&mimetype=plaintext",
+            "peterlowe.txt",
+        ),
+        (
+            "ubo_annoyances",
+            "uBlock Annoyances (Cookies)",
+            "https://ublockorigin.github.io/uAssets/filters/annoyances-cookies.txt",
+            "ubo_annoyances.txt",
+        ),
+        (
+            "custom",
+            "Custom User Rules",
+            "",
+            "custom.txt",
+        ),
+    ]
+}
+
+pub fn list_status() -> Vec<FilterListSpec> {
+    let dir = filters_dir();
+    default_specs()
+        .into_iter()
+        .map(|(id, name, url, filename)| {
+            let path = dir.join(filename);
+            let (cached_bytes, cached_rules) = if let Ok(meta) = fs::metadata(&path) {
+                let rules = fs::read_to_string(&path)
+                    .map(|t| {
+                        t.lines()
+                            .filter(|l| {
+                                let tr = l.trim();
+                                !tr.is_empty() && !tr.starts_with('!') && !tr.starts_with('[')
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                (meta.len(), rules)
+            } else {
+                (0, 0)
+            };
+            FilterListSpec {
+                id: id.into(),
+                name: name.into(),
+                url: url.into(),
+                filename: filename.into(),
+                enabled: true,
+                cached_bytes,
+                cached_rules,
+            }
+        })
+        .collect()
+}
+
+pub fn load_cached_rules_text() -> String {
+    let dir = filters_dir();
+    let mut combined = String::new();
+    for (_, _, _, filename) in default_specs() {
+        let path = dir.join(filename);
+        if let Ok(content) = fs::read_to_string(&path) {
+            combined.push('\n');
+            combined.push_str(&content);
+        }
+    }
+    combined
+}
+
+pub fn append_custom_rule(rule: &str) -> Result<shield::ShieldInitSummary, String> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return Err("Rule cannot be empty".into());
+    }
+    let path = filters_dir().join("custom.txt");
+    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == trimmed) {
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(trimmed);
+        existing.push('\n');
+        fs::write(&path, &existing).map_err(|e| format!("Write custom.txt failed: {}", e))?;
+    }
+    let all = load_cached_rules_text();
+    Ok(shield::init_shield(&all, true))
+}
+
+/// Explicitly opt-in HTTPS updater pulling standard ABP/uBO filter lists using macOS system curl.
+/// Never runs automatically on fresh install (preserves 0 telemetry bytes SLA).
+pub fn update_filter_lists() -> FilterUpdateSummary {
+    let dir = filters_dir();
+    let mut updated_lists = 0usize;
+    let mut failed_lists = Vec::new();
+    let mut total_cached_rules = 0usize;
+
+    for (_, name, url, filename) in default_specs() {
+        if url.is_empty() {
+            continue;
+        }
+        let dest = dir.join(filename);
+        let tmp = dir.join(format!("{}.tmp", filename));
+        let status = Command::new("/usr/bin/curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "20",
+                "--retry",
+                "1",
+                "-o",
+                &tmp.to_string_lossy(),
+                url,
+            ])
+            .status();
+
+        match status {
+            Ok(s) if s.success() => {
+                if let Ok(text) = fs::read_to_string(&tmp) {
+                    let count = text
+                        .lines()
+                        .filter(|l| {
+                            let tr = l.trim();
+                            !tr.is_empty() && !tr.starts_with('!') && !tr.starts_with('[')
+                        })
+                        .count();
+                    if count > 10 && fs::rename(&tmp, &dest).is_ok() {
+                        updated_lists += 1;
+                        total_cached_rules += count;
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                        failed_lists.push(name.to_string());
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    failed_lists.push(name.to_string());
+                }
+            }
+            _ => {
+                let _ = fs::remove_file(&tmp);
+                failed_lists.push(name.to_string());
+            }
+        }
+    }
+
+    let combined = load_cached_rules_text();
+    let shield_summary = shield::init_shield(&combined, true);
+    FilterUpdateSummary {
+        updated_lists,
+        failed_lists,
+        total_cached_rules,
+        shield_summary,
+    }
+}

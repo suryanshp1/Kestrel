@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible bug in Kestrel (for security vulnerabilities, use Security Advisories instead)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Please do not submit security vulnerabilities here** — use GitHub Private Vulnerability Reporting per `SECURITY.md`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - KestrelApp (macOS UI / WKWebView)
+        - kestrel-core (Shield / Proxy / Router / Vault)
+        - kestrel-core (CaMeL / url_guard / Audit)
+        - kestrel-cli (MCP / WebDriver BiDi / CLI)
+        - Packaging / Build scripts
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Kestrel version / commit
+      placeholder: "e.g. 0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: macOS version & chip
+      placeholder: "e.g. macOS 15.4, Apple M3 Pro"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch Kestrel or run `kestrel ...`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior / logs
+      description: Redact any tokens, passwords, or private URLs before pasting.
+    validations:
+      required: true

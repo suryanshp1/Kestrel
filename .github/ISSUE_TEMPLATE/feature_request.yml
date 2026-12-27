@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new feature, MCP tool, or architecture improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What limitation or workflow pain are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, UI, CLI, or MCP behavior you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Design alignment
+      options:
+        - label: Preserves zero-telemetry / offline-first defaults
+        - label: Preserves CaMeL / SSRF / local-auth security boundaries

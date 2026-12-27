@@ -1,0 +1,25 @@
+Kestrel
+Copyright 2026 Kestrel Engineering
+
+This product includes software developed for the Kestrel browser project
+(https://github.com/kestrel-browser/kestrel), licensed under the Apache
+License, Version 2.0.
+
+Third-Party Notices
+-------------------
+
+1. Instrument Sans (bundled in Resources/web/font.css)
+   Copyright 2022 The Instrument Sans Project Authors
+   (https://github.com/Instrument/instrument-sans)
+   Licensed under the SIL Open Font License, Version 1.1.
+   Full license text is preserved in Resources/web/OFL.txt.
+
+2. Rust & crate dependencies (see Cargo.toml and Cargo.lock)
+   Notable dependency:
+   - adblock (brave/adblock-rust), licensed under MPL-2.0.
+   - aes-gcm, sha2, base64, hex, serde, serde_json, url, chrono, uuid,
+     regex, once_cell, dirs, plist, rand_core, rusqlite (bundled SQLite).
+
+   Before distributing binaries, run `cargo tree -e normal` (or `cargo-deny`
+   / `cargo-about`) to audit exact license notices for the pinned dependency
+   versions in Cargo.lock.
