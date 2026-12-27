@@ -22,10 +22,9 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         config.preferences.isElementFullscreenEnabled = true
         config.defaultWebpagePreferences.allowsContentJavaScript = !isLockdown
         for list in ruleLists { config.userContentController.add(list) }
-        let cos = KestrelCoreBridge.cosmeticResources(for: url.absoluteString)
         let shieldWorld = WKContentWorld.world(name: "kestrel-shield")
         config.userContentController.addUserScript(
-            WKUserScript(source: "if (location.protocol !== 'kestrel:') {\n\(cos.scriptlet_js)\n}", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld)
+            WKUserScript(source: "if (location.protocol !== 'kestrel:') {\n\(TabWebViewHost.cachedScriptletJS)\n}", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld)
         )
         self.webView = WKWebView(frame: .zero, configuration: config)
         self.webView.isInspectable = false
@@ -56,6 +55,13 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func close() {
+        progressObs?.invalidate()
+        progressObs = nil
+        webView.stopLoading()
+        super.close()
+    }
 
     private func updateProgress(_ p: Double) {
         let clamped = max(0, min(1, p))

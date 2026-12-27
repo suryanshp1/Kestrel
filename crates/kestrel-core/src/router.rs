@@ -342,9 +342,13 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
                     out.push_str(&table_row_cells.join(" | "));
                     out.push_str(" |\n");
                     if table_row_is_header {
-                        let sep = vec!["---"; table_row_cells.len()].join(" | ");
                         out.push_str("| ");
-                        out.push_str(&sep);
+                        for i in 0..table_row_cells.len() {
+                            if i > 0 {
+                                out.push_str(" | ");
+                            }
+                            out.push_str("---");
+                        }
                         out.push_str(" |\n");
                     }
                     table_row_cells.clear();
@@ -403,18 +407,20 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
         lines.push(trimmed.to_string());
     }
 
-    let mut tightened: Vec<String> = Vec::with_capacity(lines.len());
-    for idx in 0..lines.len() {
-        if lines[idx].is_empty() && !tightened.is_empty() && idx + 1 < lines.len() {
-            let prev = tightened.last().unwrap();
-            let next = &lines[idx + 1];
-            let both_list = prev.starts_with("- ") && next.starts_with("- ");
-            let both_table = prev.starts_with("| ") && next.starts_with("| ");
-            if both_list || both_table {
-                continue;
+        let mut tightened: Vec<String> = Vec::with_capacity(lines.len());
+    let mut iter = lines.into_iter().peekable();
+    while let Some(line) = iter.next() {
+        if line.is_empty() && !tightened.is_empty() {
+            if let Some(next) = iter.peek() {
+                let prev = tightened.last().unwrap();
+                let both_list = prev.starts_with("- ") && next.starts_with("- ");
+                let both_table = prev.starts_with("| ") && next.starts_with("| ");
+                if both_list || both_table {
+                    continue;
+                }
             }
         }
-        tightened.push(lines[idx].clone());
+        tightened.push(line);
     }
 
     tightened.join("\n").trim().chars().take(max_chars.max(1)).collect()

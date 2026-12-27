@@ -5,7 +5,7 @@ use crate::util::{constant_time_eq, lock_or_recover};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -131,6 +131,13 @@ pub fn try_start_proxy(allowlist: Vec<String>, profile: &str) -> Result<ProxySta
         recent_blocks: Vec::new(),
     }));
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
     let sf = stop_flag.clone();
     let cfg = config.clone();
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -150,11 +157,19 @@ pub fn try_start_proxy(allowlist: Vec<String>, profile: &str) -> Result<ProxySta
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     active_conns.fetch_add(1, Ordering::Relaxed);
                     let c = cfg.clone();
-                    let counter = active_conns.clone();
-                    thread::spawn(move || {
-                        handle_connection(stream, c);
-                        counter.fetch_sub(1, Ordering::Relaxed);
-                    });
+                    let guard = ConnGuard(active_conns.clone());
+                    let mut fallback = stream.try_clone().ok();
+                    let spawned = thread::Builder::new()
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle_connection(stream, c);
+                        });
+                    if spawned.is_err() {
+                        if let Some(ref mut s) = fallback {
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
                 }
                 Err(_) => break,
             }
@@ -298,7 +313,15 @@ fn is_allowed_fqdn(host: &str, allowlist: &[String]) -> bool {
     let hl = host.to_ascii_lowercase();
     allowlist.iter().any(|entry| {
         let el = entry.trim().to_ascii_lowercase();
-        !el.is_empty() && (hl == el || hl.ends_with(&format!(".{}", el)))
+        if el.is_empty() {
+            return false;
+        }
+        if hl == el {
+            return true;
+        }
+        hl.len() > el.len()
+            && hl.ends_with(&el)
+            && hl.as_bytes()[hl.len() - el.len() - 1] == b'.'
     })
 }
 
@@ -326,7 +349,7 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
             Ok(0) => break,
             Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => headers.push(line.clone()),
+            Ok(_) => headers.push(std::mem::take(&mut line)),
             Err(_) => {
                 let _ = write_forbidden(&mut client, "Header line too large");
                 return;
@@ -453,8 +476,10 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
                 };
                 let t1 = thread::spawn(move || {
                     let _ = std::io::copy(&mut c_clone, &mut u_clone);
+                    let _ = u_clone.shutdown(Shutdown::Write);
                 });
                 let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(Shutdown::Write);
                 let _ = t1.join();
             }
             Err(_) => {
@@ -532,7 +557,10 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
         let _ = write!(upstream, "{} {} HTTP/1.1\r\n", method, path_q);
         for h in &headers {
             let hl = h.to_ascii_lowercase();
-            if !hl.starts_with("proxy-connection:") && !hl.starts_with("proxy-authorization:") {
+            if !hl.starts_with("proxy-connection:")
+                && !hl.starts_with("proxy-authorization:")
+                && !hl.starts_with("connection:")
+            {
                 let _ = upstream.write_all(h.as_bytes());
             }
         }

@@ -1,7 +1,7 @@
 use crate::mcp_tools::{format_live_tool_response, tool_definitions, wrap_untrusted_content};
 use kestrel_core::{camel, camel_pipeline, filters, router, shield, url_guard, util, worker_pool};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -12,6 +12,16 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 const MAX_HTTP_CONNS: usize = 32;
+const MAX_IPC_RESP_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+const CLI_THREAD_STACK_BYTES: usize = 256 * 1024;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 extern "C" {
     fn geteuid() -> u32;
@@ -45,9 +55,11 @@ pub fn socket_path() -> PathBuf {
 
 struct CachedToken {
     path: PathBuf,
+    dev: u64,
+    ino: u64,
     mtime: Option<SystemTime>,
     len: u64,
-    token: String,
+    token: Arc<str>,
 }
 
 fn token_cache() -> &'static Mutex<Option<CachedToken>> {
@@ -55,18 +67,31 @@ fn token_cache() -> &'static Mutex<Option<CachedToken>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn read_mcp_socket_token(sock: &std::path::Path) -> Option<String> {
+fn invalidate_mcp_token_cache() {
+    let mut guard = util::lock_or_recover(token_cache());
+    *guard = None;
+}
+
+fn read_mcp_socket_token(sock: &std::path::Path) -> Option<Arc<str>> {
     let tok_path = sock.with_file_name("mcp.token");
     let meta = std::fs::symlink_metadata(&tok_path).ok()?;
     if !meta.file_type().is_file() || meta.uid() != unsafe { geteuid() } || (meta.permissions().mode() & 0o077) != 0 {
         return None;
     }
+    let dev = meta.dev();
+    let ino = meta.ino();
     let mtime = meta.modified().ok();
     let len = meta.len();
-    if let Ok(guard) = token_cache().lock() {
+    {
+        let guard = util::lock_or_recover(token_cache());
         if let Some(cached) = guard.as_ref() {
-            if cached.path == tok_path && cached.mtime == mtime && cached.len == len {
-                return Some(cached.token.clone());
+            if cached.path == tok_path
+                && cached.dev == dev
+                && cached.ino == ino
+                && cached.mtime == mtime
+                && cached.len == len
+            {
+                return Some(Arc::clone(&cached.token));
             }
         }
     }
@@ -74,15 +99,19 @@ fn read_mcp_socket_token(sock: &std::path::Path) -> Option<String> {
     if tok.is_empty() {
         return None;
     }
-    if let Ok(mut guard) = token_cache().lock() {
+    let shared: Arc<str> = Arc::from(tok);
+    {
+        let mut guard = util::lock_or_recover(token_cache());
         *guard = Some(CachedToken {
             path: tok_path,
+            dev,
+            ino,
             mtime,
             len,
-            token: tok.clone(),
+            token: Arc::clone(&shared),
         });
     }
-    Some(tok)
+    Some(shared)
 }
 
 fn socket_timeout_for(tool: &str) -> Duration {
@@ -145,6 +174,21 @@ fn try_forward_to_socket(
             "Refusing to connect to unsafe mcp.sock (must be non-symlink 0600 socket owned by current user)".into(),
         );
     }
+    let first = send_to_socket_once(sock, req, timeout);
+    if let ForwardResult::Response(ref val) = first {
+        let is_unauth = val
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("Unauthorized mcp.sock token"));
+        if is_unauth {
+            invalidate_mcp_token_cache();
+            return send_to_socket_once(sock, req, timeout);
+        }
+    }
+    first
+}
+
+fn send_to_socket_once(sock: &std::path::Path, req: &mut Value, timeout: Duration) -> ForwardResult {
     let mut stream = match UnixStream::connect(sock) {
         Ok(s) => s,
         Err(_) => return ForwardResult::NotRunning,
@@ -154,7 +198,7 @@ fn try_forward_to_socket(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     if let (Some(obj), Some(tok)) = (req.as_object_mut(), read_mcp_socket_token(sock)) {
-        obj.insert("token".into(), Value::String(tok));
+        obj.insert("token".into(), Value::String(tok.as_ref().to_string()));
     }
 
     let Ok(mut payload) = serde_json::to_vec(req) else {
@@ -165,8 +209,14 @@ fn try_forward_to_socket(
         return ForwardResult::NotRunning;
     }
     let mut resp = Vec::new();
-    match stream.read_to_end(&mut resp) {
+    match stream.take(MAX_IPC_RESP_BYTES + 1).read_to_end(&mut resp) {
         Ok(_) => {
+            if resp.len() as u64 > MAX_IPC_RESP_BYTES {
+                return ForwardResult::Failed(format!(
+                    "Live Kestrel tool '{tool_name}' response exceeded {} byte limit",
+                    MAX_IPC_RESP_BYTES
+                ));
+            }
             let trimmed = resp.trim_ascii();
             if trimmed.is_empty() {
                 return ForwardResult::Failed(format!(
@@ -195,17 +245,33 @@ fn try_forward_to_socket(
 
 pub fn run_stdio_server_with_options(slim: bool) -> io::Result<()> {
     let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
     let mut stdout = io::stdout();
+    let mut raw = String::new();
 
-    for line in stdin.lock().lines() {
-        let raw = line?;
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let response = dispatch_jsonrpc_line(&raw, slim);
-        if let Some(resp) = response {
-            writeln!(stdout, "{}", resp)?;
-            stdout.flush()?;
+    loop {
+        match util::read_bounded_line(&mut reader, &mut raw, MAX_STDIO_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                if let Some(resp) = dispatch_jsonrpc_line(&raw, slim) {
+                    writeln!(stdout, "{}", resp)?;
+                    stdout.flush()?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Request line exceeds maximum size (4 MiB)" }
+                });
+                writeln!(stdout, "{}", err_resp)?;
+                stdout.flush()?;
+                break;
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -331,11 +397,20 @@ pub fn run_http_server(
         }
         let tok = token_owned.clone();
         let origins = origins_owned.clone();
-        let counter = Arc::clone(&active_conns);
-        thread::spawn(move || {
-            handle_http_conn(stream, slim, &tok, &origins);
-            counter.fetch_sub(1, Ordering::AcqRel);
-        });
+        let guard = ConnGuard(Arc::clone(&active_conns));
+        let mut fallback = stream.try_clone().ok();
+        let spawned = thread::Builder::new()
+            .name("kestrel-mcp-http".into())
+            .stack_size(CLI_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let _guard = guard;
+                handle_http_conn(stream, slim, &tok, &origins);
+            });
+        if spawned.is_err() {
+            if let Some(ref mut s) = fallback {
+                write_http(s, "503 Service Unavailable", r#"{"error":"Worker thread unavailable"}"#);
+            }
+        }
     }
     Ok(())
 }
@@ -366,17 +441,24 @@ fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_orig
         write_http(&mut stream, "400 Bad Request", r#"{"error":"Transfer-Encoding not supported"}"#);
         return;
     }
-    let cl_values: Vec<usize> = head
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "content-length")
-        .filter_map(|(_, v)| v.parse::<usize>().ok())
-        .collect();
-    if cl_values.len() > 1 && cl_values.windows(2).any(|w| w[0] != w[1]) {
-        write_http(&mut stream, "400 Bad Request", r#"{"error":"Conflicting Content-Length"}"#);
-        return;
+    let mut content_len: Option<usize> = None;
+    for (k, v) in &head.headers {
+        if k == "content-length" {
+            let Ok(parsed) = v.trim().parse::<usize>() else {
+                write_http(&mut stream, "400 Bad Request", r#"{"error":"Invalid Content-Length"}"#);
+                return;
+            };
+            if let Some(prev) = content_len {
+                if prev != parsed {
+                    write_http(&mut stream, "400 Bad Request", r#"{"error":"Conflicting Content-Length"}"#);
+                    return;
+                }
+            } else {
+                content_len = Some(parsed);
+            }
+        }
     }
-    let content_len: usize = cl_values.first().copied().unwrap_or(0);
+    let content_len = content_len.unwrap_or(0);
 
     if !origin_allowed(origin.as_deref(), allowed_origins) {
         drain_small_body(&mut reader, content_len);
@@ -402,43 +484,58 @@ fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_orig
         write_http(&mut stream, "413 Payload Too Large", r#"{"error":"Body exceeds 1MB limit"}"#);
         return;
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        write_http(&mut stream, "400 Bad Request", r#"{"error":"Incomplete request body"}"#);
-        return;
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+    if content_len > 0 {
+        let mut limited = reader.take(content_len as u64);
+        if limited.read_to_end(&mut body).is_err() || body.len() != content_len {
+            write_http(&mut stream, "400 Bad Request", r#"{"error":"Incomplete request body"}"#);
+            return;
+        }
     }
-    let text = String::from_utf8_lossy(&body);
-    match dispatch_jsonrpc_line(&text, slim) {
+    let text = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            write_http(&mut stream, "400 Bad Request", r#"{"error":"Request body must be valid UTF-8"}"#);
+            return;
+        }
+    };
+    match dispatch_jsonrpc_line(text, slim) {
         Some(resp) => write_http(&mut stream, "200 OK", &resp.to_string()),
         None => write_http(&mut stream, "202 Accepted", "{}"),
     }
 }
 
-fn drain_small_body(reader: &mut BufReader<TcpStream>, content_len: usize) {
+fn drain_small_body(reader: &mut BufReader<TcpStream>, mut content_len: usize) {
     if content_len == 0 || content_len > 65536 {
         return;
     }
-    let mut discard = vec![0u8; content_len];
-    let _ = reader.read_exact(&mut discard);
+    let mut buf = [0u8; 4096];
+    while content_len > 0 {
+        let n = content_len.min(buf.len());
+        if reader.read_exact(&mut buf[..n]).is_err() {
+            break;
+        }
+        content_len -= n;
+    }
 }
 
 fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
-    let _ = write!(
-        stream,
+    let resp = format!(
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
         body.len(),
         body
     );
+    let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn extract_markdown_quarantined(html: &str, url: &str) -> Value {
-    let snap = router::html_to_axtree(html, url, 64);
+    let markdown = router::html_to_markdown(html, 3000);
     let mut stripped_injections = 0usize;
     let mut clean_lines = Vec::new();
-    for line in snap.markdown.lines() {
+    for line in markdown.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             clean_lines.push("");
@@ -599,6 +696,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use crate::mcp_tools::is_live_error_payload;
 
     #[test]

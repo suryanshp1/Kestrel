@@ -147,7 +147,6 @@ struct StorageUsageSnapshot: Sendable {
     var lastAutoCleanAt: Date? = nil
 
     func toPayloadDictionary(policy: DataRetentionPolicy, disableAuditClear: Bool, isPrivate: Bool) -> [String: Any] {
-        let iso = ISO8601DateFormatter()
         let totalBytes = webCacheBytes + downloadsMetaBytes + auditBytes + filterCacheBytes
         return [
             "webCacheBytes": webCacheBytes,
@@ -162,8 +161,8 @@ struct StorageUsageSnapshot: Sendable {
             "recentlyClosedCount": recentlyClosedCount,
             "runtimeLogCount": runtimeLogCount,
             "originIndexCount": originIndexCount,
-            "lastCacheSweepAt": lastCacheSweepAt.map { iso.string(from: $0) } as Any,
-            "lastAutoCleanAt": lastAutoCleanAt.map { iso.string(from: $0) } as Any,
+            "lastCacheSweepAt": lastCacheSweepAt.map { KestrelCoreBridge.isoTimestamp($0) } as Any,
+            "lastAutoCleanAt": lastAutoCleanAt.map { KestrelCoreBridge.isoTimestamp($0) } as Any,
             "policy": policy.toPayloadDictionary(),
             "disableAuditClear": disableAuditClear,
             "isPrivate": isPrivate,
@@ -776,6 +775,9 @@ final class DataMaintenanceService {
 
     // MARK: - Persistence
 
+    private static let sharedEncoder = JSONEncoder()
+    private static let sharedDecoder = JSONDecoder()
+
     private func saveRetentionFile() {
         guard !isPrivate else { return }
         let file = PersistedRetentionFile(
@@ -783,7 +785,7 @@ final class DataMaintenanceService {
             lastCacheSweepAt: lastCacheSweepAt?.timeIntervalSince1970,
             lastAutoCleanAt: lastAutoCleanAt?.timeIntervalSince1970
         )
-        let data = try? JSONEncoder().encode(file)
+        let data = try? Self.sharedEncoder.encode(file)
         let url = Self.retentionURL
         ioQueue.async {
             if let data {
@@ -795,7 +797,7 @@ final class DataMaintenanceService {
 
     private static func loadRetentionFile() -> PersistedRetentionFile? {
         guard let data = try? Data(contentsOf: retentionURL) else { return nil }
-        return try? JSONDecoder().decode(PersistedRetentionFile.self, from: data)
+        return try? Self.sharedDecoder.decode(PersistedRetentionFile.self, from: data)
     }
 
     private func scheduleOriginAccessSave() {
@@ -830,7 +832,7 @@ final class DataMaintenanceService {
 
     private static func loadOriginAccess() -> [String: TimeInterval] {
         guard let data = try? Data(contentsOf: originAccessURL),
-              let dict = try? JSONDecoder().decode([String: TimeInterval].self, from: data) else {
+              let dict = try? Self.sharedDecoder.decode([String: TimeInterval].self, from: data) else {
             return [:]
         }
         return trimOriginAccess(dict)

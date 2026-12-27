@@ -74,7 +74,11 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
             }
         }
         let pinned_ip = resolved[0].ip();
-        let resolve_arg = format!("{}:{}:{}", host, port, pinned_ip);
+        let resolve_arg = if pinned_ip.is_ipv6() {
+            format!("{}:{}:[{}]", host, port, pinned_ip)
+        } else {
+            format!("{}:{}:{}", host, port, pinned_ip)
+        };
 
         // Do not pass --compressed (unbounded decompression bomb bypasses --max-filesize);
         // clear proxy env vars and bound stdout bytes directly.
@@ -113,11 +117,14 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
         if let Some(stdout) = child.stdout.take() {
             stdout.take(cap as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
         }
-        let status = child.wait().map_err(|e| e.to_string())?;
         if buf.len() > cap {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err("Response exceeded maximum allowed byte limit".into());
         }
-        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let text = String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         let (raw, code) = if let Some(pos) = text.rfind(status_marker) {
             let parsed = text[pos + status_marker.len()..].trim().parse::<u32>().unwrap_or(0);
             (&text[..pos], parsed)

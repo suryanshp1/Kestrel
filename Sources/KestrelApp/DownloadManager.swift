@@ -313,9 +313,12 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         notifyChange()
     }
 
-    func payloadDictionary() -> [String: Any] {
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
+    func payloadDictionary(checkFileExists: Bool = false) -> [String: Any] {
         [
-            "items": items.map { $0.toPayloadDictionary() },
+            "items": items.map { $0.toPayloadDictionary(checkFileExists: checkFileExists) },
             "activeCount": activeCount,
             "hasFinished": hasFinishedItems,
             "downloadDirectory": downloadDirectory.path,

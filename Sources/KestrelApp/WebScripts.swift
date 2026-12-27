@@ -965,8 +965,7 @@ enum KestrelWebScripts {
           if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
             return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
           }
-          const el = Array.from(document.querySelectorAll('[data-kestrel-ref]'))
-            .find((node) => node.getAttribute('data-kestrel-ref') === ref);
+          const el = document.querySelector('[data-kestrel-ref="' + CSS.escape(ref) + '"]');
           if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
           const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
           if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
@@ -1017,8 +1016,7 @@ enum KestrelWebScripts {
           if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
             return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
           }
-          const el = Array.from(document.querySelectorAll('[data-kestrel-ref]'))
-            .find((node) => node.getAttribute('data-kestrel-ref') === ref);
+          const el = document.querySelector('[data-kestrel-ref="' + CSS.escape(ref) + '"]');
           if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
           const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
           if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {

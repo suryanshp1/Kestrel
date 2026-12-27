@@ -87,8 +87,13 @@ pub extern "C" fn kestrel_shield_check_url(
     source_url: *const c_char,
     request_type: *const c_char,
 ) -> *mut c_char {
-    let res = shield::check_url(&from_c_str(url), &from_c_str(source_url), &from_c_str(request_type));
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let u = from_c_str(url);
+    let s = from_c_str(source_url);
+    let t = from_c_str(request_type);
+    ffi_guard_string(move || {
+        let res = shield::check_url(&u, &s, &t);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -233,15 +238,15 @@ pub extern "C" fn kestrel_audit_log_append(
 
 #[no_mangle]
 pub extern "C" fn kestrel_audit_log_read(limit: u32) -> *mut c_char {
-    let entries = camel::audit_read(limit as usize);
-    let verify = camel::audit_verify();
-    to_c_string(
+    ffi_guard_string(move || {
+        let entries = camel::audit_read(limit as usize);
+        let verify = camel::audit_verify();
         json!({
             "verify": verify,
             "entries": entries
         })
-        .to_string(),
-    )
+        .to_string()
+    })
 }
 
 #[no_mangle]
@@ -287,14 +292,12 @@ pub extern "C" fn kestrel_router_classify(
     requires_auth: bool,
     has_overlay: bool,
 ) -> *mut c_char {
-    let res = router::classify_route(
-        &from_c_str(url),
-        http_status,
-        &from_c_str(html_or_text),
-        requires_auth,
-        has_overlay,
-    );
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    let u = from_c_str(url);
+    let h = from_c_str(html_or_text);
+    ffi_guard_string(move || {
+        let res = router::classify_route(&u, http_status, &h, requires_auth, has_overlay);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -309,8 +312,10 @@ pub extern "C" fn kestrel_html_to_axtree(
 
 #[no_mangle]
 pub extern "C" fn kestrel_importer_detect() -> *mut c_char {
-    let res = importer::detect_browsers();
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "[]".into()))
+    ffi_guard_string(|| {
+        let res = importer::detect_browsers();
+        serde_json::to_string(&res).unwrap_or_else(|_| "[]".into())
+    })
 }
 
 #[no_mangle]
@@ -335,8 +340,10 @@ pub extern "C" fn kestrel_filters_status() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn kestrel_filters_update() -> *mut c_char {
-    let res = filters::update_filter_lists();
-    to_c_string(serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+    ffi_guard_string(|| {
+        let res = filters::update_filter_lists();
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
 }
 
 #[no_mangle]
@@ -425,14 +432,15 @@ pub extern "C" fn kestrel_camel_run_pipeline(
     keys_json: *const c_char,
     profile: *const c_char,
 ) -> *mut c_char {
-    let keys: Vec<String> = serde_json::from_str(&from_c_str(keys_json)).unwrap_or_default();
-    let report = camel_pipeline::execute_pipeline(
-        &from_c_str(session_id),
-        &from_c_str(goal),
-        &from_c_str(target_url),
-        &from_c_str(dom_text),
-        &keys,
-        &from_c_str(profile),
-    );
-    to_c_string(serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()))
+    let sid = from_c_str(session_id);
+    let g = from_c_str(goal);
+    let u = from_c_str(target_url);
+    let d = from_c_str(dom_text);
+    let kr = from_c_str(keys_json);
+    let p = from_c_str(profile);
+    ffi_guard_string(move || {
+        let keys: Vec<String> = serde_json::from_str(&kr).unwrap_or_default();
+        let report = camel_pipeline::execute_pipeline(&sid, &g, &u, &d, &keys, &p);
+        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+    })
 }

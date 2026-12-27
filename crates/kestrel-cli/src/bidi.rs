@@ -7,6 +7,14 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_BIDI_CONNECTIONS: usize = 16;
+const BIDI_THREAD_STACK_BYTES: usize = 256 * 1024;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Local, origin-authenticated WebDriver BiDi WebSocket server (`ws://127.0.0.1:<port>/session`).
 /// Enforces PRD FR-13 / OWASP ASI07:
@@ -29,6 +37,15 @@ pub fn run_bidi_server(port: u16) -> std::io::Result<()> {
         .unwrap()
     );
 
+    let allowed_origins: Arc<Vec<String>> = Arc::new(
+        std::env::var("KESTREL_BIDI_ALLOWED_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
+
     let active_conns = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_BIDI_CONNECTIONS {
@@ -38,11 +55,21 @@ pub fn run_bidi_server(port: u16) -> std::io::Result<()> {
             continue;
         }
         let tok = token.clone();
-        let counter = Arc::clone(&active_conns);
-        std::thread::spawn(move || {
-            handle_bidi_client(stream, &tok);
-            counter.fetch_sub(1, Ordering::AcqRel);
-        });
+        let origins = Arc::clone(&allowed_origins);
+        let guard = ConnGuard(Arc::clone(&active_conns));
+        let mut fallback = stream.try_clone().ok();
+        let spawned = std::thread::Builder::new()
+            .name("kestrel-bidi".into())
+            .stack_size(BIDI_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let _guard = guard;
+                handle_bidi_client(stream, &tok, &origins);
+            });
+        if spawned.is_err() {
+            if let Some(ref mut s) = fallback {
+                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
     }
     Ok(())
 }
@@ -60,20 +87,15 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
-fn is_allowed_origin(origin: Option<&str>) -> bool {
+fn is_allowed_origin(origin: Option<&str>, allowlist: &[String]) -> bool {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return true; // Non-browser local CLI/SDK client
     };
     // Reject all browser origins unless explicitly allowlisted via KESTREL_BIDI_ALLOWED_ORIGINS.
-    let allowlist = std::env::var("KESTREL_BIDI_ALLOWED_ORIGINS").unwrap_or_default();
-    allowlist
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(|entry| entry.eq_ignore_ascii_case(raw))
+    allowlist.iter().any(|entry| entry.eq_ignore_ascii_case(raw))
 }
 
-fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
+fn handle_bidi_client(mut stream: TcpStream, expected_token: &str, allowed_origins: &[String]) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
@@ -92,7 +114,7 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
             .map(|b| b.trim().to_string())
     });
 
-    if !is_loopback_host(host) || !is_allowed_origin(origin.as_deref()) {
+    if !is_loopback_host(host) || !is_allowed_origin(origin.as_deref(), allowed_origins) {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -116,6 +138,7 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str) {
             return;
         }
         let _ = stream.flush();
+        let _ = stream.set_read_timeout(None);
 
         loop {
             match ws::read_server_frame(&mut reader, 1024 * 1024) {
@@ -192,13 +215,13 @@ mod tests {
 
     #[test]
     fn rejects_external_web_origins() {
-        assert!(!is_allowed_origin(Some("https://evil.example")));
-        assert!(!is_allowed_origin(Some("null")));
-        assert!(!is_allowed_origin(Some("http://localhost.evil.com")));
-        assert!(!is_allowed_origin(Some("http://127.0.0.1.evil.com:8080")));
-        assert!(!is_allowed_origin(Some("http://127.0.0.1:8080")));
-        assert!(!is_allowed_origin(Some("http://localhost:3000")));
-        assert!(is_allowed_origin(None));
+        assert!(!is_allowed_origin(Some("https://evil.example"), &[]));
+        assert!(!is_allowed_origin(Some("null"), &[]));
+        assert!(!is_allowed_origin(Some("http://localhost.evil.com"), &[]));
+        assert!(!is_allowed_origin(Some("http://127.0.0.1.evil.com:8080"), &[]));
+        assert!(!is_allowed_origin(Some("http://127.0.0.1:8080"), &[]));
+        assert!(!is_allowed_origin(Some("http://localhost:3000"), &[]));
+        assert!(is_allowed_origin(None, &[]));
         assert!(is_loopback_host(Some("127.0.0.1:9222")));
         assert!(is_loopback_host(Some("localhost:9222")));
         assert!(is_loopback_host(Some("[::1]:9222")));

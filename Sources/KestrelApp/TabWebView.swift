@@ -671,7 +671,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             payload["importedCount"] = importedCount
             payload["theme"] = KestrelTheme.payloadDictionary()
             if let dm = self.store?.downloadManager {
-                payload["downloads"] = dm.payloadDictionary()
+                payload["downloads"] = dm.payloadDictionary(checkFileExists: true)
             }
             if let bm = self.store?.bookmarksStore {
                 payload["bookmarks"] = bm.payloadList()
@@ -814,12 +814,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             }
         }
         guard store?.isShieldEnabled(for: webView.url?.host) == true else { return }
-        let cosmetic = KestrelCoreBridge.cosmeticResources(for: currentURL)
-        if !cosmetic.css.isEmpty,
-           let cssData = try? JSONSerialization.data(withJSONObject: [cosmetic.css]),
-           let cssArr = String(data: cssData, encoding: .utf8) {
-            let js = "(() => { const s = document.createElement('style'); s.textContent = \(cssArr)[0]; (document.head || document.documentElement).appendChild(s); })();"
-            webView.evaluateJavaScript(js, in: nil, in: shieldWorld)
+        let expectedURL = currentURL
+        Task { @MainActor [weak self] in
+            let css = await Task.detached(priority: .userInitiated) {
+                KestrelCoreBridge.cosmeticResources(for: expectedURL).css
+            }.value
+            guard let self,
+                  !css.isEmpty,
+                  self.webView.url?.absoluteString == expectedURL else { return }
+            let cssExpr = KestrelWebScripts.jsonLiteral(css)
+            let js = "(() => { const s = document.createElement('style'); s.textContent = \(cssExpr); (document.head || document.documentElement).appendChild(s); })();"
+            self.webView.evaluateJavaScript(js, in: nil, in: self.shieldWorld)
         }
     }
 

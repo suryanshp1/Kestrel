@@ -19,8 +19,17 @@ use uuid::Uuid;
 
 const MAX_CDP_CONNS: usize = 16;
 const MAX_DOM_NODES: usize = 512;
+const MAX_PRELOAD_SCRIPTS: usize = 64;
+const MAX_PRELOAD_TOTAL_BYTES: usize = 512 * 1024;
 const CDP_THREAD_STACK_BYTES: usize = 256 * 1024;
 const DEFAULT_CONTEXT_ID: &str = "kestrel-default-context";
+
+struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone)]
 pub struct CdpServerOptions {
@@ -40,8 +49,9 @@ struct CdpConnState {
     lifecycle_enabled: bool,
     browser_contexts: Vec<String>,
     next_node_id: u64,
-    dom_nodes: HashMap<u64, String>, // nodeId -> CSS selector expression in page
+    dom_nodes: std::collections::BTreeMap<u64, String>, // nodeId -> CSS selector expression in page
     next_loader_id: u64,
+    next_script_id: u64,
     preload_scripts: Vec<(String, String)>, // (identifier, source)
     next_ctx_id: u64,
     out_events: Vec<Value>,
@@ -59,8 +69,9 @@ impl CdpConnState {
             lifecycle_enabled: false,
             browser_contexts: vec![DEFAULT_CONTEXT_ID.to_string()],
             next_node_id: 2,
-            dom_nodes: HashMap::new(),
+            dom_nodes: std::collections::BTreeMap::new(),
             next_loader_id: 1,
+            next_script_id: 1,
             preload_scripts: Vec::new(),
             next_ctx_id: 2,
             out_events: Vec::new(),
@@ -79,7 +90,7 @@ impl CdpConnState {
 
     fn insert_dom_node(&mut self, expr: String) -> u64 {
         if self.dom_nodes.len() >= MAX_DOM_NODES {
-            self.dom_nodes.clear();
+            self.dom_nodes.pop_first();
         }
         let nid = self.next_node_id;
         self.next_node_id += 1;
@@ -222,8 +233,8 @@ fn is_allowed_origin(origin: Option<&str>, allowlist: &[String]) -> bool {
 }
 
 fn verify_bearer(head: &util::HttpRequestHead, expected: Option<&str>) -> bool {
-    let Some(exp) = expected.filter(|s| !s.is_empty()) else {
-        return true;
+    let Some(exp) = expected.filter(|s| s.len() >= 32) else {
+        return expected.is_none();
     };
     let presented = head
         .header("authorization")
@@ -234,7 +245,7 @@ fn verify_bearer(head: &util::HttpRequestHead, expected: Option<&str>) -> bool {
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
-    let payload = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
+    let payload = serde_json::to_string(body).unwrap_or_else(|_| "{}".into());
     let resp = format!(
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
         status,
@@ -395,17 +406,16 @@ pub fn run_cdp_serve(opts: CdpServerOptions) -> io::Result<()> {
             continue;
         }
         let o = Arc::clone(&shared_opts);
-        let counter = Arc::clone(&active_conns);
+        let guard = ConnGuard(Arc::clone(&active_conns));
         let mut s_fallback = stream.try_clone().ok();
         let spawned = thread::Builder::new()
             .name("kestrel-cdp".into())
             .stack_size(CDP_THREAD_STACK_BYTES)
             .spawn(move || {
+                let _guard = guard;
                 handle_client(stream, bound_port, &o);
-                counter.fetch_sub(1, Ordering::AcqRel);
             });
         if spawned.is_err() {
-            active_conns.fetch_sub(1, Ordering::AcqRel);
             if let Some(ref mut s) = s_fallback {
                 write_empty(s, "503 Service Unavailable");
             }
@@ -528,14 +538,14 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
             }
         }
         ("GET", p) if p.starts_with("/json/close/") => {
-            let tid = p.trim_start_matches("/json/close/");
+            let tid = p.strip_prefix("/json/close/").unwrap_or("");
             match call_gui("cdp_close_target", json!({ "target_id": tid })) {
                 Ok(_) => write_json(&mut stream, "200 OK", &json!({ "status": "Target is closing" })),
                 Err(e) => write_json(&mut stream, "404 Not Found", &json!({ "error": e })),
             }
         }
         ("GET", p) if p.starts_with("/json/activate/") => {
-            let tid = p.trim_start_matches("/json/activate/");
+            let tid = p.strip_prefix("/json/activate/").unwrap_or("");
             match call_gui("cdp_activate_target", json!({ "target_id": tid })) {
                 Ok(_) => write_json(&mut stream, "200 OK", &json!({ "status": "Target activated" })),
                 Err(e) => write_json(&mut stream, "404 Not Found", &json!({ "error": e })),
@@ -859,9 +869,17 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         }
         "Page.addScriptToEvaluateOnNewDocument" => {
             let source = params.get("source").and_then(Value::as_str).unwrap_or("").to_string();
-            let ident = format!("kestrel-script-{}", state.preload_scripts.len() + 1);
-            state.preload_scripts.push((ident.clone(), source));
-            Ok(json!({ "identifier": ident }))
+            let total_bytes: usize = state.preload_scripts.iter().map(|(_, s)| s.len()).sum();
+            if state.preload_scripts.len() >= MAX_PRELOAD_SCRIPTS
+                || total_bytes.saturating_add(source.len()) > MAX_PRELOAD_TOTAL_BYTES
+            {
+                Err((-32000, "Preload script limit exceeded".into()))
+            } else {
+                let ident = format!("kestrel-script-{}", state.next_script_id);
+                state.next_script_id += 1;
+                state.preload_scripts.push((ident.clone(), source));
+                Ok(json!({ "identifier": ident }))
+            }
         }
         "Page.removeScriptToEvaluateOnNewDocument" => {
             if let Some(ident) = params.get("identifier").and_then(Value::as_str) {
@@ -1225,7 +1243,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         "DOM.scrollIntoViewIfNeeded" => {
             let tid = state.resolve_target(session_id, &params);
             let nid = params.get("nodeId").and_then(Value::as_u64).unwrap_or(0);
-            if let Some(ref_expr) = state.dom_nodes.get(&nid).cloned() {
+            if let Some(ref_expr) = state.dom_nodes.get(&nid) {
                 let expr = format!("(() => {{ const el = {}; if (el) el.scrollIntoView({{block:'center'}}); return true; }})()", ref_expr);
                 let _ = eval_on_gui(tid.as_deref(), &expr, false);
             }
@@ -1234,7 +1252,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         "DOM.focus" => {
             let tid = state.resolve_target(session_id, &params);
             let nid = params.get("nodeId").and_then(Value::as_u64).unwrap_or(0);
-            if let Some(ref_expr) = state.dom_nodes.get(&nid).cloned() {
+            if let Some(ref_expr) = state.dom_nodes.get(&nid) {
                 let expr = format!("(() => {{ const el = {}; if (el && el.focus) el.focus(); return true; }})()", ref_expr);
                 let _ = eval_on_gui(tid.as_deref(), &expr, false);
             }

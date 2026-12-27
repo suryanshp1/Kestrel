@@ -3,7 +3,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rand_core::{OsRng, RngCore};
-use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
+use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::net::TcpStream;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -287,27 +287,29 @@ pub fn client_connect(addr: &str, path: &str) -> io::Result<TcpStream> {
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(&mut stream);
     let mut status = String::new();
-    reader.read_line(&mut status)?;
+    crate::util::read_bounded_line(&mut reader, &mut status, crate::util::MAX_HTTP_HEADER_LINE_BYTES)?;
     if !status.contains("101") {
         return Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("WS upgrade failed: {}", status.trim())));
     }
     let expected = compute_accept_key(&key);
     let mut accepted = false;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+    let mut line = String::new();
+    for _ in 0..64 {
+        if crate::util::read_bounded_line(&mut reader, &mut line, crate::util::MAX_HTTP_HEADER_LINE_BYTES)? == 0
+            || line == "\r\n"
+            || line == "\n"
+        {
             break;
         }
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("sec-websocket-accept:") {
-            let orig = line[line.len() - rest.len()..].trim();
-            if orig == expected {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == expected {
                 accepted = true;
             }
         }
     }
+    drop(reader);
     if !accepted {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid Sec-WebSocket-Accept"));
     }

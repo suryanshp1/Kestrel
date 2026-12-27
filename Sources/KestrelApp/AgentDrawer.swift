@@ -411,14 +411,15 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     }
 
     func reload() {
-        let tokenEvents = store.agentEvents.filter { $0.tokensUsed > 0 }
+        let events = store.agentEvents
+        let tokenEvents = events.filter { $0.tokensUsed > 0 }
         let totalTokens = tokenEvents.reduce(0) { $0 + $1.tokensUsed }
         let visionEstimate = tokenEvents.count * 1500
         let savedTokens = max(0, visionEstimate - totalTokens)
-        let blocked = store.agentEvents.filter { $0.status == "blocked" }.count
+        let blocked = events.reduce(0) { $0 + ($1.status == "blocked" ? 1 : 0) }
         let pct = visionEstimate > 0 ? Double(savedTokens) / Double(visionEstimate) * 100.0 : 92.0
         tokenBar.doubleValue = min(100, max(0, pct))
-        summaryLabel.stringValue = "\(store.agentEvents.count) ev · \(blocked) blk · \(savedTokens) tok saved"
+        summaryLabel.stringValue = "\(events.count) ev · \(blocked) blk · \(savedTokens) tok saved"
         accessSummaryLabel.stringValue = store.currentRunAccess.formattedSummary
 
         if let idx = AgentPolicy.allCases.firstIndex(of: store.activeSpace.policy) {
@@ -434,10 +435,10 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             handoffTopConstraint.constant = 0
             handoffHeightConstraint.constant = 0
         }
-        applyFilter()
+        applyFilter(cachedEvents: events)
     }
 
-    private func applyFilter() {
+    private func applyFilter(cachedEvents: [AgentEventRecord]? = nil) {
         let mode = modeControl.selectedSegment
         filterControl.isHidden = (mode != 0)
         if mode == 2 {
@@ -460,10 +461,11 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             emptyLabel.stringValue = "Run the 5-worker pool to inspect runs."
             emptyLabel.isHidden = !displayedWorkers.isEmpty
         default:
+            let events = cachedEvents ?? store.agentEvents
             switch filterControl.selectedSegment {
-            case 1: displayedEvents = store.agentEvents.filter { $0.status == "blocked" }
-            case 2: displayedEvents = store.agentEvents.filter { $0.actor == "hitl" || $0.owaspID == "ASI09" }
-            default: displayedEvents = store.agentEvents
+            case 1: displayedEvents = events.filter { $0.status == "blocked" }
+            case 2: displayedEvents = events.filter { $0.actor == "hitl" || $0.owaspID == "ASI09" }
+            default: displayedEvents = events
             }
             emptyLabel.stringValue = filterControl.selectedSegment == 0 ? "No agent activity recorded yet." : "No matching events for this filter."
             emptyLabel.isHidden = !displayedEvents.isEmpty

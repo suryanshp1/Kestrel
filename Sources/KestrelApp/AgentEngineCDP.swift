@@ -175,6 +175,7 @@ extension AgentEngine {
             let callThisObjectID = (args["object_id"] as? String) ?? ""
             let helperJS = """
             window.__kestrelCdpObjs = window.__kestrelCdpObjs || Object.create(null);
+            window.__kestrelCdpObjKeys = window.__kestrelCdpObjKeys || [];
             window.__kestrelCdpSeq = window.__kestrelCdpSeq || 1;
             const __pack = (__val, __rbv) => {
                 if (__val === undefined) return JSON.stringify({ ok: true, type: 'undefined', isUndefined: true });
@@ -192,7 +193,12 @@ extension AgentEngine {
                     } catch (_) {}
                 }
                 const __oid = 'kestrel-obj-' + (window.__kestrelCdpSeq++);
+                if (window.__kestrelCdpObjKeys.length >= 256) {
+                    const __evict = window.__kestrelCdpObjKeys.shift();
+                    delete window.__kestrelCdpObjs[__evict];
+                }
                 window.__kestrelCdpObjs[__oid] = __val;
+                window.__kestrelCdpObjKeys.push(__oid);
                 let __desc = '';
                 try { __desc = String(__val); } catch (_) { __desc = __t; }
                 const __sub = Array.isArray(__val) ? 'array' : (typeof Node !== 'undefined' && __val instanceof Node ? 'node' : undefined);
@@ -225,7 +231,7 @@ extension AgentEngine {
             let fallbackStmtWrapper = """
             \(helperJS)
             try {
-                const __val = \(awaitPromise ? "await (async function() { \\(expression) }).call(__thisObj)" : "eval(__expr)");
+                const __val = \(awaitPromise ? "await (async function() { \(expression) }).call(__thisObj)" : "eval(__expr)");
                 return __pack(__val, __rbv);
             } catch (__err) {
                 return JSON.stringify({ ok: false, error: String(__err), stack: (__err && __err.stack) ? String(__err.stack) : '' });

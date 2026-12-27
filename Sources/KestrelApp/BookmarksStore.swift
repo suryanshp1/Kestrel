@@ -187,15 +187,25 @@ final class BookmarksStore {
         return lines.joined(separator: "\n")
     }
 
+    private static let isoEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+    private static let isoDecoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
     func payloadList() -> [[String: Any]] {
-        let iso = ISO8601DateFormatter()
-        return items.map {
+        items.map {
             [
                 "id": $0.id.uuidString,
                 "title": $0.title,
                 "url": $0.url,
                 "folder": $0.folder,
-                "createdAt": iso.string(from: $0.createdAt)
+                "createdAt": KestrelCoreBridge.isoTimestamp($0.createdAt)
             ]
         }
     }
@@ -208,9 +218,7 @@ final class BookmarksStore {
         guard !isPrivate else { return }
         let snapshot = items
         let url = storageURL
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        let data = try? enc.encode(snapshot)
+        let data = try? Self.isoEncoder.encode(snapshot)
         ioQueue.async {
             if let data {
                 try? data.write(to: url, options: .atomic)
@@ -221,9 +229,7 @@ final class BookmarksStore {
 
     private static func load(from url: URL) -> [BookmarkItem] {
         guard let data = try? Data(contentsOf: url) else { return [] }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        guard let decoded = try? dec.decode([BookmarkItem].self, from: data) else { return [] }
+        guard let decoded = try? isoDecoder.decode([BookmarkItem].self, from: data) else { return [] }
         let valid = decoded.filter { validateHTTPURL($0.url) != nil }
         return Array(valid.prefix(maxItems))
     }

@@ -155,13 +155,17 @@ pub const DEFAULT_SCRIPTLET_JS: &str = r#"(() => {
 
   const host = (location.hostname || '').toLowerCase();
 
-  // YouTube pre-roll / mid-roll acceleration & enforcement dismissal.
+  // YouTube pre-roll / mid-roll acceleration & enforcement dismissal (debounced to avoid CPU burn).
   if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    let ytScheduled = false;
+    let ytNeedDialogSweep = true;
     const sweepYouTube = () => {
+      ytScheduled = false;
       try {
         const player = document.querySelector('.html5-video-player');
         const video = document.querySelector('video.html5-main-video');
-        if (player && player.classList.contains('ad-showing') && video) {
+        const adShowing = !!(player && player.classList.contains('ad-showing'));
+        if (adShowing && video) {
           video.muted = true;
           if (Number.isFinite(video.duration) && video.duration > 0) {
             video.currentTime = Math.max(0, video.duration - 0.1);
@@ -171,19 +175,41 @@ pub const DEFAULT_SCRIPTLET_JS: &str = r#"(() => {
           );
           if (skip && typeof skip.click === 'function') skip.click();
         }
-        document.querySelectorAll('ytd-enforcement-message-view-model, tp-yt-paper-dialog').forEach((el) => {
-          if (el.textContent && /ad\s*blocker|allow\s*youtube\s*ads/i.test(el.textContent)) {
-            el.remove();
-            if (video && video.paused) video.play().catch(() => {});
-          }
-        });
+        if (ytNeedDialogSweep || adShowing) {
+          ytNeedDialogSweep = false;
+          document.querySelectorAll('ytd-enforcement-message-view-model, tp-yt-paper-dialog').forEach((el) => {
+            if (el.textContent && /ad\s*blocker|allow\s*youtube\s*ads/i.test(el.textContent)) {
+              el.remove();
+              if (video && video.paused) video.play().catch(() => {});
+            }
+          });
+        }
       } catch (_) {}
     };
-    const obs = new MutationObserver(sweepYouTube);
+    const scheduleSweep = (mutations) => {
+      if (mutations) {
+        for (const m of mutations) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType === 1) {
+              const tag = n.tagName;
+              if (tag === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL' || tag === 'TP-YT-PAPER-DIALOG') {
+                ytNeedDialogSweep = true;
+                break;
+              }
+            }
+          }
+          if (ytNeedDialogSweep) break;
+        }
+      }
+      if (ytScheduled) return;
+      ytScheduled = true;
+      setTimeout(sweepYouTube, 250);
+    };
+    const obs = new MutationObserver(scheduleSweep);
     if (document.documentElement) {
       obs.observe(document.documentElement, { childList: true, subtree: true });
     }
-    setInterval(sweepYouTube, 650);
+    setInterval(() => scheduleSweep(null), 1000);
   }
 
   // Cookie banner auto-reject (clicks explicit reject/necessary-only controls only).
@@ -352,9 +378,11 @@ fn load_meta(rules_hash: &str) -> Option<ShieldMeta> {
 #[cfg(not(test))]
 fn store_meta(rules_hash: &str, meta: &ShieldMeta) {
     if let (Some(path), Ok(json)) = (meta_path(rules_hash), serde_json::to_vec(meta)) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -390,14 +418,19 @@ fn prune_stale_engine_caches(current_hash: &str) {
 #[cfg(not(test))]
 fn store_cached_engine(rules_hash: &str, engine: &Engine) {
     if let (Some(path), Some(sum_path)) = (engine_cache_path(rules_hash), engine_checksum_path(rules_hash)) {
+        let pid = std::process::id();
         let bytes = engine.serialize();
-        let tmp = path.with_extension("dat.tmp");
-        let sum_tmp = path.with_extension("dat.sha256.tmp");
+        let tmp = path.with_extension(format!("dat.{}.tmp", pid));
+        let sum_tmp = path.with_extension(format!("dat.sha256.{}.tmp", pid));
         if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
             let sum = sha256_hex(&bytes);
             if std::fs::write(&sum_tmp, sum).is_ok() {
                 let _ = std::fs::rename(&sum_tmp, &sum_path);
+            } else {
+                let _ = std::fs::remove_file(&sum_tmp);
             }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -567,11 +600,23 @@ fn apply_content_rule_slots(state: &mut ShieldState, converted: (Vec<String>, us
     state.pending_rules = None;
 }
 
+fn compute_rules_hash_from_lines(lines: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kestrel-shield-v1|");
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(line.as_bytes());
+    }
+    hex::encode(&hasher.finalize()[..12])
+}
+
 pub fn init_shield(extra_rules: &str, use_defaults: bool) -> ShieldInitSummary {
     let t0 = Instant::now();
-    // Fast path: compute rules hash before re-parsing FilterSet twice on identical rule sets.
-    let joined = collect_rule_lines(extra_rules, use_defaults).join("\n");
-    let rules_hash = compute_rules_hash(&joined);
+    // Fast path: hash rule lines directly before allocating joined text or re-parsing FilterSet.
+    let lines = collect_rule_lines(extra_rules, use_defaults);
+    let rules_hash = compute_rules_hash_from_lines(&lines);
     {
         let guard = read_or_recover(&SHIELD);
         if guard.rules_hash == rules_hash && guard.slot_count > 0 {
@@ -589,12 +634,17 @@ pub fn init_shield(extra_rules: &str, use_defaults: bool) -> ShieldInitSummary {
         }
     }
 
+    let joined = lines.join("\n");
     let (new_state, summary) = build_state_from_joined(&joined, rules_hash);
-    let mut guard = write_or_recover(&SHIELD);
-    *guard = new_state;
-    BLOCKED_REQUESTS.store(0, Ordering::Relaxed);
-    TOTAL_CHECKS.store(0, Ordering::Relaxed);
-    TOTAL_CHECK_NANOS.store(0, Ordering::Relaxed);
+    let old_state = {
+        let mut guard = write_or_recover(&SHIELD);
+        let old = std::mem::replace(&mut *guard, new_state);
+        BLOCKED_REQUESTS.store(0, Ordering::Relaxed);
+        TOTAL_CHECKS.store(0, Ordering::Relaxed);
+        TOTAL_CHECK_NANOS.store(0, Ordering::Relaxed);
+        old
+    };
+    drop(old_state);
     summary
 }
 

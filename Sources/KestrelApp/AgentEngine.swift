@@ -671,9 +671,18 @@ final class AgentEngine {
                     finish(["ok": false, "error": "No active WKWebView"]); return
                 }
                 wv.takeSnapshot(with: nil) { image, err in
-                    guard let image, let tiff = image.tiffRepresentation,
-                          let rep = NSBitmapImageRep(data: tiff),
-                          let png = rep.representation(using: .png, properties: [:]) else {
+                    guard let image else {
+                        finish(["ok": false, "error": err?.localizedDescription ?? "Snapshot failed"]); return
+                    }
+                    let rep: NSBitmapImageRep?
+                    if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                        rep = NSBitmapImageRep(cgImage: cg)
+                    } else if let tiff = image.tiffRepresentation {
+                        rep = NSBitmapImageRep(data: tiff)
+                    } else {
+                        rep = nil
+                    }
+                    guard let png = rep?.representation(using: .png, properties: [:]) else {
                         finish(["ok": false, "error": err?.localizedDescription ?? "Snapshot failed"]); return
                     }
                     let path = NSTemporaryDirectory() + "kestrel-snapshot-\(UUID().uuidString).png"

@@ -378,15 +378,21 @@ struct DownloadItem: Identifiable, Codable, Sendable {
         status == .completed && FileManager.default.fileExists(atPath: destinationPath)
     }
 
-    var formattedSize: String {
-        let recv = ByteCountFormatter.string(fromByteCount: max(0, receivedBytes), countStyle: .file)
+    @MainActor private static let sizeFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    @MainActor var formattedSize: String {
+        let recv = Self.sizeFormatter.string(fromByteCount: max(0, receivedBytes))
         if status == .completed {
             return totalBytes > 0
-                ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                ? Self.sizeFormatter.string(fromByteCount: totalBytes)
                 : recv
         }
         if totalBytes > 0 {
-            let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            let total = Self.sizeFormatter.string(fromByteCount: totalBytes)
             return "\(recv) / \(total)"
         }
         return recv
@@ -405,7 +411,8 @@ struct DownloadItem: Identifiable, Codable, Sendable {
         }
     }
 
-    func toPayloadDictionary() -> [String: Any] {
+    @MainActor func toPayloadDictionary(checkFileExists: Bool = true) -> [String: Any] {
+        let exists = checkFileExists ? fileExists : (status == .completed)
         var dict: [String: Any] = [
             "id": id.uuidString,
             "filename": filename,
@@ -416,12 +423,12 @@ struct DownloadItem: Identifiable, Codable, Sendable {
             "status": status.rawValue,
             "statusLabel": statusLabel,
             "formattedSize": formattedSize,
-            "fileExists": fileExists,
-            "startedAt": ISO8601DateFormatter().string(from: startedAt),
+            "fileExists": exists,
+            "startedAt": KestrelCoreBridge.isoTimestamp(startedAt),
         ]
         if let mimeType { dict["mimeType"] = mimeType }
         if let progressFraction { dict["progress"] = progressFraction }
-        if let finishedAt { dict["finishedAt"] = ISO8601DateFormatter().string(from: finishedAt) }
+        if let finishedAt { dict["finishedAt"] = KestrelCoreBridge.isoTimestamp(finishedAt) }
         if let errorMessage { dict["errorMessage"] = errorMessage }
         return dict
     }

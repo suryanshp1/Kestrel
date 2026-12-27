@@ -41,9 +41,16 @@ extension MainWindowController {
     @objc func exportScreenshotPNG() {
         guard let wv = activeWebView(), let window else { return }
         wv.takeSnapshot(with: nil) { [weak self] img, _ in
-            guard let img, let tiff = img.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]) else { return }
+            guard let img else { return }
+            let rep: NSBitmapImageRep?
+            if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                rep = NSBitmapImageRep(cgImage: cg)
+            } else if let tiff = img.tiffRepresentation {
+                rep = NSBitmapImageRep(data: tiff)
+            } else {
+                rep = nil
+            }
+            guard let png = rep?.representation(using: .png, properties: [:]) else { return }
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "kestrel-capture.png"
             panel.beginSheetModal(for: window) { resp in

@@ -1,6 +1,7 @@
 use crate::shield;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -76,6 +77,28 @@ fn default_specs() -> Vec<(&'static str, &'static str, &'static str, &'static st
     ]
 }
 
+fn count_filter_rules_in_file(path: &std::path::Path) -> usize {
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let tr = line.trim();
+                if !tr.is_empty() && !tr.starts_with('!') && !tr.starts_with('[') {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 pub fn list_status() -> Vec<FilterListSpec> {
     let dir = filters_dir();
     default_specs()
@@ -83,17 +106,7 @@ pub fn list_status() -> Vec<FilterListSpec> {
         .map(|(id, name, url, filename)| {
             let path = dir.join(filename);
             let (cached_bytes, cached_rules) = if let Ok(meta) = fs::metadata(&path) {
-                let rules = fs::read_to_string(&path)
-                    .map(|t| {
-                        t.lines()
-                            .filter(|l| {
-                                let tr = l.trim();
-                                !tr.is_empty() && !tr.starts_with('!') && !tr.starts_with('[')
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                (meta.len(), rules)
+                (meta.len(), count_filter_rules_in_file(&path))
             } else {
                 (0, 0)
             };

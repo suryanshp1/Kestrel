@@ -11,6 +11,7 @@ const PBKDF2_ROUNDS: u32 = 600_000;
 const MIN_V2_ROUNDS: u32 = 100_000;
 const MAX_ALLOWED_ROUNDS: u32 = 2_000_000;
 const LEGACY_KDF_ROUNDS: u32 = 100_000;
+const MAX_CIPHERTEXT_B64_BYTES: usize = 32 * 1024 * 1024;
 
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -34,47 +35,66 @@ pub struct VaultEnvelope {
     pub zero_knowledge: bool,
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let h = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&h);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
+struct HmacSha256State {
+    inner_base: Sha256,
+    outer_base: Sha256,
+}
 
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
-    out
+impl HmacSha256State {
+    fn new(key: &[u8]) -> Self {
+        const BLOCK_SIZE: usize = 64;
+        let mut k_block = [0u8; BLOCK_SIZE];
+        if key.len() > BLOCK_SIZE {
+            let h = Sha256::digest(key);
+            k_block[..32].copy_from_slice(&h);
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; BLOCK_SIZE];
+        let mut opad = [0x5cu8; BLOCK_SIZE];
+        for i in 0..BLOCK_SIZE {
+            ipad[i] ^= k_block[i];
+            opad[i] ^= k_block[i];
+        }
+        let mut inner_base = Sha256::new();
+        inner_base.update(ipad);
+        let mut outer_base = Sha256::new();
+        outer_base.update(opad);
+        zeroize_bytes(&mut k_block);
+        zeroize_bytes(&mut ipad);
+        zeroize_bytes(&mut opad);
+        Self { inner_base, outer_base }
+    }
+
+    fn mac(&self, msg: &[u8]) -> [u8; 32] {
+        let mut inner = self.inner_base.clone();
+        inner.update(msg);
+        let inner_hash = inner.finalize();
+
+        let mut outer = self.outer_base.clone();
+        outer.update(inner_hash);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer.finalize());
+        out
+    }
 }
 
 /// RFC 2898 PBKDF2-HMAC-SHA256 producing a 256-bit key (block 1 only).
+/// Precomputes ipad/opad SHA-256 mid-states once (~2× faster than recomputing per round).
 fn pbkdf2_hmac_sha256(passphrase: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
+    let hmac = HmacSha256State::new(passphrase);
     let mut salt_block = Vec::with_capacity(salt.len() + 4);
     salt_block.extend_from_slice(salt);
     salt_block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(passphrase, &salt_block);
+    let mut u = hmac.mac(&salt_block);
     let mut result = u;
     for _ in 1..rounds.max(1) {
-        u = hmac_sha256(passphrase, &u);
+        u = hmac.mac(&u);
         for i in 0..32 {
             result[i] ^= u[i];
         }
     }
+    zeroize_bytes(&mut u);
     result
 }
 
@@ -136,6 +156,9 @@ pub fn encrypt_vault(plaintext_json: &str, passphrase: &str) -> Result<VaultEnve
 
 /// Decrypts a zero-knowledge AES-256-GCM vault envelope (v2 PBKDF2 with AAD or legacy v1) back into JSON.
 pub fn decrypt_vault(envelope: &VaultEnvelope, passphrase: &str) -> Result<String, String> {
+    if envelope.ciphertext_b64.len() > MAX_CIPHERTEXT_B64_BYTES {
+        return Err("Vault ciphertext exceeds maximum allowed size".into());
+    }
     let salt_vec = B64.decode(&envelope.salt_b64).map_err(|_| "Invalid salt".to_string())?;
     let nonce_vec = B64.decode(&envelope.nonce_b64).map_err(|_| "Invalid nonce".to_string())?;
     let ct = B64

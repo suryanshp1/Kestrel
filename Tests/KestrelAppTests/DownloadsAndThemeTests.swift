@@ -82,7 +82,7 @@ struct DownloadsAndThemeTests {
         #expect(noExtDest.lastPathComponent == "README-1")
     }
 
-    @Test func downloadItemProgressAndTitleMapping() {
+    @Test @MainActor func downloadItemProgressAndTitleMapping() {
         let item = DownloadItem(
             id: UUID(),
             filename: "installer.dmg",

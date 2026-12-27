@@ -118,17 +118,21 @@ enum OmniboxSuggestionRanker {
             bmCount += 1
         }
 
-        // 3. History (frecency-ranked)
+        // 3. History (frecency-ranked via Schwartzian transform — compute score once per entry)
         if results.count < contentCap {
             let matchedHistory = history
-                .filter { $0.title.lowercased().contains(q) || $0.url.lowercased().contains(q) }
-                .sorted { a, b in
-                    let sa = HistoryStore.frecencyScore(entry: a, now: now)
-                    let sb = HistoryStore.frecencyScore(entry: b, now: now)
-                    if sa != sb { return sa > sb }
-                    return a.lastVisitedAt > b.lastVisitedAt
+                .compactMap { entry -> (entry: HistoryEntry, score: Double)? in
+                    guard entry.title.lowercased().contains(q) || entry.url.lowercased().contains(q) else {
+                        return nil
+                    }
+                    return (entry, HistoryStore.frecencyScore(entry: entry, now: now))
                 }
-            for entry in matchedHistory where results.count < contentCap {
+                .sorted { a, b in
+                    if a.score != b.score { return a.score > b.score }
+                    return a.entry.lastVisitedAt > b.entry.lastVisitedAt
+                }
+            for item in matchedHistory where results.count < contentCap {
+                let entry = item.entry
                 let key = dedupKey(entry.url)
                 guard seenURLs.insert(key).inserted else { continue }
                 let normalized = BookmarksStore.normalizeURL(entry.url)

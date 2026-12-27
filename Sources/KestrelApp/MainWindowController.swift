@@ -539,7 +539,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
                 for host in hosts.values { host.pushBookmarksToInternalPage() }
             }
             if flags.contains(.history) {
-                for host in hosts.values { host.pushHistoryToInternalPage() }
+                for host in hosts.values where host.webView.url?.fragment == "history" {
+                    host.pushHistoryToInternalPage()
+                }
             }
             return
         }
@@ -556,17 +558,45 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if flags.contains(.downloads) {
             updateDownloadsIndicator()
             downloadsPopover?.reload()
-            for host in hosts.values { host.pushDownloadsToInternalPage() }
+            for host in hosts.values where host.webView.url?.fragment == "downloads" {
+                host.pushDownloadsToInternalPage()
+            }
         }
         if flags.contains(.bookmarks) {
             updateBookmarkIndicator()
-            for host in hosts.values { host.pushBookmarksToInternalPage() }
+            for host in hosts.values where host.webView.url?.fragment == "bookmarks" {
+                host.pushBookmarksToInternalPage()
+            }
         }
         if flags.contains(.history) {
-            for host in hosts.values { host.pushHistoryToInternalPage() }
+            for host in hosts.values where host.webView.url?.fragment == "history" {
+                host.pushHistoryToInternalPage()
+            }
         }
         if flags.contains(.data) {
-            for host in hosts.values { host.pushStorageUsageToInternalPage() }
+            let targets = hosts.values.filter { host in
+                let frag = host.webView.url?.fragment
+                return frag == "data" || frag == "privacy" || frag == "storage" || frag == "settings"
+            }
+            if !targets.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let usage = await self.store.dataMaintenance.measureUsage()
+                    let dict = usage.toPayloadDictionary(
+                        policy: self.store.dataMaintenance.policy,
+                        disableAuditClear: self.store.mdm.disableAuditClear,
+                        isPrivate: self.store.isPrivate
+                    )
+                    guard let data = try? JSONSerialization.data(withJSONObject: dict),
+                          let json = String(data: data, encoding: .utf8) else { return }
+                    for host in targets {
+                        let frag = host.webView.url?.fragment
+                        if frag == "data" || frag == "privacy" || frag == "storage" || frag == "settings" {
+                            _ = try? await host.webView.evaluateJavaScript("window.__kestrelUpdateStorage && window.__kestrelUpdateStorage(\(json));")
+                        }
+                    }
+                }
+            }
         }
         if flags.contains(.theme) {
             applyThemeUpdate()
@@ -726,7 +756,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         let once = OnceFlag()
         let finishTeardown: @MainActor (Double?) -> Void = { [weak self] scrollY in
             once.fire {
-                if let scrollY, let idx = self?.store.tabs.firstIndex(where: { $0.id == tabID }) {
+                if let scrollY,
+                   let idx = self?.store.tabs.firstIndex(where: { $0.id == tabID }),
+                   self?.store.tabs[idx].isHibernated == true {
                     self?.store.tabs[idx].scrollY = scrollY
                 }
                 existing.teardown()
@@ -1471,6 +1503,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
                 self.store.cycleSplitLayout()
             }
         }
+        peekController?.close()
         peekController = ctrl
         ctrl.showCentered(over: window)
     }

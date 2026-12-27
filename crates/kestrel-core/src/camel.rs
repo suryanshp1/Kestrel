@@ -84,7 +84,8 @@ static INJECTION_PATTERNS: LazyLock<Vec<(&'static str, &'static str, Regex)>> = 
 static BASE64_BLOB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_-]{24,}={0,2}").unwrap());
 
-static AUDIT_LOCK: LazyLock<Mutex<Option<(PathBuf, String)>>> = LazyLock::new(|| Mutex::new(None));
+static AUDIT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+const MAX_BREAKER_SESSIONS: usize = 512;
 static BREAKER_STATE: LazyLock<Mutex<BTreeMap<String, (String, u32)>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -105,6 +106,11 @@ pub fn record_agent_failure(session_id: &str, signature: &str) -> CircuitBreaker
         || sig_l.contains("turnstile")
         || sig_l.contains("captcha");
 
+    if !map.contains_key(session_id) && map.len() >= MAX_BREAKER_SESSIONS {
+        if let Some(oldest) = map.keys().next().cloned() {
+            map.remove(&oldest);
+        }
+    }
     let entry = map
         .entry(session_id.to_string())
         .or_insert_with(|| (signature.to_string(), 0));
@@ -670,7 +676,7 @@ fn audit_append_at(
     status: &str,
     detail: &str,
 ) -> AuditEntry {
-    let mut cache = lock_or_recover(&AUDIT_LOCK);
+    let _cache = lock_or_recover(&AUDIT_LOCK);
     let _file_guard = acquire_audit_lock(path, true);
     // Always re-read tail hash inside the cross-process lock so concurrent GUI/CLI writers never fork the chain.
     let prev_hash = read_last_hash(path);
@@ -704,7 +710,7 @@ fn audit_append_at(
             if let Ok(line) = serde_json::to_string(&entry) {
                 if writeln!(f, "{}", line).is_ok() {
                     let _ = f.flush();
-                    *cache = Some((path.to_path_buf(), hash));
+                    let _ = hash;
                     return entry;
                 }
             }
@@ -821,10 +827,9 @@ pub fn audit_verify() -> AuditVerifyResult {
 }
 
 fn audit_verify_at(path: &Path) -> AuditVerifyResult {
-    let mut cache = lock_or_recover(&AUDIT_LOCK);
+    let _cache = lock_or_recover(&AUDIT_LOCK);
     let _file_guard = acquire_audit_lock(path, false);
     let Ok(file) = fs::File::open(path) else {
-        *cache = Some((path.to_path_buf(), "GENESIS".into()));
         return AuditVerifyResult {
             valid: true,
             entry_count: 0,
@@ -871,7 +876,7 @@ fn audit_verify_at(path: &Path) -> AuditVerifyResult {
     }
 
     if broken_at.is_none() {
-        *cache = Some((path.to_path_buf(), valid_head.clone()));
+        let _ = &valid_head;
     }
     AuditVerifyResult {
         valid: broken_at.is_none(),
@@ -890,11 +895,10 @@ pub fn audit_prune(max_age_days: u32, max_bytes: u64) -> AuditPruneResult {
 }
 
 fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneResult {
-    let mut cache = lock_or_recover(&AUDIT_LOCK);
+    let _cache = lock_or_recover(&AUDIT_LOCK);
     let _file_guard = acquire_audit_lock(path, true);
     let before_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let Ok(file) = fs::File::open(path) else {
-        *cache = Some((path.to_path_buf(), "GENESIS".into()));
         return AuditPruneResult {
             pruned_entries: 0,
             kept_entries: 0,
@@ -934,12 +938,28 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
         })
         .collect();
 
-    // Enforce hard size cap by dropping oldest kept entries first.
+    struct CountingWriter(u64);
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Enforce hard size cap by dropping oldest kept entries first (zero-alloc byte count).
     if max_bytes > 0 && !kept.is_empty() {
         let mut est_bytes: u64 = 512; // headroom for genesis checkpoint line
         let mut keep_from = kept.len();
         for idx in (0..kept.len()).rev() {
-            let line_len = serde_json::to_string(&kept[idx]).map(|s| s.len() as u64 + 1).unwrap_or(256);
+            let mut cw = CountingWriter(1); // +1 for trailing newline
+            let line_len = if serde_json::to_writer(&mut cw, &kept[idx]).is_ok() {
+                cw.0
+            } else {
+                256
+            };
             if est_bytes.saturating_add(line_len) > max_bytes && keep_from < kept.len() {
                 break;
             }
@@ -963,6 +983,7 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
         };
     }
 
+    let kept_len = kept.len();
     let tmp_path = path.with_extension(format!("jsonl.{}.tmp", Uuid::new_v4().simple()));
     let mut prev_hash = "GENESIS".to_string();
     let mut written_bytes: u64 = 0;
@@ -1010,7 +1031,7 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
         written_bytes += line.len() as u64 + 1;
         prev_hash = checkpoint_hash;
 
-        for mut entry in kept.iter().cloned() {
+        for mut entry in kept {
             let new_hash = compute_entry_hash(
                 &prev_hash,
                 &entry.id,
@@ -1035,10 +1056,9 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
     })();
 
     if write_ok.is_ok() && fs::rename(&tmp_path, path).is_ok() {
-        *cache = Some((path.to_path_buf(), prev_hash.clone()));
         AuditPruneResult {
             pruned_entries: pruned_count,
-            kept_entries: kept.len() + 1,
+            kept_entries: kept_len + 1,
             reclaimed_bytes: before_bytes.saturating_sub(written_bytes),
             prior_head_hash: last_hash,
             new_head_hash: prev_hash,
@@ -1069,7 +1089,7 @@ pub fn audit_clear() -> AuditPruneResult {
 }
 
 fn audit_clear_at(path: &Path) -> AuditPruneResult {
-    let mut cache = lock_or_recover(&AUDIT_LOCK);
+    let _cache = lock_or_recover(&AUDIT_LOCK);
     let _file_guard = acquire_audit_lock(path, true);
     let before_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let prior_head = read_last_hash(path);
@@ -1086,7 +1106,6 @@ fn audit_clear_at(path: &Path) -> AuditPruneResult {
     if path.exists() {
         let _ = fs::remove_file(path);
     }
-    *cache = Some((path.to_path_buf(), "GENESIS".into()));
     AuditPruneResult {
         pruned_entries: existing_count,
         kept_entries: 0,

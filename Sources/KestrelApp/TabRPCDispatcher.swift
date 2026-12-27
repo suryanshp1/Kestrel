@@ -331,13 +331,17 @@ extension TabWebViewHost {
             }
         case "reloadRules":
             if let rules = body["rules"] as? String {
-                _ = KestrelCoreBridge.initShield(extraRules: rules, useDefaults: true)
-                for line in rules.split(separator: "\n") {
-                    _ = KestrelCoreBridge.filtersAppendCustom(String(line))
-                }
-                store?.compileContentRuleLists { [weak self] in
-                    self?.hydrateInternalDashboard()
-                    self?.sendFeedback(id: "rules-feedback", message: "Custom rules saved and compiled into WebKit slots.", kind: "ok")
+                Task { @MainActor [weak self] in
+                    await Task.detached(priority: .userInitiated) {
+                        _ = KestrelCoreBridge.initShield(extraRules: rules, useDefaults: true)
+                        for line in rules.split(separator: "\n") {
+                            _ = KestrelCoreBridge.filtersAppendCustom(String(line))
+                        }
+                    }.value
+                    self?.store?.compileContentRuleLists { [weak self] in
+                        self?.hydrateInternalDashboard()
+                        self?.sendFeedback(id: "rules-feedback", message: "Custom rules saved and compiled into WebKit slots.", kind: "ok")
+                    }
                 }
             }
         case "updateFilters":
@@ -359,8 +363,11 @@ extension TabWebViewHost {
             let frameHost = message.frameInfo.securityOrigin.host.lowercased()
             let ruleHost = rule.split(separator: "#", maxSplits: 1).first.map { String($0).lowercased() } ?? ""
             if Self.isTrustedInternalMessage(message) || (!frameHost.isEmpty && ruleHost == frameHost) {
-                _ = KestrelCoreBridge.filtersAppendCustom(rule)
-                store?.recordEvent(actor: "zapper", action: "save_rule", target: rule, status: "ok", detail: "Persisted cosmetic rule to filters/custom.txt", tokens: 0, owasp: nil)
+                let s = store
+                Task.detached(priority: .utility) {
+                    _ = KestrelCoreBridge.filtersAppendCustom(rule)
+                }
+                s?.recordEvent(actor: "zapper", action: "save_rule", target: rule, status: "ok", detail: "Persisted cosmetic rule to filters/custom.txt", tokens: 0, owasp: nil)
             }
         case "setPolicy":
             if store?.mdm.disableAgentMode == true {
@@ -372,8 +379,12 @@ extension TabWebViewHost {
                 hydrateInternalDashboard()
             }
         case "verifyAudit":
-            let v = KestrelCoreBridge.auditVerify()
-            sendFeedback(id: "agent-feedback", message: v.valid ? "SHA-256 chain intact across \(v.entry_count) entries." : "Integrity error at \(v.broken_at_id ?? "unknown").", kind: v.valid ? "ok" : "err")
+            Task { @MainActor [weak self] in
+                let v = await Task.detached(priority: .userInitiated) {
+                    KestrelCoreBridge.auditVerify()
+                }.value
+                self?.sendFeedback(id: "agent-feedback", message: v.valid ? "SHA-256 chain intact across \(v.entry_count) entries." : "Integrity error at \(v.broken_at_id ?? "unknown").", kind: v.valid ? "ok" : "err")
+            }
         case "evalCamel":
             let dec = KestrelCoreBridge.evaluateCamel(
                 sessionID: "ui-test", profile: store?.activeSpace.policy.rawValue ?? "readonly",

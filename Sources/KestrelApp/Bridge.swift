@@ -44,8 +44,9 @@ enum KestrelCoreBridge {
     }
 
     static func contentRuleSlots() -> [String] {
-        let raw = takeString(kestrel_shield_content_rule_slots())
-        return decode([String].self, json: raw) ?? ["[]"]
+        let count = contentRuleSlotCount()
+        guard count > 0 else { return ["[]"] }
+        return (0..<count).map { contentRuleSlot(at: $0) }
     }
 
     static func contentRuleSlotCount() -> Int {

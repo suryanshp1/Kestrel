@@ -138,16 +138,26 @@ final class HistoryStore {
         return removed
     }
 
+    private static let isoEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+    private static let isoDecoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
     func payloadList(limit: Int = 300) -> [[String: Any]] {
         guard !isPrivate else { return [] }
-        let iso = ISO8601DateFormatter()
         return recent(limit: limit).map {
             [
                 "id": $0.id.uuidString,
                 "url": $0.url,
                 "title": $0.title,
                 "visitCount": $0.visitCount,
-                "lastVisitedAt": iso.string(from: $0.lastVisitedAt)
+                "lastVisitedAt": KestrelCoreBridge.isoTimestamp($0.lastVisitedAt)
             ]
         }
     }
@@ -179,9 +189,7 @@ final class HistoryStore {
         pendingSaveWork = nil
         let snapshot = items
         let url = storageURL
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        let data = try? enc.encode(snapshot)
+        let data = try? Self.isoEncoder.encode(snapshot)
         let writeBlock: @Sendable () -> Void = {
             if let data {
                 try? data.write(to: url, options: .atomic)
@@ -197,9 +205,7 @@ final class HistoryStore {
 
     private static func load(from url: URL) -> [HistoryEntry] {
         guard let data = try? Data(contentsOf: url) else { return [] }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        guard let decoded = try? dec.decode([HistoryEntry].self, from: data) else { return [] }
+        guard let decoded = try? isoDecoder.decode([HistoryEntry].self, from: data) else { return [] }
         var byKey: [String: HistoryEntry] = [:]
         for var entry in decoded {
             guard let validated = BookmarksStore.validateHTTPURL(entry.url) else { continue }

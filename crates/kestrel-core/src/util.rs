@@ -1,5 +1,41 @@
-use std::io::BufRead;
+use std::io::{self, BufRead};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Default per-line cap for local HTTP/1.x request head parsing (8 KiB).
+pub const MAX_HTTP_HEADER_LINE_BYTES: usize = 8192;
+
+/// Reads a single line from `reader` into `out`, enforcing a hard byte ceiling to stop OOM DoS.
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    let mut bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(buf.len(), |i| i + 1);
+        if total + take > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeds maximum allowed length",
+            ));
+        }
+        bytes.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        total += take;
+        if nl.is_some() {
+            break;
+        }
+    }
+    out.push_str(&String::from_utf8_lossy(&bytes));
+    Ok(total)
+}
 
 /// Constant-time byte comparison to prevent timing side-channels on local bearer/proxy tokens.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -44,14 +80,15 @@ impl HttpRequestHead {
     }
 }
 
-/// Parses an HTTP/1.x request line and up to `max_headers` header lines safely.
+/// Parses an HTTP/1.x request line and up to `max_headers` header lines safely (bounded line length).
 pub fn parse_http_request_head<R: BufRead>(
     reader: &mut R,
     max_headers: usize,
 ) -> Option<HttpRequestHead> {
     let mut raw_request_line = String::new();
-    if reader.read_line(&mut raw_request_line).unwrap_or(0) == 0 {
-        return None;
+    match read_bounded_line(reader, &mut raw_request_line, MAX_HTTP_HEADER_LINE_BYTES) {
+        Ok(0) | Err(_) => return None,
+        Ok(_) => {}
     }
     let mut parts = raw_request_line.split_whitespace();
     let method = parts.next()?.to_string();
@@ -60,12 +97,15 @@ pub fn parse_http_request_head<R: BufRead>(
     let mut headers = Vec::new();
     let mut line = String::new();
     for _ in 0..max_headers {
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        match read_bounded_line(reader, &mut line, MAX_HTTP_HEADER_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                }
+            }
+            Err(_) => return None,
         }
     }
 
