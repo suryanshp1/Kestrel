@@ -1407,4 +1407,68 @@ struct ProductionFeaturesTests {
         #expect(SidebarView.resolvedDropDestination(dropSlot: -3, sourceIndex: 2, count: 3) == 0)
         #expect(SidebarView.resolvedDropDestination(dropSlot: 10, sourceIndex: 0, count: 3) == 2)
     }
+
+    @MainActor
+    @Test func tabListDropContainerMapsFlippedCoordinatesOverUnflippedStackView() {
+        let container = TabListDropContainerView(frame: NSRect(x: 0, y: 0, width: 220, height: 200))
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        container.attach(tabsStack: stack)
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        ])
+
+        var rows: [NSView] = []
+        for _ in 0..<3 {
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            row.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            rows.append(row)
+        }
+        container.layoutSubtreeIfNeeded()
+
+        // Sanity: NSStackView is unflipped, TabListDropContainerView is flipped.
+        #expect(!stack.isFlipped)
+        #expect(container.isFlipped)
+
+        let frames = container.rowFramesInSelf()
+        #expect(frames.count == 3)
+        // Row 0 MUST sit above Row 1 above Row 2 in container's flipped (top-down) coords.
+        #expect(frames[0].minY < frames[1].minY)
+        #expect(frames[1].minY < frames[2].minY)
+
+        // Pure helper + live container agree on top, middle, and bottom drop slots.
+        #expect(container.computeDropSlot(pointInSelf: NSPoint(x: 10, y: frames[0].minY + 2)) == 0)
+        #expect(container.computeDropSlot(pointInSelf: NSPoint(x: 10, y: frames[1].minY + 2)) == 1)
+        #expect(container.computeDropSlot(pointInSelf: NSPoint(x: 10, y: frames[2].minY + 2)) == 2)
+        #expect(container.computeDropSlot(pointInSelf: NSPoint(x: 10, y: frames[2].maxY + 10)) == 3)
+
+        // Drop indicator Y increases monotonically from slot 0 -> 1 -> 2 -> 3.
+        container.showIndicator(atDropSlot: 0)
+        let y0 = container.dropIndicator.frame.minY
+        #expect(!container.dropIndicator.isHidden)
+        #expect(container.dropIndicator.frame.height == 2)
+        container.showIndicator(atDropSlot: 1)
+        let y1 = container.dropIndicator.frame.minY
+        container.showIndicator(atDropSlot: 2)
+        let y2 = container.dropIndicator.frame.minY
+        container.showIndicator(atDropSlot: 3)
+        let y3 = container.dropIndicator.frame.minY
+        #expect(y0 < y1 && y1 < y2 && y2 < y3)
+        // Slot 0 sits at top edge of row 0; slot 3 sits below bottom edge of row 2.
+        #expect(abs(y0 - (frames[0].minY - 2)) <= 1)
+        #expect(abs(y3 - frames[2].maxY) <= 1)
+
+        // Z-order guard keeps dropIndicator on top without crashing on repeated calls.
+        container.bringDropIndicatorToFront()
+        #expect(container.subviews.last === container.dropIndicator)
+    }
 }

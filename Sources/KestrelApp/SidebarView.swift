@@ -248,6 +248,27 @@ final class SidebarView: NSView {
         return max(0, min(count - 1, adjusted))
     }
 
+    nonisolated static func dropSlot(y: CGFloat, rowFrames: [CGRect]) -> Int {
+        guard !rowFrames.isEmpty else { return 0 }
+        for (idx, frame) in rowFrames.enumerated() where y < frame.midY {
+            return idx
+        }
+        return rowFrames.count
+    }
+
+    nonisolated static func dropIndicatorY(slot: Int, rowFrames: [CGRect]) -> CGFloat? {
+        guard !rowFrames.isEmpty else { return nil }
+        if slot <= 0 {
+            return max(0, rowFrames[0].minY - 1)
+        } else if slot >= rowFrames.count {
+            return rowFrames[rowFrames.count - 1].maxY + 1
+        } else {
+            let prevMax = rowFrames[slot - 1].maxY
+            let nextMin = rowFrames[slot].minY
+            return ((prevMax + nextMin) * 0.5).rounded()
+        }
+    }
+
     private let store: BrowserStore
     private let tabCountLabel = NSTextField(labelWithString: "")
     private let profilePopup = NSPopUpButton()
@@ -668,11 +689,11 @@ final class SidebarView: NSView {
     @objc private func openSettings() { onOpenDashboard?("kestrel://start#profiles") }
 }
 
-private final class TabListDropContainerView: NSView {
+final class TabListDropContainerView: NSView {
     override var isFlipped: Bool { true }
 
     private weak var tabsStack: NSStackView?
-    private let dropIndicator = NSView()
+    let dropIndicator = NSView()
     var activeTabIDsProvider: (() -> [UUID])?
     var onMoveTab: ((UUID, Int) -> Void)?
 
@@ -693,7 +714,9 @@ private final class TabListDropContainerView: NSView {
     }
 
     func bringDropIndicatorToFront() {
-        addSubview(dropIndicator, positioned: .above, relativeTo: nil)
+        if subviews.last !== dropIndicator {
+            addSubview(dropIndicator, positioned: .above, relativeTo: nil)
+        }
     }
 
     func refreshTheme() {
@@ -703,6 +726,32 @@ private final class TabListDropContainerView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshTheme()
+    }
+
+    func rowFramesInSelf() -> [CGRect] {
+        guard let tabsStack else { return [] }
+        return tabsStack.arrangedSubviews.map { tabsStack.convert($0.frame, to: self) }
+    }
+
+    func computeDropSlot(pointInSelf: NSPoint) -> Int {
+        SidebarView.dropSlot(y: pointInSelf.y, rowFrames: rowFramesInSelf())
+    }
+
+    func showIndicator(atDropSlot slot: Int) {
+        guard let centerY = SidebarView.dropIndicatorY(slot: slot, rowFrames: rowFramesInSelf()) else {
+            hideIndicator()
+            return
+        }
+        let yInSelf = centerY - 1
+        let horizontalInset: CGFloat = 4
+        dropIndicator.frame = NSRect(
+            x: horizontalInset,
+            y: max(0, min(bounds.height - 2, yInSelf)),
+            width: max(0, bounds.width - horizontalInset * 2),
+            height: 2
+        )
+        bringDropIndicatorToFront()
+        dropIndicator.isHidden = false
     }
 
     private func draggedActiveTabID(from sender: NSDraggingInfo) -> UUID? {
@@ -716,46 +765,7 @@ private final class TabListDropContainerView: NSView {
     }
 
     private func computeDropSlot(for sender: NSDraggingInfo) -> Int {
-        guard let tabsStack else { return 0 }
-        let rows = tabsStack.arrangedSubviews
-        guard !rows.isEmpty else { return 0 }
-        let point = tabsStack.convert(sender.draggingLocation, from: nil)
-        for (idx, row) in rows.enumerated() where point.y < row.frame.midY {
-            return idx
-        }
-        return rows.count
-    }
-
-    private func showIndicator(atDropSlot slot: Int) {
-        guard let tabsStack else {
-            dropIndicator.isHidden = true
-            return
-        }
-        let rows = tabsStack.arrangedSubviews
-        guard !rows.isEmpty else {
-            dropIndicator.isHidden = true
-            return
-        }
-        let indicatorYInStack: CGFloat
-        if slot <= 0 {
-            indicatorYInStack = max(0, rows[0].frame.minY - 1)
-        } else if slot >= rows.count {
-            indicatorYInStack = rows[rows.count - 1].frame.maxY + 1
-        } else {
-            let prevMax = rows[slot - 1].frame.maxY
-            let nextMin = rows[slot].frame.minY
-            indicatorYInStack = ((prevMax + nextMin) * 0.5).rounded()
-        }
-        let yInSelf = tabsStack.convert(NSPoint(x: 0, y: indicatorYInStack), to: self).y - 1
-        let horizontalInset: CGFloat = 4
-        dropIndicator.frame = NSRect(
-            x: horizontalInset,
-            y: max(0, min(bounds.height - 2, yInSelf)),
-            width: max(0, bounds.width - horizontalInset * 2),
-            height: 2
-        )
-        bringDropIndicatorToFront()
-        dropIndicator.isHidden = false
+        computeDropSlot(pointInSelf: convert(sender.draggingLocation, from: nil))
     }
 
     private func hideIndicator() {
@@ -1086,7 +1096,8 @@ private final class TabRowView: NSView, NSDraggingSource {
     override func mouseExited(with event: NSEvent) { isHovered = false; updateColors(animated: true) }
     override func mouseDown(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
-        if let hit = hitTest(local), hit === closeBtn || hit === muteBtn {
+        if (!closeBtn.isHidden && closeBtn.alphaValue > 0 && closeBtn.frame.contains(local))
+            || (!muteBtn.isHidden && muteBtn.frame.contains(local)) {
             super.mouseDown(with: event)
             return
         }
