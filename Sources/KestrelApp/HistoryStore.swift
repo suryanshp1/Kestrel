@@ -22,8 +22,7 @@ final class HistoryStore {
         if let storageURL {
             self.storageURL = storageURL
         } else {
-            let dir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/Kestrel")
+            let dir = KestrelPaths.appSupportDirectory
             if !isPrivate {
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             }

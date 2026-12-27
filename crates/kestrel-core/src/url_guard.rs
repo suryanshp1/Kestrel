@@ -181,14 +181,24 @@ pub fn validate_url_with_options(
         };
     }
 
+    let lower_trimmed = trimmed.to_ascii_lowercase();
     let candidate = if trimmed.contains("://")
-        || trimmed.starts_with("about:")
-        || trimmed.starts_with("file:")
-        || trimmed.starts_with("javascript:")
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("vbscript:")
+        || lower_trimmed.starts_with("about:")
+        || lower_trimmed.starts_with("file:")
+        || lower_trimmed.starts_with("javascript:")
+        || lower_trimmed.starts_with("data:")
+        || lower_trimmed.starts_with("vbscript:")
+        || lower_trimmed.starts_with("mailto:")
+        || lower_trimmed.starts_with("tel:")
+        || lower_trimmed.starts_with("sms:")
     {
         trimmed.to_string()
+    } else if !trimmed.contains(' ')
+        && (lower_trimmed == "localhost"
+            || lower_trimmed.starts_with("localhost:")
+            || lower_trimmed.starts_with("localhost/"))
+    {
+        format!("http://{}", trimmed)
     } else if !trimmed.contains(' ') && trimmed.contains('.') {
         format!("https://{}", trimmed)
     } else {
@@ -475,5 +485,26 @@ mod tests {
         );
         assert!(!r3.allowed);
         assert_eq!(r3.owasp_id.as_deref(), Some("ASI01"));
+    }
+
+    #[test]
+    fn allows_mailto_tel_and_localhost_for_human_blocks_for_agent() {
+        let m_human = validate_url("mailto:qa@example.com", "human");
+        assert!(m_human.allowed, "human mailto failed: {:?}", m_human.reason);
+        assert_eq!(m_human.scheme.as_deref(), Some("mailto"));
+        let m_agent = validate_url("mailto:qa@example.com", "readonly");
+        assert!(!m_agent.allowed);
+        assert_eq!(m_agent.owasp_id.as_deref(), Some("ASI05"));
+
+        let t_human = validate_url("tel:+1.555.0100", "human");
+        assert!(t_human.allowed, "human tel failed: {:?}", t_human.reason);
+        assert_eq!(t_human.scheme.as_deref(), Some("tel"));
+        assert!(!validate_url("tel:+1.555.0100", "readonly").allowed);
+
+        let l_human = validate_url("localhost:8080/health", "human");
+        assert!(l_human.allowed, "human localhost failed: {:?}", l_human.reason);
+        assert_eq!(l_human.normalized_url.as_deref(), Some("http://localhost:8080/health"));
+        assert!(!validate_url("localhost:8080/health", "readonly").allowed);
+        assert!(validate_url_with_options("localhost:8080/health", "readonly", true).allowed);
     }
 }

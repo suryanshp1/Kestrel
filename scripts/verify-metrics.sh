@@ -89,7 +89,10 @@ else
   }
   trap cleanup_rss EXIT
 
-  HOME="$PROBE_HOME" "$APP/Contents/MacOS/KestrelApp" >/dev/null 2>&1 &
+  HOME="$PROBE_HOME" \
+  KESTREL_DATA_DIR="$PROBE_HOME/Library/Application Support/Kestrel" \
+  KESTREL_AUDIT_PATH="$PROBE_HOME/Library/Application Support/Kestrel/audit/session_audit.jsonl" \
+  "$APP/Contents/MacOS/KestrelApp" >/dev/null 2>&1 &
   RSS_PID=$!
   sleep 3
   if kill -0 "$RSS_PID" 2>/dev/null; then

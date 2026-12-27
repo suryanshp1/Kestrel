@@ -243,8 +243,7 @@ final class DataMaintenanceService {
     private let ioQueue = DispatchQueue(label: "dev.kestrel.data-maintenance", qos: .utility)
 
     private static var supportDir: URL {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Kestrel")
+        let dir = KestrelPaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

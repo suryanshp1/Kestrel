@@ -216,6 +216,7 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
                 "style" => { skip_tag = Some("style"); continue; }
                 "noscript" => { skip_tag = Some("noscript"); continue; }
                 "svg" => { skip_tag = Some("svg"); continue; }
+                "title" => { skip_tag = Some("title"); continue; }
                 _ => {}
             }
         }
@@ -441,9 +442,20 @@ fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let key_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'/' || bytes[i] == b'>' {
             i += 1;
+            continue;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i == key_start {
+            i += 1;
+            continue;
         }
         let key = &bytes[key_start..i];
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -691,5 +703,18 @@ mod tests {
         assert!(md.contains("`fn f()`"), "got: {}", md);
         assert!(md.contains("![Logo](https://x.test/logo.png)"), "got: {}", md);
         assert!(!md.contains("hidden") && !md.contains("color:red") && !md.contains("javascript:"));
+    }
+
+    #[test]
+    fn self_closing_tags_with_slash_do_not_hang_markdown_or_axtree() {
+        let html = r#"<html><head><title>Doc Title</title></head><body><img src="/a.png" /><img alt="Logo" src="/b.png"/><a href="/next" />Next</a><h1>Real Heading</h1></body></html>"#;
+        let md = html_to_markdown(html, 1000);
+        assert!(md.contains("![](/a.png)"), "got: {}", md);
+        assert!(md.contains("![Logo](/b.png)"), "got: {}", md);
+        assert!(md.contains("# Real Heading"), "got: {}", md);
+        assert!(!md.contains("Doc Title"), "head <title> should not duplicate into body markdown, got: {}", md);
+
+        let snap = html_to_axtree(html, "https://example.com", 32);
+        assert!(!snap.markdown.is_empty());
     }
 }

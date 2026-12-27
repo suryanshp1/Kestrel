@@ -285,4 +285,28 @@ enum KestrelCoreBridge {
             kestrel_breaker_reset(cSid)
         }
     }
+
+    static func camelRunPipelineJSON(
+        sessionID: String,
+        goal: String,
+        targetURL: String,
+        domText: String,
+        keys: [String],
+        profile: String
+    ) -> String {
+        let keysJSON = encodeJSON(keys)
+        return sessionID.withCString { cSid in
+            goal.withCString { cGoal in
+                targetURL.withCString { cURL in
+                    domText.withCString { cDom in
+                        keysJSON.withCString { cKeys in
+                            profile.withCString { cProf in
+                                takeString(kestrel_camel_run_pipeline(cSid, cGoal, cURL, cDom, cKeys, cProf))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

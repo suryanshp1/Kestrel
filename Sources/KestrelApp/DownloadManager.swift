@@ -27,8 +27,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
     var presentSavePanel: (@MainActor (_ suggestedFilename: String, _ defaultDir: URL, _ completion: @escaping @MainActor @Sendable (URL?) -> Void) -> Void)?
 
     private static var historyURL: URL {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Kestrel")
+        let dir = KestrelPaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("downloads.json")
     }

@@ -109,7 +109,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 ## Quick Start
 
 ```bash
-# 1. Run Rust (67/67), Swift Testing (122/122), and isolated OWASP red-team tests
+# 1. Run Rust (76/76), Swift Testing (151/151), and isolated OWASP red-team tests
 make test
 
 # 2. Build signed app bundle (dist/Kestrel.app) and DMG (dist/Kestrel-0.1.0-arm64.dmg)
@@ -232,8 +232,8 @@ kestrel kill                                                             # Recor
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| `cargo test --workspace` | **`67/67`** | `46` `kestrel-core` + `21` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, native CDP loopback/origin/SSRF/event-ordering/DOM-cache bounds, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
-| `make test-swift` | **`122/122`** | Swift Testing (`8` suites) on both Xcode and CLT-only macOS: `ProductionFeaturesTests` (bookmarks, frecency history, favicons, crash recovery, per-site zoom, media tracking/mute, site-info TLS/permissions, external URL guards, search engines, tab cycling/reordering, opt-in update checker), native CDP bridge, fullscreen coordinator, data retention, downloads/theme, DevTools formatters/UI helpers, optimization regressions, and core/bridge helpers. |
+| `cargo test --workspace` | **`76/76`** | `53` `kestrel-core` + `23` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, native CDP loopback/origin/SSRF/event-ordering/DOM-cache bounds, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, self-closing HTML tag safety, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
+| `make test-swift` | **`151/151`** | Swift Testing (`9` suites) on both Xcode and CLT-only macOS: `ProductionFeaturesTests` (bookmarks, frecency history, favicons, crash recovery, per-site zoom, media tracking/mute, site-info TLS/permissions, external URL guards, search engines, tab cycling/reordering, opt-in update checker), native CDP bridge, fullscreen coordinator, data retention, downloads/theme, DevTools formatters/UI helpers, optimization regressions, and core/bridge helpers. |
 | `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint (`8.7 MB` / `4.5 MB`, SLAs `< 10 MB` / `< 6 MB`), Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA (`10.44 µs` measured), OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~8–18 ms`), idle physical footprint SLA (`< 60 MB`), and `telemetry_bytes: 0`. |
 | `make verify-web` | **Pass** | Confirms `Resources/web/` renders cleanly across `1440`, `1024`, `768`, `390`, and `320px`. |
 

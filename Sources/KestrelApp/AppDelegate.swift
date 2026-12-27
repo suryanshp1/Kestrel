@@ -253,8 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         privateWindows.removeAll()
         store.shutdown()
         KestrelCoreBridge.stopProxy()
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Kestrel")
+        let dir = KestrelPaths.appSupportDirectory
         unlink(dir.appendingPathComponent("mcp.sock").path)
         unlink(dir.appendingPathComponent("mcp.token").path)
     }

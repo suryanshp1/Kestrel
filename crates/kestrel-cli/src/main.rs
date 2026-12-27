@@ -254,6 +254,9 @@ fn main() {
             let manifest = args.get(2).map(String::as_str).unwrap_or("{}");
             let res = extension_audit::audit_manifest(manifest);
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            if res.unsupported_apis.iter().any(|a| a == "Invalid JSON") {
+                std::process::exit(1);
+            }
         }
         "redteam" => {
             // Full OWASP Agentic Top 10 (ASI01–ASI10) red-team verification suite.

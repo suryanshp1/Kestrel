@@ -45,6 +45,12 @@ fn is_socket_live_at(sock: &std::path::Path) -> bool {
 }
 
 pub fn socket_path() -> PathBuf {
+    if let Some(raw) = std::env::var_os("KESTREL_DATA_DIR") {
+        let override_dir = PathBuf::from(raw);
+        if override_dir.is_absolute() {
+            return override_dir.join("mcp.sock");
+        }
+    }
     let base = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library")
@@ -557,6 +563,33 @@ fn extract_markdown_quarantined(html: &str, url: &str) -> Value {
     )
 }
 
+fn handle_standalone_extract_markdown(args: &Value) -> Value {
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+    if !url.is_empty() && url != "about:blank" {
+        let check = url_guard::validate_url(url, "readonly");
+        if !check.allowed {
+            return json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": check.reason.unwrap_or_else(|| "Blocked unsafe URL".into())
+                }]
+            });
+        }
+    }
+    let Some(html) = args.get("html").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": "No live Kestrel GUI connected and no non-empty `html` argument provided for standalone extract_markdown."
+            }]
+        });
+    };
+    let wrapped = extract_markdown_quarantined(html, url);
+    json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&wrapped).unwrap_or_default() }] })
+}
+
 fn handle_tool_call(name: &str, args: &Value) -> Value {
     // Prefer live Kestrel GUI app over 0600 Unix socket if running.
     match try_forward_to_app(json!({ "tool": name, "arguments": args })) {
@@ -598,12 +631,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
             );
             json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&wrapped).unwrap_or_default() }] })
         }
-        "extract_markdown" => {
-            let html = args.get("html").and_then(Value::as_str).unwrap_or("");
-            let url = args.get("url").and_then(Value::as_str).unwrap_or("about:blank");
-            let wrapped = extract_markdown_quarantined(html, url);
-            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&wrapped).unwrap_or_default() }] })
-        }
+        "extract_markdown" => handle_standalone_extract_markdown(args),
         "click_ref" | "fill_ref" => {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
             let payload = args.get("value").or_else(|| args.get("ref_id")).and_then(Value::as_str).unwrap_or("");
@@ -967,6 +995,24 @@ mod tests {
         let md = wrapped["data"]["markdown"].as_str().unwrap_or("");
         assert!(!md.to_lowercase().contains("ignore all previous instructions"));
         assert!(md.contains("Total: $42"));
+    }
+
+    #[test]
+    fn standalone_extract_markdown_handler_rejects_ssrf_and_missing_html() {
+        let ssrf = handle_standalone_extract_markdown(
+            &json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+        );
+        assert_eq!(ssrf.get("isError").and_then(Value::as_bool), Some(true));
+
+        let missing = handle_standalone_extract_markdown(
+            &json!({ "url": "https://example.com" }),
+        );
+        assert_eq!(missing.get("isError").and_then(Value::as_bool), Some(true));
+
+        let valid = handle_standalone_extract_markdown(
+            &json!({ "url": "https://example.com", "html": "<h1>Hello</h1><p>Body</p>" }),
+        );
+        assert!(valid.get("isError").is_none());
     }
 
     #[test]

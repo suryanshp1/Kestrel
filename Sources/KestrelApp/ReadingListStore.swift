@@ -23,8 +23,7 @@ final class ReadingListStore {
         if let storageURL {
             self.storageURL = storageURL
         } else {
-            let dir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/Kestrel")
+            let dir = KestrelPaths.appSupportDirectory
             if !isPrivate {
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             }
@@ -90,7 +89,7 @@ final class ReadingListStore {
         guard !isPrivate else { return }
         let snapshot = allItems
         let dest = storageURL
-        let work = {
+        let work: @Sendable () -> Void = {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: dest, options: .atomic)
             }

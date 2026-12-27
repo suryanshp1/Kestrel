@@ -228,8 +228,7 @@ final class AgentEngine {
     }
 
     private func startLocalMCPSocket() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Kestrel")
+        let dir = KestrelPaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let sockPath = dir.appendingPathComponent("mcp.sock").path
         let tokPath = dir.appendingPathComponent("mcp.token").path
@@ -385,6 +384,10 @@ final class AgentEngine {
         let handoffReason = args["reason"] as? String
         let handoffTabID = args["tab_id"] as? String
         let handoffIDFilter = args["handoff_id"] as? String
+        let camelGoal = (args["goal"] as? String) ?? "Read page"
+        let camelURL = (args["url"] as? String) ?? "https://example.com"
+        let camelDomText = (args["dom_text"] as? String) ?? ""
+        let camelKeys = (args["keys"] as? [String]) ?? []
 
         // Non-blocking response responder: never parks a GCD worker thread on DispatchSemaphore.
         final class Responder: @unchecked Sendable {
@@ -567,18 +570,12 @@ final class AgentEngine {
                 }
                 let expectedEpoch = AgentEngine.parseEpochArg(args["epoch"])
                 let expectedLabel = args["expected_label"] as? String
-                let forceClick = (args["force"] as? Bool) ?? false
-                let js = tool == "click_ref"
-                    ? KestrelWebScripts.clickRefJS(r, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel, force: forceClick)
-                    : KestrelWebScripts.fillRefJS(r, value: valueStr ?? "", expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
+                let isFill = tool == "fill_ref"
+                // Enforce MCP schema contract server-side: never allow MCP callers to bypass occlusion guard.
+                let js = isFill
+                    ? KestrelWebScripts.fillRefJS(r, value: valueStr ?? "", expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
+                    : KestrelWebScripts.clickRefJS(r, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel, force: false)
                 let executeRefAction: @MainActor (Bool) -> Void = { approvedHITL in
-                    if tool == "click_ref" && forceClick {
-                        store.recordEvent(
-                            actor: "mcp", action: "click_ref_force", target: url,
-                            status: "warning", detail: "Occlusion guard bypassed for \(r)",
-                            tokens: 0, owasp: "ASI09"
-                        )
-                    }
                     Task { @MainActor in
                         let urlBefore = wv.url?.absoluteString ?? ""
                         let seqMark = store.networkSeq
@@ -600,13 +597,27 @@ final class AgentEngine {
                 }
                 if !decision.allowed {
                     if decision.requires_hitl, let sheet = decision.hitl_sheet {
-                        self.requestTouchIDApproval(sheet: sheet) { approved in
-                            guard approved else {
-                                store.recordDataAccess(origin: url, cookiesSpace: nil, blocked: true)
-                                finish(["ok": false, "verdict": "denied_by_user", "reason": "User denied HITL approval", "requires_hitl": true, "owasp": decision.owasp_id ?? "ASI09"])
+                        let preflightJS = KestrelWebScripts.preflightRefJS(
+                            r,
+                            isFill: isFill,
+                            expectedEpoch: expectedEpoch,
+                            expectedLabel: expectedLabel
+                        )
+                        Task { @MainActor in
+                            let preRes = try? await wv.evaluateJavaScript(preflightJS)
+                            let preParsed = AgentEngine.parseActionResult(preRes)
+                            guard (preParsed["ok"] as? Bool) == true else {
+                                finish(preParsed)
                                 return
                             }
-                            executeRefAction(true)
+                            self.requestTouchIDApproval(sheet: sheet) { approved in
+                                guard approved else {
+                                    store.recordDataAccess(origin: url, cookiesSpace: nil, blocked: true)
+                                    finish(["ok": false, "verdict": "denied_by_user", "reason": "User denied HITL approval", "requires_hitl": true, "owasp": decision.owasp_id ?? "ASI09"])
+                                    return
+                                }
+                                executeRefAction(true)
+                            }
                         }
                         return
                     }
@@ -698,6 +709,41 @@ final class AgentEngine {
                 self.runBatchWithVisualFallback(urls: batchURLs, profile: store.activeSpace.policy.rawValue) { summary in
                     finish(summary)
                 }
+            case "camel_plan":
+                let rawProfile = store.activeSpace.policy.rawValue
+                let safeProfile: String
+                switch rawProfile {
+                case "readonly", "trusted", "lockdown":
+                    safeProfile = rawProfile
+                default:
+                    safeProfile = "lockdown"
+                }
+                let raw = KestrelCoreBridge.camelRunPipelineJSON(
+                    sessionID: "mcp-live",
+                    goal: camelGoal,
+                    targetURL: camelURL,
+                    domText: camelDomText,
+                    keys: camelKeys,
+                    profile: safeProfile
+                )
+                guard let data = raw.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    finish(["ok": false, "error": "Failed to decode camel_plan report"])
+                    return
+                }
+                let stripped = (obj["total_stripped_injections"] as? Int) ?? 0
+                let completed = (obj["completed"] as? Bool) ?? false
+                store.recordEvent(
+                    actor: "camel",
+                    action: "camel_plan",
+                    target: camelURL,
+                    status: completed ? "ok" : "blocked",
+                    detail: "stripped=\(stripped) profile=\(safeProfile)",
+                    tokens: 0,
+                    owasp: stripped > 0 ? "ASI01" : nil,
+                    originatingPrompt: camelGoal
+                )
+                finish(obj)
             case "camel_ai_plan":
                 let goal = args["goal"] as? String ?? "Summarize page"
                 let tier = KestrelAI.preferredTier()

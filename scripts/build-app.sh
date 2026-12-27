@@ -16,7 +16,7 @@ APP_DIR="$ROOT/dist/Kestrel.app"
 
 echo "3/4 Assembling Kestrel.app bundle..."
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/web"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/web" "$APP_DIR/Contents/Resources/extensions"
 
 if [ ! -f "$ROOT/Resources/AppIcon.icns" ]; then
   python3 "$ROOT/scripts/make-icon.py"
@@ -26,6 +26,9 @@ cp "$SWIFT_BIN" "$APP_DIR/Contents/MacOS/KestrelApp"
 cp "$CLI_BIN" "$APP_DIR/Contents/MacOS/kestrel"
 cp "$ROOT/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp -R "$ROOT/Resources/web/"* "$APP_DIR/Contents/Resources/web/"
+if [ -d "$ROOT/Resources/extensions" ]; then
+  cp -R "$ROOT/Resources/extensions/"* "$APP_DIR/Contents/Resources/extensions/"
+fi
 chmod +x "$APP_DIR/Contents/MacOS/KestrelApp" "$APP_DIR/Contents/MacOS/kestrel"
 strip -x "$APP_DIR/Contents/MacOS/KestrelApp"
 

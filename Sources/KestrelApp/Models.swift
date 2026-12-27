@@ -1,5 +1,26 @@
 import Foundation
 
+/// Centralized application support path helper honoring `KESTREL_DATA_DIR`
+/// (when set to an absolute path) so tests and isolated probes never collide
+/// with a running user instance's `mcp.sock`, `mcp.token`, or profile data.
+enum KestrelPaths {
+    nonisolated static func resolveAppSupportDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fallbackHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let raw = environment["KESTREL_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return fallbackHome.appendingPathComponent("Library/Application Support/Kestrel", isDirectory: true)
+    }
+
+    nonisolated static var appSupportDirectory: URL {
+        resolveAppSupportDirectory()
+    }
+}
+
 /// Resolves the installed macOS Safari version once so WKWebView sends a standard
 /// `Version/<X.Y> Safari/605.1.15` token (fixes Gmail, Google Workspace, WhatsApp Web, etc.)
 /// while keeping per-Space `customUserAgent` overrides intact.
@@ -593,6 +614,9 @@ struct SearchEngineConfig: Codable, Equatable, Sendable {
         let lower = trimmed.lowercased()
         if Self.explicitSchemes.contains(where: { lower.hasPrefix($0) }) {
             return trimmed
+        }
+        if !trimmed.contains(" ") && (lower == "localhost" || lower.hasPrefix("localhost:") || lower.hasPrefix("localhost/")) {
+            return "http://\(trimmed)"
         }
         if !trimmed.contains(" ") && trimmed.contains(".") {
             return trimmed

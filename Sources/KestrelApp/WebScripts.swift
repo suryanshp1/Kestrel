@@ -1027,6 +1027,40 @@ enum KestrelWebScripts {
     })();
     """#
 
+    static func preflightRefJS(
+        _ refID: String,
+        isFill: Bool = false,
+        expectedEpoch: Int? = nil,
+        expectedLabel: String? = nil
+    ) -> String {
+        let refExpr = jsonLiteral(refID)
+        let epochExpr = expectedEpoch.map(String.init) ?? "null"
+        let labelExpr = expectedLabel.map(jsonLiteral) ?? "null"
+        let checkReadOnly = isFill ? "el.readOnly || " : ""
+        let disabledReason = isFill ? "disabled_or_readonly" : "disabled"
+        return """
+        (() => {
+          const ref = \(refExpr);
+          const expectedEpoch = \(epochExpr);
+          const expectedLabel = \(labelExpr);
+          const currentEpoch = Number(window.__kestrelSnapshotEpoch || 0);
+          if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
+            return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
+          }
+          const el = document.querySelector('[data-kestrel-ref="' + CSS.escape(ref) + '"]');
+          if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
+          const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
+          if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
+            return JSON.stringify({ ok: false, reason: 'label_mismatch', actual_label: actualLabel });
+          }
+          if (el.disabled || \(checkReadOnly)el.getAttribute('aria-disabled') === 'true') {
+            return JSON.stringify({ ok: false, reason: '\(disabledReason)' });
+          }
+          return JSON.stringify({ ok: true, reason: 'ready', actual_epoch: currentEpoch, actual_label: actualLabel });
+        })();
+        """
+    }
+
     static func clickRefJS(
         _ refID: String,
         expectedEpoch: Int? = nil,
