@@ -58,7 +58,7 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeTask.didReceive(resp)
             urlSchemeTask.didFinish()
             return
-        } else if rel.isEmpty || ["start", "shields", "agents", "extensions", "import", "settings"].contains(rel) {
+        } else if rel.isEmpty || ["start", "shields", "downloads", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
         let fileURL = webRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
@@ -118,7 +118,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 /// Manages a single tab's WKWebView with 3-layer adblock, W3C WebMCP, Shift+Click Peek,
 /// Widevine native-app fallback, JS dialogs, file uploads, downloads, error pages, and Lockdown mode.
 @MainActor
-final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     static let cachedScriptletJS: String = {
         KestrelCoreBridge.cosmeticResources(for: "https://www.youtube.com").scriptlet_js
     }()
@@ -424,12 +424,32 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             payload["workerRuns"] = workerPayload
             payload["hibernationMinutes"] = hibernationMinutes
             payload["importedCount"] = importedCount
+            payload["theme"] = KestrelTheme.payloadDictionary()
+            if let dm = self.store?.downloadManager {
+                payload["downloads"] = dm.payloadDictionary()
+            }
 
             if let data = try? JSONSerialization.data(withJSONObject: payload),
                let json = String(data: data, encoding: .utf8) {
                 _ = try? await self.webView.evaluateJavaScript("window.__kestrelHydrate && window.__kestrelHydrate(\(json));")
             }
         }
+    }
+
+    func applyThemeToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true else { return }
+        let themePayload = KestrelTheme.payloadDictionary()
+        guard let data = try? JSONSerialization.data(withJSONObject: themePayload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelApplyTheme && window.__kestrelApplyTheme(\(json));")
+    }
+
+    func pushDownloadsToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let dm = store?.downloadManager else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: dm.payloadDictionary()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateDownloads && window.__kestrelUpdateDownloads(\(json));")
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -542,32 +562,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        download.delegate = self
+        store?.downloadManager.attach(download, suggestedSourceURL: navigationAction.request.url?.absoluteString)
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        download.delegate = self
-    }
-
-    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
-        if response.url?.scheme?.lowercased() == "file" {
-            completionHandler(nil)
-            return
-        }
-        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
-        let safeName = suggestedFilename.isEmpty ? "download" : (suggestedFilename as NSString).lastPathComponent
-        var dest = downloadsDir.appendingPathComponent(safeName)
-        var counter = 1
-        let stem = dest.deletingPathExtension().lastPathComponent
-        let ext = dest.pathExtension
-        while FileManager.default.fileExists(atPath: dest.path) {
-            let name = ext.isEmpty ? "\(stem)-\(counter)" : "\(stem)-\(counter).\(ext)"
-            dest = downloadsDir.appendingPathComponent(name)
-            counter += 1
-        }
-        store?.recordEvent(actor: "download", action: "start", target: dest.lastPathComponent, status: "ok", detail: "Saving to ~/Downloads", tokens: 0, owasp: nil)
-        completionHandler(dest)
+        store?.downloadManager.attach(download, suggestedSourceURL: navigationResponse.response.url?.absoluteString)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -778,4 +777,6 @@ protocol TabHostActionDelegate: AnyObject {
     func requestExitElementFullscreen(tabID: UUID)
     func tabDidCommitMainFrameNavigation(tabID: UUID)
     func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState)
+    func requestChooseDownloadFolder(completion: @escaping @MainActor (URL?) -> Void)
+    func requestRetryDownload(id: UUID)
 }

@@ -221,6 +221,10 @@ final class SidebarResizeHandleView: NSView {
         indicatorLine.layer?.backgroundColor = KestrelTheme.accent.cgColor
     }
 
+    func refreshTheme() {
+        indicatorLine.layer?.backgroundColor = KestrelTheme.accent.cgColor
+    }
+
     private func updateIndicator() {
         let target: CGFloat = isDragging ? 0.95 : (isHovered ? 0.55 : 0.0)
         NSAnimationContext.runAnimationGroup { ctx in

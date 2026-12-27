@@ -341,3 +341,85 @@ struct AuditReadDTO: Codable, Sendable {
     let verify: AuditVerifyDTO
     let entries: [AuditEntryDTO]
 }
+
+enum DownloadStatus: String, Codable, Sendable {
+    case inProgress = "in_progress"
+    case completed = "completed"
+    case failed = "failed"
+    case cancelled = "cancelled"
+}
+
+struct DownloadItem: Identifiable, Codable, Sendable {
+    let id: UUID
+    var filename: String
+    var sourceURL: String
+    var destinationPath: String
+    var mimeType: String?
+    var receivedBytes: Int64
+    var totalBytes: Int64
+    var status: DownloadStatus
+    var startedAt: Date
+    var finishedAt: Date?
+    var errorMessage: String?
+
+    var progressFraction: Double? {
+        guard totalBytes > 0 else { return nil }
+        return max(0, min(1, Double(receivedBytes) / Double(totalBytes)))
+    }
+
+    var destinationURL: URL {
+        URL(fileURLWithPath: destinationPath)
+    }
+
+    var fileExists: Bool {
+        status == .completed && FileManager.default.fileExists(atPath: destinationPath)
+    }
+
+    var formattedSize: String {
+        let recv = ByteCountFormatter.string(fromByteCount: max(0, receivedBytes), countStyle: .file)
+        if status == .completed {
+            return totalBytes > 0
+                ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                : recv
+        }
+        if totalBytes > 0 {
+            let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            return "\(recv) / \(total)"
+        }
+        return recv
+    }
+
+    var statusLabel: String {
+        switch status {
+        case .inProgress:
+            if let frac = progressFraction {
+                return "\(Int((frac * 100).rounded()))%"
+            }
+            return "Downloading"
+        case .completed: return "Done"
+        case .failed: return "Failed"
+        case .cancelled: return "Cancelled"
+        }
+    }
+
+    func toPayloadDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "id": id.uuidString,
+            "filename": filename,
+            "sourceURL": sourceURL,
+            "destinationPath": destinationPath,
+            "receivedBytes": receivedBytes,
+            "totalBytes": totalBytes,
+            "status": status.rawValue,
+            "statusLabel": statusLabel,
+            "formattedSize": formattedSize,
+            "fileExists": fileExists,
+            "startedAt": ISO8601DateFormatter().string(from: startedAt),
+        ]
+        if let mimeType { dict["mimeType"] = mimeType }
+        if let progressFraction { dict["progress"] = progressFraction }
+        if let finishedAt { dict["finishedAt"] = ISO8601DateFormatter().string(from: finishedAt) }
+        if let errorMessage { dict["errorMessage"] = errorMessage }
+        return dict
+    }
+}

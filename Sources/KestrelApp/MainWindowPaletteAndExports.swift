@@ -50,6 +50,7 @@ extension MainWindowController {
                 guard resp == .OK, let dest = panel.url else { return }
                 try? png.write(to: dest)
                 Task { @MainActor in
+                    self?.store.downloadManager.recordExternalDownload(filename: dest.lastPathComponent, destinationURL: dest, bytes: Int64(png.count), sourceURL: self?.store.activeTab?.urlString ?? "")
                     self?.store.recordEvent(actor: "export", action: "save_png", target: dest.lastPathComponent, status: "ok", detail: "Saved \(png.count) B screenshot", tokens: 0, owasp: nil)
                 }
             }
@@ -66,6 +67,7 @@ extension MainWindowController {
                 guard resp == .OK, let dest = panel.url else { return }
                 try? data.write(to: dest)
                 Task { @MainActor in
+                    self?.store.downloadManager.recordExternalDownload(filename: dest.lastPathComponent, destinationURL: dest, bytes: Int64(data.count), sourceURL: self?.store.activeTab?.urlString ?? "")
                     self?.store.recordEvent(actor: "export", action: "save_pdf", target: dest.lastPathComponent, status: "ok", detail: "Saved \(data.count) B PDF", tokens: 0, owasp: nil)
                 }
             }
@@ -127,6 +129,7 @@ extension MainWindowController {
             .init(title: "Save Screenshot (PNG)", subtitle: "Capture current viewport", shortcut: "", category: "Export", symbolName: "camera", run: { [weak self] in self?.exportScreenshotPNG() }),
             .init(title: "Toggle sidebar", subtitle: "Show or hide vertical tab bar", shortcut: "⌘⇧S", category: "View", symbolName: "sidebar.left", run: { [weak self] in self?.toggleSidebar() }),
             .init(title: "Reset sidebar width", subtitle: "Restore default \(Int(SidebarResizePolicy.defaultWidth))pt rail width", shortcut: "", category: "View", symbolName: "arrow.left.and.right", run: { [weak self] in self?.resetSidebarWidth() }),
+            .init(title: "Downloads", subtitle: "View & manage downloaded files", shortcut: "⌥⌘L", category: "Files", symbolName: "arrow.down.circle", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#downloads") }),
             .init(title: "Privacy & Shields", subtitle: "Filter lists, exceptions & adblock", shortcut: "", category: "Shield", symbolName: "shield.lefthalf.filled", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#shields") }),
             .init(title: "Profiles & Settings", subtitle: "Manage Profiles & memory saving (Spaces)", shortcut: "", category: "Settings", symbolName: "gearshape", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#profiles") }),
             .init(title: "Automation & Safety", subtitle: "Agents, CaMeL, MCP, AI & encrypted backup", shortcut: "", category: "Automation", symbolName: "slider.horizontal.3", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#automation") }),

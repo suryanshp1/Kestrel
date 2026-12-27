@@ -85,6 +85,10 @@ final class FindBarView: NSView, NSSearchFieldDelegate {
         return b
     }
 
+    func refreshTheme() {
+        updateColors()
+    }
+
     private func updateColors() {
         layer?.backgroundColor = KestrelTheme.surface.cgColor
         layer?.borderColor = KestrelTheme.hairline.cgColor

@@ -96,6 +96,38 @@ extension TabWebViewHost {
                 store?.setHibernationMinutes(mins)
                 sendFeedback(id: "omni-feedback", message: "Auto-hibernation set to \(mins) minutes.", kind: "ok")
             }
+        case "setTheme":
+            let accentHex = body["accentHex"] as? String
+            let appearance = (body["appearance"] as? String).flatMap(ThemeAppearance.init(rawValue:))
+            store?.setTheme(accentHex: accentHex, appearance: appearance)
+            if let accentHex, KestrelTheme.normalizeHex(accentHex) != nil {
+                sendFeedback(id: "theme-feedback", message: "Theme color updated to \(KestrelTheme.currentAccentHex).", kind: "ok")
+            } else if let appearance {
+                sendFeedback(id: "theme-feedback", message: "Appearance set to \(appearance.displayName).", kind: "ok")
+            }
+        case "downloadAction":
+            guard let dm = store?.downloadManager, let action = body["action"] as? String else { return }
+            let uuid = (body["id"] as? String).flatMap(UUID.init(uuidString:))
+            switch action {
+            case "open": if let uuid { dm.openFile(id: uuid) }
+            case "reveal": if let uuid { dm.revealInFinder(id: uuid) }
+            case "cancel": if let uuid { dm.cancel(id: uuid) }
+            case "retry": if let uuid { actionHandler?.requestRetryDownload(id: uuid) }
+            case "remove": if let uuid { dm.remove(id: uuid) }
+            case "clearFinished": dm.clearFinished()
+            case "openFolder": dm.openDownloadsFolder()
+            case "resetFolder": dm.setDownloadDirectory(nil)
+            case "chooseFolder":
+                actionHandler?.requestChooseDownloadFolder { [weak self] url in
+                    if let url { dm.setDownloadDirectory(url) }
+                    self?.pushDownloadsToInternalPage()
+                }
+                return
+            case "setAskBefore":
+                if let enabled = body["enabled"] as? Bool { dm.askBeforeDownload = enabled }
+            default: break
+            }
+            pushDownloadsToInternalPage()
         case "killAllAgents":
             actionHandler?.triggerKillSwitch()
             hydrateInternalDashboard()

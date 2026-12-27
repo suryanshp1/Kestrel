@@ -68,7 +68,34 @@
     ],
     disabledShieldHosts: [],
     shieldBlockLog: [],
-    workerRuns: []
+    workerRuns: [],
+    downloads: {
+      items: [],
+      activeCount: 0,
+      hasFinished: false,
+      downloadDirectory: '~/Downloads',
+      askBeforeDownload: false,
+      isPrivate: false
+    },
+    theme: {
+      accentHex: '#1F4B43',
+      lightHex: '#1F4B43',
+      darkHex: '#68B0A1',
+      softLightHex: '#E6EFEC',
+      softDarkHex: '#1B2D29',
+      appearance: 'system',
+      presets: [
+        { id: 'forest', name: 'Forest', lightHex: '#1F4B43', darkHex: '#68B0A1' },
+        { id: 'slate', name: 'Slate', lightHex: '#2F4B6E', darkHex: '#7FA6D4' },
+        { id: 'cobalt', name: 'Cobalt', lightHex: '#2352A0', darkHex: '#6B9DF2' },
+        { id: 'teal', name: 'Teal', lightHex: '#15626B', darkHex: '#5BB8C2' },
+        { id: 'indigo', name: 'Indigo', lightHex: '#433899', darkHex: '#968EE8' },
+        { id: 'plum', name: 'Plum', lightHex: '#7A2E5C', darkHex: '#D482B3' },
+        { id: 'terracotta', name: 'Terracotta', lightHex: '#A13D2D', darkHex: '#E07D6D' },
+        { id: 'amber', name: 'Amber', lightHex: '#8F5B12', darkHex: '#E0AD5E' },
+        { id: 'graphite', name: 'Graphite', lightHex: '#363A40', darkHex: '#A3A8B2' }
+      ]
+    }
   };
 
   function postNative(type, payload) {
@@ -99,13 +126,14 @@
     if (v === 'spaces') return 'profiles';
     if (v === 'agents') return 'automation';
     if (v === 'settings') return 'profiles';
-    if (['home', 'shields', 'profiles', 'extensions', 'import', 'automation'].includes(v)) return v;
+    if (['home', 'shields', 'downloads', 'profiles', 'extensions', 'import', 'automation'].includes(v)) return v;
     return 'home';
   }
 
   const VIEW_TITLES = {
     home: 'New Tab',
     shields: 'Shields',
+    downloads: 'Downloads',
     profiles: 'Profiles',
     extensions: 'Extensions',
     import: 'Import',
@@ -114,7 +142,8 @@
 
   const VIEW_SCOPES = {
     shields: 'Blocks ads and trackers privately on this Mac.',
-    profiles: 'Each profile keeps its own cookies, history, and sign-ins.',
+    downloads: 'Track active downloads, open saved files, or choose your save folder.',
+    profiles: 'Customize appearance and keep logins, cookies, and history separate.',
     extensions: 'Manage browser extensions compatible with macOS WebKit.',
     import: 'Read bookmarks directly from other browsers on this Mac.',
     automation: 'Optional AI tools and safety permissions. Nothing runs without you.'
@@ -140,12 +169,53 @@
     if (Array.isArray(incoming.disabledShieldHosts)) state.disabledShieldHosts = incoming.disabledShieldHosts;
     if (Array.isArray(incoming.shieldBlockLog)) state.shieldBlockLog = incoming.shieldBlockLog;
     if (Array.isArray(incoming.workerRuns)) state.workerRuns = incoming.workerRuns;
+    if (incoming.theme && typeof incoming.theme === 'object') {
+      state.theme = { ...state.theme, ...incoming.theme };
+      applyThemeCSS(state.theme);
+    }
+    if (incoming.downloads && typeof incoming.downloads === 'object') {
+      state.downloads = { ...state.downloads, ...incoming.downloads };
+    }
     if (typeof incoming.hibernationMinutes === 'number') {
       const hm = document.getElementById('hib-minutes');
       if (hm) hm.value = String(incoming.hibernationMinutes);
     }
     renderAll();
   };
+
+  window.__kestrelApplyTheme = (incomingTheme) => {
+    if (!incomingTheme || typeof incomingTheme !== 'object') return;
+    state.theme = { ...state.theme, ...incomingTheme };
+    applyThemeCSS(state.theme);
+    renderTheme();
+  };
+
+  window.__kestrelUpdateDownloads = (incomingDownloads) => {
+    if (!incomingDownloads || typeof incomingDownloads !== 'object') return;
+    state.downloads = { ...state.downloads, ...incomingDownloads };
+    renderDownloads();
+  };
+
+  function isEffectiveDarkMode(appearance) {
+    if (appearance === 'dark') return true;
+    if (appearance === 'light') return false;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  function applyThemeCSS(theme) {
+    const root = document.documentElement;
+    const appearance = theme.appearance || 'system';
+    root.setAttribute('data-appearance', appearance);
+    const dark = isEffectiveDarkMode(appearance);
+    const accent = dark ? (theme.darkHex || theme.accentHex) : (theme.lightHex || theme.accentHex);
+    const soft = dark ? (theme.softDarkHex || '#1b2d29') : (theme.softLightHex || '#e6efec');
+    if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) {
+      root.style.setProperty('--accent', accent);
+    }
+    if (soft && /^#[0-9a-fA-F]{6}$/.test(soft)) {
+      root.style.setProperty('--accent-soft', soft);
+    }
+  }
 
   window.__kestrelFeedback = (targetId, message, kind) => {
     const el = document.getElementById(targetId);
@@ -277,7 +347,7 @@
     if (linksNav) {
       linksNav.querySelectorAll('[data-goto]').forEach((btn) => {
         const target = btn.dataset.goto;
-        btn.hidden = isPriv && target !== 'shields';
+        btn.hidden = isPriv && target !== 'shields' && target !== 'downloads';
       });
     }
 
@@ -632,9 +702,155 @@
     }
   }
 
+  function renderTheme() {
+    const t = state.theme || {};
+    const selected = String(t.accentHex || '#1F4B43').toUpperCase();
+    const appearance = t.appearance || 'system';
+    const dark = isEffectiveDarkMode(appearance);
+
+    document.querySelectorAll('.k-seg-btn[data-appearance]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.appearance === appearance));
+    });
+
+    const colorInput = document.getElementById('theme-custom-color');
+    const hexLabel = document.getElementById('theme-hex-label');
+    if (colorInput && /^#[0-9A-F]{6}$/.test(selected)) colorInput.value = selected.toLowerCase();
+    if (hexLabel) hexLabel.textContent = selected;
+
+    const swatches = document.getElementById('theme-swatches');
+    if (!swatches) return;
+    swatches.innerHTML = '';
+    const presets = Array.isArray(t.presets) ? t.presets : [];
+    for (const p of presets) {
+      const isSelected = String(p.lightHex).toUpperCase() === selected;
+      const swatchColor = dark ? p.darkHex : p.lightHex;
+      const btn = el('button', {
+        type: 'button',
+        className: 'k-swatch',
+        role: 'radio',
+        'aria-checked': String(isSelected),
+        'aria-label': p.name,
+        title: p.name + ' (' + p.lightHex + ')'
+      });
+      btn.style.setProperty('--swatch-color', swatchColor);
+      btn.addEventListener('click', () => {
+        state.theme = {
+          ...state.theme,
+          accentHex: p.lightHex,
+          lightHex: p.lightHex,
+          darkHex: p.darkHex
+        };
+        applyThemeCSS(state.theme);
+        renderTheme();
+        if (hasNativeBridge) {
+          postNative('setTheme', { accentHex: p.lightHex });
+        } else {
+          window.__kestrelFeedback('theme-feedback', 'Preview: theme color set to ' + p.name + '.', 'ok');
+        }
+      });
+      swatches.appendChild(btn);
+    }
+  }
+
+  function renderDownloads() {
+    const dl = state.downloads || { items: [], activeCount: 0, downloadDirectory: '~/Downloads', askBeforeDownload: false };
+    const activeEl = document.getElementById('dl-fact-active');
+    const totalEl = document.getElementById('dl-fact-total');
+    const dirEl = document.getElementById('dl-fact-dir');
+    const askEl = document.getElementById('dl-ask-before');
+    const clearBtn = document.getElementById('btn-dl-clear');
+    const list = document.getElementById('downloads-list');
+
+    const items = Array.isArray(dl.items) ? dl.items : [];
+    if (activeEl) activeEl.textContent = String(dl.activeCount || 0);
+    if (totalEl) totalEl.textContent = String(items.length);
+    if (dirEl) {
+      const rawDir = String(dl.downloadDirectory || '~/Downloads');
+      dirEl.textContent = rawDir.replace(/^\/Users\/[^/]+/, '~');
+      dirEl.title = rawDir;
+    }
+    if (askEl) askEl.checked = Boolean(dl.askBeforeDownload);
+    if (clearBtn) clearBtn.disabled = !items.some((i) => i.status !== 'in_progress');
+    if (!list) return;
+
+    const query = (document.getElementById('dl-search')?.value || '').trim().toLowerCase();
+    const filtered = query
+      ? items.filter((i) =>
+          String(i.filename || '').toLowerCase().includes(query) ||
+          String(i.sourceURL || '').toLowerCase().includes(query))
+      : items;
+
+    list.innerHTML = '';
+    if (!filtered.length) {
+      list.appendChild(el('div', {
+        className: 'k-empty',
+        textContent: query ? 'No downloads match "' + query + '".' : 'No downloads yet. Files you download will appear here.'
+      }));
+      return;
+    }
+
+    for (const item of filtered) {
+      const isProgress = item.status === 'in_progress';
+      const isDone = item.status === 'completed';
+      const isFailed = item.status === 'failed';
+      const stateClass = isDone ? (item.fileExists ? 'k-state-ok' : 'k-state-muted')
+        : isFailed ? 'k-state-block'
+        : isProgress ? 'k-state-warn'
+        : 'k-state-muted';
+
+      const subText = isProgress
+        ? (item.formattedSize || '0 B') + ' · ' + (item.sourceURL || '')
+        : isFailed
+          ? (item.errorMessage || 'Download failed')
+          : isDone
+            ? (item.fileExists ? (item.formattedSize || '') : 'Moved or deleted')
+            : 'Cancelled';
+
+      const titleCol = el('div', { className: 'k-row-title', textContent: item.filename || 'download', title: item.destinationPath || '' });
+      if (isProgress) {
+        const pct = typeof item.progress === 'number' ? Math.max(4, Math.min(100, Math.round(item.progress * 100))) : 35;
+        const bar = el('div', { className: 'k-dl-progress' }, [
+          el('div', { className: 'k-dl-progress-bar' })
+        ]);
+        bar.firstChild.style.width = pct + '%';
+        titleCol.appendChild(bar);
+      }
+
+      const actions = el('div', { className: 'k-dl-actions' });
+      const mkBtn = (label, action) => {
+        const b = el('button', { type: 'button', className: 'k-row-btn', textContent: label });
+        b.addEventListener('click', () => postNative('downloadAction', { action, id: item.id }));
+        return b;
+      };
+      if (isProgress) {
+        actions.appendChild(mkBtn('Cancel', 'cancel'));
+      } else if (isDone) {
+        if (item.fileExists) {
+          actions.appendChild(mkBtn('Open', 'open'));
+          actions.appendChild(mkBtn('Finder', 'reveal'));
+        }
+        actions.appendChild(mkBtn('Remove', 'remove'));
+      } else {
+        actions.appendChild(mkBtn('Retry', 'retry'));
+        actions.appendChild(mkBtn('Remove', 'remove'));
+      }
+
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          titleCol,
+          el('div', { className: 'k-row-sub', textContent: subText, title: item.sourceURL || '' }),
+          el('div', { className: 'k-state ' + stateClass, textContent: item.statusLabel || item.status }),
+          actions
+        ])
+      ]));
+    }
+  }
+
   function renderAll() {
     renderNTP();
     renderFacts();
+    renderTheme();
+    renderDownloads();
     renderSpaces();
     renderShieldLayers();
     renderShieldExceptions();
@@ -835,6 +1051,68 @@
   document.getElementById('hib-minutes')?.addEventListener('change', (ev) => {
     const mins = Math.max(1, Number(ev.target.value || 15));
     postNative('setHibernationMinutes', { minutes: mins });
+  });
+
+  // Theme controls
+  document.querySelectorAll('.k-seg-btn[data-appearance]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.appearance;
+      state.theme = { ...state.theme, appearance: mode };
+      applyThemeCSS(state.theme);
+      renderTheme();
+      if (hasNativeBridge) postNative('setTheme', { appearance: mode });
+      else window.__kestrelFeedback('theme-feedback', 'Preview: appearance set to ' + mode + '.', 'ok');
+    });
+  });
+
+  let customColorTimer = null;
+  document.getElementById('theme-custom-color')?.addEventListener('input', (ev) => {
+    const hex = String(ev.target.value || '').toUpperCase();
+    if (!/^#[0-9A-F]{6}$/.test(hex)) return;
+    state.theme = { ...state.theme, accentHex: hex, lightHex: hex, darkHex: hex };
+    applyThemeCSS(state.theme);
+    const hexLabel = document.getElementById('theme-hex-label');
+    if (hexLabel) hexLabel.textContent = hex;
+    clearTimeout(customColorTimer);
+    customColorTimer = setTimeout(() => {
+      if (hasNativeBridge) postNative('setTheme', { accentHex: hex });
+    }, 100);
+  });
+
+  document.getElementById('theme-custom-color')?.addEventListener('change', (ev) => {
+    const hex = String(ev.target.value || '').toUpperCase();
+    if (!/^#[0-9A-F]{6}$/.test(hex)) return;
+    clearTimeout(customColorTimer);
+    if (hasNativeBridge) postNative('setTheme', { accentHex: hex });
+    else window.__kestrelFeedback('theme-feedback', 'Preview: custom color set to ' + hex + '.', 'ok');
+  });
+
+  document.getElementById('btn-theme-reset')?.addEventListener('click', () => {
+    const def = { accentHex: '#1F4B43', lightHex: '#1F4B43', darkHex: '#68B0A1', softLightHex: '#E6EFEC', softDarkHex: '#1B2D29', appearance: 'system' };
+    state.theme = { ...state.theme, ...def };
+    applyThemeCSS(state.theme);
+    renderTheme();
+    if (hasNativeBridge) postNative('setTheme', { accentHex: '#1F4B43', appearance: 'system' });
+    else window.__kestrelFeedback('theme-feedback', 'Preview: theme reset to Kestrel Forest.', 'ok');
+  });
+
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if ((state.theme.appearance || 'system') === 'system') {
+        applyThemeCSS(state.theme);
+        renderTheme();
+      }
+    });
+  }
+
+  // Downloads controls
+  document.getElementById('dl-search')?.addEventListener('input', () => renderDownloads());
+  document.getElementById('btn-dl-open-folder')?.addEventListener('click', () => postNative('downloadAction', { action: 'openFolder' }));
+  document.getElementById('btn-dl-choose-folder')?.addEventListener('click', () => postNative('downloadAction', { action: 'chooseFolder' }));
+  document.getElementById('btn-dl-reset-folder')?.addEventListener('click', () => postNative('downloadAction', { action: 'resetFolder' }));
+  document.getElementById('btn-dl-clear')?.addEventListener('click', () => postNative('downloadAction', { action: 'clearFinished' }));
+  document.getElementById('dl-ask-before')?.addEventListener('change', (ev) => {
+    postNative('downloadAction', { action: 'setAskBefore', enabled: Boolean(ev.target.checked) });
   });
 
   document.getElementById('btn-update-filters')?.addEventListener('click', () => {

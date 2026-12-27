@@ -44,8 +44,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let backBtn = HoverPillButton()
     private let fwdBtn = HoverPillButton()
     private let reloadBtn = HoverPillButton()
+    private let downloadsBtn = HoverPillButton()
     private let moreBtn = HoverPillButton()
     private let drawerBtn = NSButton()
+    private var downloadsPopover: DownloadsPopoverController?
+    private var themeObserver: NSObjectProtocol?
     private var isActivePageLoading = false
     var devToolsView: DevToolsView?
     var devToolsHeightConstraint: NSLayoutConstraint?
@@ -102,6 +105,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     func windowWillClose(_ notification: Notification) {
+        if let themeObserver {
+            NotificationCenter.default.removeObserver(themeObserver)
+            self.themeObserver = nil
+        }
         if store.isPrivate {
             for host in hosts.values { host.teardown() }
             hosts.removeAll()
@@ -193,6 +200,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         drawerBtn.action = #selector(toggleAgentDrawer)
         drawerBtn.isHidden = true
 
+        downloadsBtn.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Downloads")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
+        downloadsBtn.contentTintColor = KestrelTheme.inkMuted
+        downloadsBtn.toolTip = "Downloads (⌥⌘L)"
+        downloadsBtn.target = self
+        downloadsBtn.action = #selector(toggleDownloadsPopover)
+        downloadsBtn.translatesAutoresizingMaskIntoConstraints = false
+        downloadsBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        downloadsBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+
         moreBtn.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "More options")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
         moreBtn.contentTintColor = KestrelTheme.inkMuted
@@ -207,7 +224,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         leftStack.spacing = 4
         leftStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let rightStack = NSStackView(views: [drawerBtn, moreBtn])
+        let rightStack = NSStackView(views: [drawerBtn, downloadsBtn, moreBtn])
         rightStack.spacing = 6
         rightStack.alignment = .centerY
         rightStack.translatesAutoresizingMaskIntoConstraints = false
@@ -405,6 +422,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         agentDrawer.onKillAll = { [weak self] in self?.triggerKillSwitch() }
         agentDrawer.onExportAudit = { [weak self] in self?.exportAuditLog() }
         agentDrawer.onVerifyAudit = { [weak self] in self?.verifyAuditChain() }
+
+        store.downloadManager.presentSavePanel = { [weak self] suggestedName, defaultDir, completion in
+            guard let window = self?.window else {
+                completion(DownloadManager.uniqueDestinationURL(directory: defaultDir, suggestedFilename: suggestedName))
+                return
+            }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = suggestedName
+            panel.directoryURL = defaultDir
+            panel.beginSheetModal(for: window) { resp in
+                Task { @MainActor in
+                    completion(resp == .OK ? panel.url : nil)
+                }
+            }
+        }
+
+        themeObserver = NotificationCenter.default.addObserver(
+            forName: KestrelTheme.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.applyThemeUpdate() }
+        }
     }
 
     private func handleStoreDirty(_ flags: StoreDirtyFlags) {
@@ -421,6 +461,75 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if isDevToolsOpen && flags.contains(.logs), let tab = store.activeTab {
             let scopedLogs = store.consoleLog.filter { $0.tabID == nil || $0.tabID == tab.id }
             devToolsView?.updateConsoleLogs(scopedLogs)
+        }
+        if flags.contains(.downloads) {
+            updateDownloadsIndicator()
+            downloadsPopover?.reload()
+            for host in hosts.values { host.pushDownloadsToInternalPage() }
+        }
+        if flags.contains(.theme) {
+            applyThemeUpdate()
+        }
+    }
+
+    private func updateDownloadsIndicator() {
+        let active = store.downloadManager.activeCount
+        let symbol = active > 0 ? "arrow.down.circle.fill" : "arrow.down.circle"
+        downloadsBtn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Downloads")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
+        downloadsBtn.contentTintColor = active > 0 ? KestrelTheme.accent : KestrelTheme.inkMuted
+        downloadsBtn.toolTip = active > 0 ? "Downloads (\(active) active) (⌥⌘L)" : "Downloads (⌥⌘L)"
+    }
+
+    func applyThemeUpdate() {
+        refreshAppearance()
+        sidebar.reload()
+        sidebarResizeHandle.refreshTheme()
+        findBar.refreshTheme()
+        omnibox.setURL(store.activeTab?.urlString ?? "kestrel://start", isInternal: store.activeTab?.urlString.hasPrefix("kestrel://") ?? true)
+        updateToolbarBadges()
+        updateDownloadsIndicator()
+        downloadsPopover?.refreshTheme()
+        lastRenderedTabIDs = []
+        renderActiveWebViews()
+        for host in hosts.values {
+            host.applyThemeToInternalPage()
+        }
+    }
+
+    @objc func toggleDownloadsPopover() {
+        if downloadsPopover == nil {
+            let pop = DownloadsPopoverController(store: store)
+            pop.onRetry = { [weak self] id in self?.requestRetryDownload(id: id) }
+            pop.onShowAll = { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#downloads") }
+            downloadsPopover = pop
+        }
+        downloadsPopover?.show(relativeTo: downloadsBtn)
+    }
+
+    func requestChooseDownloadFolder(completion: @escaping @MainActor (URL?) -> Void) {
+        guard let window else {
+            completion(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.directoryURL = store.downloadManager.downloadDirectory
+        panel.beginSheetModal(for: window) { resp in
+            Task { @MainActor in
+                completion(resp == .OK ? panel.url : nil)
+            }
+        }
+    }
+
+    func requestRetryDownload(id: UUID) {
+        store.downloadManager.retry(id: id, webView: activeWebView()) { [weak self] url in
+            guard let self, let tab = self.store.activeTab else { return }
+            self.host(for: tab).load(urlString: url)
         }
     }
 
@@ -744,6 +853,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             menu.addItem(NSMenuItem(title: "View Page Source", action: #selector(menuViewPageSource), keyEquivalent: ""))
         }
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Downloads", action: #selector(menuOpenDownloads), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Privacy & Shields", action: #selector(menuOpenShields), keyEquivalent: ""))
         if !store.isPrivate {
             menu.addItem(NSMenuItem(title: "Import Bookmarks…", action: #selector(menuOpenImport), keyEquivalent: ""))
@@ -756,6 +866,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     @objc private func menuNewTab() { store.openTab(urlString: "kestrel://start"); focusAddressBar() }
     @objc private func menuNewPrivateWindow() { onNewPrivateWindow?() }
+    @objc private func menuOpenDownloads() { openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func menuOpenShields() { openOrFocusDashboard(url: "kestrel://start#shields") }
     @objc private func menuOpenImport() { openOrFocusDashboard(url: "kestrel://start#import") }
     @objc private func menuOpenSettings() { openOrFocusDashboard(url: "kestrel://start#profiles") }

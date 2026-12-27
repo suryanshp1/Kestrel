@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let t0 = DispatchTime.now()
         NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = KestrelTheme.currentAppearance.nsAppearance
 
         store = BrowserStore()
         agentEngine = AgentEngine(store: store)
@@ -211,6 +212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         winMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
         winMenu.addItem(NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""))
         winMenu.addItem(NSMenuItem.separator())
+        let downloadsItem = NSMenuItem(title: "Downloads", action: #selector(openDownloads), keyEquivalent: "l")
+        downloadsItem.keyEquivalentModifierMask = [.command, .option]
+        winMenu.addItem(downloadsItem)
+        winMenu.addItem(NSMenuItem.separator())
         winMenu.addItem(NSMenuItem(title: "Show Kestrel", action: #selector(showMain), keyEquivalent: ""))
         winMenu.addItem(NSMenuItem(title: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: ""))
         winItem.submenu = winMenu
@@ -291,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         targetWindow.toggleAgentDrawer()
     }
     @objc private func openWebMCP() { mainWindow.openOrFocusDashboard(url: "kestrel://webmcp-demo") }
+    @objc private func openDownloads() { targetWindow.openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func showGuidedTour() {
         mainWindow.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)

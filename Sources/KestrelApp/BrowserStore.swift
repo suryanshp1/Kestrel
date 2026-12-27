@@ -42,6 +42,9 @@ final class BrowserStore {
     var importedBookmarks: [ImportBookmarkDTO] = []
     var hibernationMinutes: Int
     var hasCompletedOnboarding: Bool
+    var themeAccentHex: String
+    var themeAppearance: ThemeAppearance
+    let downloadManager: DownloadManager
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -92,6 +95,8 @@ final class BrowserStore {
         let disabledShieldHosts: [String]
         let hibernationMinutes: Int
         let hasCompletedOnboarding: Bool?
+        let themeAccentHex: String?
+        let themeAppearance: String?
     }
     private static var stateURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -110,6 +115,9 @@ final class BrowserStore {
         self.mdm = mdmPolicy
         self.hibernationMinutes = mdmPolicy.hibernationMinutes
         self.hasCompletedOnboarding = isPrivate
+        self.themeAccentHex = KestrelTheme.currentAccentHex
+        self.themeAppearance = KestrelTheme.currentAppearance
+        self.downloadManager = DownloadManager(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -123,6 +131,7 @@ final class BrowserStore {
             )
             self.spaces = [privateSpace]
             self.activeSpaceID = privateID
+            self.downloadManager.store = self
             self.compiledRuleLists = sharedRuleLists
             if let sharedShieldStats {
                 self.latestShieldStats = sharedShieldStats
@@ -148,6 +157,7 @@ final class BrowserStore {
 
         self.spaces = [personal, work, sandbox]
         self.activeSpaceID = personalID
+        self.downloadManager.store = self
 
         if let saved = Self.loadState() {
             if !saved.spaces.isEmpty {
@@ -161,6 +171,14 @@ final class BrowserStore {
             self.disabledShieldHosts = Set(saved.disabledShieldHosts)
             self.hibernationMinutes = max(1, saved.hibernationMinutes)
             self.hasCompletedOnboarding = saved.hasCompletedOnboarding ?? false
+            if let savedHex = saved.themeAccentHex, KestrelTheme.normalizeHex(savedHex) != nil {
+                self.themeAccentHex = savedHex
+                KestrelTheme.apply(accentHex: savedHex, persist: true, postNotification: false)
+            }
+            if let savedAppRaw = saved.themeAppearance, let savedApp = ThemeAppearance(rawValue: savedAppRaw) {
+                self.themeAppearance = savedApp
+                KestrelTheme.apply(appearance: savedApp, persist: true, postNotification: false)
+            }
             self.tabs = saved.tabs.map { pt in
                 BrowserTabModel(
                     id: pt.id, spaceID: pt.spaceID, title: pt.title, urlString: pt.urlString,
@@ -201,6 +219,7 @@ final class BrowserStore {
     func shutdown() {
         hibernationTimer?.invalidate()
         hibernationTimer = nil
+        downloadManager.shutdown()
         if isPrivate {
             clearEphemeralData()
             return
@@ -278,7 +297,9 @@ final class BrowserStore {
             activeTabID: validActiveID,
             disabledShieldHosts: Array(disabledShieldHosts),
             hibernationMinutes: hibernationMinutes,
-            hasCompletedOnboarding: hasCompletedOnboarding
+            hasCompletedOnboarding: hasCompletedOnboarding,
+            themeAccentHex: themeAccentHex,
+            themeAppearance: themeAppearance.rawValue
         )
         let targetURL = Self.stateURL
         let encodedData = try? Self.stateEncoder.encode(persisted)
@@ -303,6 +324,18 @@ final class BrowserStore {
     func setHibernationMinutes(_ minutes: Int) {
         hibernationMinutes = max(1, min(240, minutes))
         scheduleSave()
+    }
+
+    func setTheme(accentHex: String? = nil, appearance: ThemeAppearance? = nil) {
+        if let accentHex, let norm = KestrelTheme.normalizeHex(accentHex) {
+            themeAccentHex = norm
+        }
+        if let appearance {
+            themeAppearance = appearance
+        }
+        KestrelTheme.apply(accentHex: accentHex, appearance: appearance, persist: !isPrivate)
+        scheduleSave()
+        markDirty(.theme)
     }
 
     func togglePin(tabID: UUID) {
@@ -944,6 +977,7 @@ final class BrowserStore {
         let hash = urlString.split(separator: "#", maxSplits: 1).dropFirst().first.map(String.init)?.lowercased() ?? ""
         switch hash {
         case "shields": return "Shields"
+        case "downloads": return "Downloads"
         case "profiles", "spaces", "settings": return "Profiles"
         case "extensions": return "Extensions"
         case "import": return "Import"

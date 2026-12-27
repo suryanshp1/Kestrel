@@ -50,6 +50,7 @@
       <span class="ntp-privacy" id="ntp-privacy-summary">Ad &amp; tracker blocking is on · Private on this Mac</span>
       <nav class="ntp-links" aria-label="Quick settings">
         <button type="button" class="ntp-link" data-goto="shields">Shields</button>
+        <button type="button" class="ntp-link" data-goto="downloads">Downloads</button>
         <button type="button" class="ntp-link" data-goto="profiles">Profiles</button>
         <button type="button" class="ntp-link" data-goto="import">Import bookmarks</button>
       </nav>
@@ -77,6 +78,7 @@
     <div class="work">
       <nav class="k-nav" role="tablist" aria-label="Settings sections">
         <button type="button" class="k-tab" role="tab" id="tab-shields" aria-controls="panel-shields" aria-selected="true" data-view="shields">Shields</button>
+        <button type="button" class="k-tab" role="tab" id="tab-downloads" aria-controls="panel-downloads" aria-selected="false" data-view="downloads">Downloads</button>
         <button type="button" class="k-tab" role="tab" id="tab-profiles" aria-controls="panel-profiles" aria-selected="false" data-view="profiles">Profiles</button>
         <button type="button" class="k-tab" role="tab" id="tab-extensions" aria-controls="panel-extensions" aria-selected="false" data-view="extensions">Extensions</button>
         <button type="button" class="k-tab" role="tab" id="tab-import" aria-controls="panel-import" aria-selected="false" data-view="import">Import</button>
@@ -158,9 +160,71 @@
         </details>
       </section>
 
+      <!-- PANEL 1B: Downloads -->
+      <section class="k-panel" id="panel-downloads" role="tabpanel" aria-labelledby="tab-downloads" hidden>
+        <div class="k-facts" aria-label="Downloads summary">
+          <div class="k-fact">
+            <span class="k-fact-label">Active</span>
+            <span class="k-fact-val" id="dl-fact-active">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Total</span>
+            <span class="k-fact-val" id="dl-fact-total">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Save location</span>
+            <span class="k-fact-val k-mono k-fact-path" id="dl-fact-dir">~/Downloads</span>
+          </div>
+        </div>
+
+        <div class="k-form-row">
+          <input id="dl-search" class="k-input k-input-grow" type="search" placeholder="Search downloads…" aria-label="Search downloads">
+          <button type="button" class="k-btn" id="btn-dl-open-folder">Open folder</button>
+          <button type="button" class="k-btn" id="btn-dl-choose-folder">Change folder…</button>
+          <button type="button" class="k-btn" id="btn-dl-clear">Clear finished</button>
+        </div>
+
+        <div class="k-form-row">
+          <label class="k-check-label">
+            <input type="checkbox" id="dl-ask-before">
+            <span>Ask where to save each file before downloading</span>
+          </label>
+          <button type="button" class="k-link-btn" id="btn-dl-reset-folder">Reset to ~/Downloads</button>
+        </div>
+
+        <div class="k-list" id="downloads-list" aria-label="Downloaded files"></div>
+      </section>
+
       <!-- PANEL 2: Profiles (Spaces & Identities) -->
       <section class="k-panel" id="panel-profiles" role="tabpanel" aria-labelledby="tab-profiles" hidden>
         <div id="omni-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-section-head">
+          <h2>Theme</h2>
+          <p class="k-note">Pick an accent color and appearance mode. Updates Kestrel instantly across windows.</p>
+        </div>
+        <div class="k-theme-card">
+          <div class="k-theme-row">
+            <span class="k-theme-label">Appearance</span>
+            <div class="k-seg" role="group" aria-label="Appearance mode">
+              <button type="button" class="k-seg-btn" data-appearance="system" aria-pressed="true">System</button>
+              <button type="button" class="k-seg-btn" data-appearance="light" aria-pressed="false">Light</button>
+              <button type="button" class="k-seg-btn" data-appearance="dark" aria-pressed="false">Dark</button>
+            </div>
+          </div>
+          <div class="k-theme-row">
+            <span class="k-theme-label">Accent color</span>
+            <div class="k-swatch-wrap">
+              <div class="k-swatches" id="theme-swatches" role="radiogroup" aria-label="Theme color presets"></div>
+              <label class="k-color-custom" title="Choose a custom color">
+                <input type="color" id="theme-custom-color" value="#1f4b43" aria-label="Custom theme color">
+                <span class="k-mono" id="theme-hex-label">#1F4B43</span>
+              </label>
+              <button type="button" class="k-btn" id="btn-theme-reset">Reset</button>
+            </div>
+          </div>
+        </div>
+        <div id="theme-feedback" class="k-feedback" hidden role="status"></div>
 
         <div class="k-section-head">
           <h2>Profiles</h2>
