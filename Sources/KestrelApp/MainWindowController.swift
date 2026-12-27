@@ -39,6 +39,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private var isDrawerOpen = false
 
     private let omnibox = OmniboxView()
+    private let suggestionsController = OmniboxSuggestionsController()
     private let findBar = FindBarView()
     let webContainer = NSView()
     private let backBtn = HoverPillButton()
@@ -106,6 +107,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     func windowWillClose(_ notification: Notification) {
+        suggestionsController.dismiss()
         if let themeObserver {
             NotificationCenter.default.removeObserver(themeObserver)
             self.themeObserver = nil
@@ -211,13 +213,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         configureIconButton(reloadBtn, symbol: "arrow.clockwise", tip: "Reload (⌘R)", action: #selector(reloadOrStop))
 
         omnibox.translatesAutoresizingMaskIntoConstraints = false
+        suggestionsController.faviconProvider = { [weak self] host in
+            self?.store.faviconService.cachedIcon(forHost: host)
+        }
+        suggestionsController.onAccept = { [weak self] suggestion in
+            self?.acceptOmniboxSuggestion(suggestion)
+        }
+        omnibox.onQueryChanged = { [weak self] query in
+            self?.updateOmniboxSuggestions(query: query)
+        }
+        omnibox.onMoveSelection = { [weak self] delta in
+            self?.suggestionsController.moveSelection(delta)
+        }
+        omnibox.onAcceptSelection = { [weak self] in
+            guard let self, let picked = self.suggestionsController.acceptSelection() else { return false }
+            self.acceptOmniboxSuggestion(picked)
+            return true
+        }
+        omnibox.onEndEditing = { [weak self] in
+            self?.suggestionsController.dismiss()
+        }
         omnibox.onSubmit = { [weak self] val in
             guard let self, let tab = self.store.activeTab else { return }
+            self.suggestionsController.dismiss()
             self.host(for: tab).load(urlString: val)
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
         omnibox.onCancel = { [weak self] in
             guard let self, let tab = self.store.activeTab else { return }
+            self.suggestionsController.dismiss()
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
         omnibox.onBookmarkClicked = { [weak self] anchor in self?.toggleBookmarkPopover(relativeTo: anchor) }
@@ -497,6 +521,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
                 updateBookmarkIndicator()
                 for host in hosts.values { host.pushBookmarksToInternalPage() }
             }
+            if flags.contains(.history) {
+                for host in hosts.values { host.pushHistoryToInternalPage() }
+            }
             return
         }
         if flags.contains(.shield) || flags.contains(.agents) {
@@ -517,6 +544,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if flags.contains(.bookmarks) {
             updateBookmarkIndicator()
             for host in hosts.values { host.pushBookmarksToInternalPage() }
+        }
+        if flags.contains(.history) {
+            for host in hosts.values { host.pushHistoryToInternalPage() }
         }
         if flags.contains(.data) {
             for host in hosts.values { host.pushStorageUsageToInternalPage() }
@@ -540,6 +570,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebar.reload()
         sidebarResizeHandle.refreshTheme()
         findBar.refreshTheme()
+        suggestionsController.refreshTheme()
         omnibox.setURL(store.activeTab?.urlString ?? "kestrel://start", isInternal: store.activeTab?.urlString.hasPrefix("kestrel://") ?? true)
         updateToolbarBadges()
         updateDownloadsIndicator()
@@ -958,6 +989,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             menu.addItem(bmItem)
         }
         menu.addItem(NSMenuItem(title: "Bookmarks", action: #selector(menuOpenBookmarks), keyEquivalent: ""))
+        if !store.isPrivate {
+            menu.addItem(NSMenuItem(title: "History", action: #selector(menuOpenHistory), keyEquivalent: ""))
+        }
         menu.addItem(NSMenuItem(title: "Downloads", action: #selector(menuOpenDownloads), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Privacy & Shields", action: #selector(menuOpenShields), keyEquivalent: ""))
         if !store.isPrivate {
@@ -973,6 +1007,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     @objc private func menuNewPrivateWindow() { onNewPrivateWindow?() }
     @objc private func menuToggleBookmark() { toggleBookmarkOnActiveTab() }
     @objc private func menuOpenBookmarks() { openOrFocusDashboard(url: "kestrel://start#bookmarks") }
+    @objc private func menuOpenHistory() { openOrFocusDashboard(url: "kestrel://start#history") }
     @objc private func menuOpenDownloads() { openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func menuOpenShields() { openOrFocusDashboard(url: "kestrel://start#shields") }
     @objc private func menuOpenImport() { openOrFocusDashboard(url: "kestrel://start#import") }
@@ -983,7 +1018,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     @objc private func cycleSplitView() { store.cycleSplitLayout() }
 
+    func windowDidResignKey(_ notification: Notification) {
+        suggestionsController.dismiss()
+    }
+
     func windowDidResize(_ notification: Notification) {
+        suggestionsController.dismiss()
         guard !fullscreenState.isElementFullscreenActive else { return }
         guard isSidebarOpen, let winW = window?.contentView?.bounds.width else { return }
         let reserved: CGFloat = isDrawerOpen ? drawerWidthConstraint.constant : 0
@@ -1095,6 +1135,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     func focusAddressBar() {
         omnibox.focusAndSelectAll()
+    }
+
+    private func updateOmniboxSuggestions(query: String) {
+        let ranked = OmniboxSuggestionRanker.build(
+            query: query,
+            tabs: store.tabs,
+            activeTabID: store.activeTabID,
+            bookmarks: store.bookmarksStore.items,
+            history: store.isPrivate ? [] : store.historyStore.items,
+            maxTotal: 8
+        )
+        suggestionsController.update(suggestions: ranked, anchorView: omnibox)
+    }
+
+    private func acceptOmniboxSuggestion(_ suggestion: OmniboxSuggestion) {
+        suggestionsController.dismiss()
+        if let tabID = suggestion.targetTabID,
+           let targetTab = store.tabs.first(where: { $0.id == tabID }) {
+            if store.activeSpaceID != targetTab.spaceID {
+                store.switchSpace(id: targetTab.spaceID)
+            }
+            store.activeTabID = targetTab.id
+            refreshAll()
+            window?.makeFirstResponder(host(for: targetTab).webView)
+            return
+        }
+        guard let tab = store.activeTab else { return }
+        host(for: tab).load(urlString: suggestion.url)
+        window?.makeFirstResponder(host(for: tab).webView)
     }
 
     func closeActiveTab() {

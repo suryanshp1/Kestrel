@@ -207,6 +207,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bookmarksItem.submenu = bookmarksMenu
         mainMenu.addItem(bookmarksItem)
 
+        // History Menu
+        let historyItem = NSMenuItem()
+        let historyMenu = NSMenu(title: "History")
+        let showHistoryItem = NSMenuItem(title: "Show History", action: #selector(openHistory), keyEquivalent: "y")
+        historyMenu.addItem(showHistoryItem)
+        historyMenu.addItem(NSMenuItem.separator())
+        historyMenu.addItem(NSMenuItem(title: "Clear Browsing Data…", action: #selector(openDataPrivacy), keyEquivalent: ""))
+        historyItem.submenu = historyMenu
+        mainMenu.addItem(historyItem)
+
         // Agents Menu
         let agentItem = NSMenuItem()
         let agentMenu = NSMenu(title: "Agents")
@@ -312,6 +322,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openWebMCP() { mainWindow.openOrFocusDashboard(url: "kestrel://webmcp-demo") }
     @objc private func toggleBookmark() { targetWindow.toggleBookmarkOnActiveTab() }
     @objc private func openBookmarks() { targetWindow.openOrFocusDashboard(url: "kestrel://start#bookmarks") }
+    @objc private func openHistory() {
+        guard !targetWindow.store.isPrivate else { return }
+        targetWindow.openOrFocusDashboard(url: "kestrel://start#history")
+    }
+    @objc private func openDataPrivacy() { targetWindow.openOrFocusDashboard(url: "kestrel://start#data") }
     @objc private func exportBookmarksHTML() { targetWindow.exportBookmarksHTML() }
     @objc private func openDownloads() { targetWindow.openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func showGuidedTour() {

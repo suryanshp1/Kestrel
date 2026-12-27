@@ -29,6 +29,7 @@ struct DataRetentionPolicy: Codable, Equatable, Sendable {
     var auditMaxBytes: UInt64 = 10 * 1024 * 1024
     var idleSiteDataDays: Int = 0            // 0 = Off by default (never unexpectedly log users out)
     var clearLogsOnQuit: Bool = false
+    var historyRetentionDays: Int = 90       // 0 = Off; bounds persisted history age
 
     func clamped(mdmMaxCacheDays: Int? = nil) -> DataRetentionPolicy {
         var copy = self
@@ -44,6 +45,7 @@ struct DataRetentionPolicy: Codable, Equatable, Sendable {
         copy.auditRetentionDays = max(0, min(365, copy.auditRetentionDays))
         copy.auditMaxBytes = max(1_048_576, min(100 * 1024 * 1024, copy.auditMaxBytes))
         copy.idleSiteDataDays = max(0, min(365, copy.idleSiteDataDays))
+        copy.historyRetentionDays = max(0, min(365, copy.historyRetentionDays))
         return copy
     }
 
@@ -56,7 +58,23 @@ struct DataRetentionPolicy: Codable, Equatable, Sendable {
             "auditMaxBytes": auditMaxBytes,
             "idleSiteDataDays": idleSiteDataDays,
             "clearLogsOnQuit": clearLogsOnQuit,
+            "historyRetentionDays": historyRetentionDays,
         ]
+    }
+}
+
+extension DataRetentionPolicy {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = DataRetentionPolicy()
+        self.autoCleanEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCleanEnabled) ?? def.autoCleanEnabled
+        self.cacheRetentionDays = try c.decodeIfPresent(Int.self, forKey: .cacheRetentionDays) ?? def.cacheRetentionDays
+        self.downloadHistoryDays = try c.decodeIfPresent(Int.self, forKey: .downloadHistoryDays) ?? def.downloadHistoryDays
+        self.auditRetentionDays = try c.decodeIfPresent(Int.self, forKey: .auditRetentionDays) ?? def.auditRetentionDays
+        self.auditMaxBytes = try c.decodeIfPresent(UInt64.self, forKey: .auditMaxBytes) ?? def.auditMaxBytes
+        self.idleSiteDataDays = try c.decodeIfPresent(Int.self, forKey: .idleSiteDataDays) ?? def.idleSiteDataDays
+        self.clearLogsOnQuit = try c.decodeIfPresent(Bool.self, forKey: .clearLogsOnQuit) ?? def.clearLogsOnQuit
+        self.historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? def.historyRetentionDays
     }
 }
 
@@ -94,12 +112,30 @@ struct ClearDataRequest: Codable, Sendable {
     var siteDataAndCookies: Bool = false
     var auditLog: Bool = false
     var downloadedFilters: Bool = false
+    var history: Bool = false
+}
+
+extension ClearDataRequest {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = ClearDataRequest()
+        self.range = try c.decodeIfPresent(ClearTimeRange.self, forKey: .range) ?? def.range
+        self.allProfiles = try c.decodeIfPresent(Bool.self, forKey: .allProfiles) ?? def.allProfiles
+        self.caches = try c.decodeIfPresent(Bool.self, forKey: .caches) ?? def.caches
+        self.runtimeLogsAndClosedTabs = try c.decodeIfPresent(Bool.self, forKey: .runtimeLogsAndClosedTabs) ?? def.runtimeLogsAndClosedTabs
+        self.downloadHistory = try c.decodeIfPresent(Bool.self, forKey: .downloadHistory) ?? def.downloadHistory
+        self.siteDataAndCookies = try c.decodeIfPresent(Bool.self, forKey: .siteDataAndCookies) ?? def.siteDataAndCookies
+        self.auditLog = try c.decodeIfPresent(Bool.self, forKey: .auditLog) ?? def.auditLog
+        self.downloadedFilters = try c.decodeIfPresent(Bool.self, forKey: .downloadedFilters) ?? def.downloadedFilters
+        self.history = try c.decodeIfPresent(Bool.self, forKey: .history) ?? def.history
+    }
 }
 
 struct StorageUsageSnapshot: Sendable {
     var webCacheBytes: UInt64 = 0
     var downloadsMetaBytes: UInt64 = 0
     var downloadsCount: Int = 0
+    var historyCount: Int = 0
     var auditBytes: UInt64 = 0
     var filterCacheBytes: UInt64 = 0
     var customRulesBytes: UInt64 = 0
@@ -117,6 +153,7 @@ struct StorageUsageSnapshot: Sendable {
             "webCacheBytes": webCacheBytes,
             "downloadsMetaBytes": downloadsMetaBytes,
             "downloadsCount": downloadsCount,
+            "historyCount": historyCount,
             "auditBytes": auditBytes,
             "filterCacheBytes": filterCacheBytes,
             "customRulesBytes": customRulesBytes,
@@ -139,6 +176,7 @@ struct DataClearResult: Sendable {
     var clearedSiteDataStores: Int = 0
     var expiredSiteRecords: Int = 0
     var clearedDownloads: Int = 0
+    var clearedHistory: Int = 0
     var prunedAuditEntries: Int = 0
     var removedFilterFiles: Int = 0
     var removedStaleRuleLists: Int = 0
@@ -152,6 +190,7 @@ struct DataClearResult: Sendable {
         if clearedSiteDataStores > 0 { parts.append("cookies & site data") }
         if expiredSiteRecords > 0 { parts.append("\(expiredSiteRecords) idle site\(expiredSiteRecords == 1 ? "" : "s")") }
         if clearedRuntimeLogs { parts.append("closed tabs & logs") }
+        if clearedHistory > 0 { parts.append("\(clearedHistory) history entr\(clearedHistory == 1 ? "y" : "ies")") }
         if clearedDownloads > 0 { parts.append("\(clearedDownloads) download entr\(clearedDownloads == 1 ? "y" : "ies")") }
         if prunedAuditEntries > 0 { parts.append("\(prunedAuditEntries) audit entr\(prunedAuditEntries == 1 ? "y" : "ies")") }
         if removedFilterFiles > 0 { parts.append("\(removedFilterFiles) filter cache\(removedFilterFiles == 1 ? "" : "s")") }
@@ -305,6 +344,7 @@ final class DataMaintenanceService {
         let storeRef = store
         let downloadsBytes = storeRef?.downloadManager.historyFileBytes ?? 0
         let downloadsCount = storeRef?.downloadManager.items.count ?? 0
+        let historyCount = storeRef?.historyStore.items.count ?? 0
         let closedCount = storeRef?.recentlyClosed.count ?? 0
         let logCount = storeRef?.totalRuntimeLogCount ?? 0
         let currentHash = storeRef?.latestShieldStats.rules_hash
@@ -324,6 +364,7 @@ final class DataMaintenanceService {
             webCacheBytes: diskStats.1,
             downloadsMetaBytes: downloadsBytes,
             downloadsCount: downloadsCount,
+            historyCount: historyCount,
             auditBytes: diskStats.0.audit_bytes,
             filterCacheBytes: diskStats.0.filter_cache_bytes,
             customRulesBytes: diskStats.0.custom_rules_bytes,
@@ -393,6 +434,14 @@ final class DataMaintenanceService {
         if request.downloadHistory {
             let sinceDate: Date? = request.range == .allTime ? nil : cutoff
             result.clearedDownloads = store.downloadManager.clearFinished(since: sinceDate)
+        }
+
+        if request.history {
+            let sinceDate: Date? = request.range == .allTime ? nil : cutoff
+            result.clearedHistory = store.historyStore.clear(since: sinceDate)
+            if result.clearedHistory > 0 {
+                store.markDirty(.history)
+            }
         }
 
         if request.downloadedFilters {
@@ -468,6 +517,15 @@ final class DataMaintenanceService {
             result.clearedDownloads = store.downloadManager.pruneFinished(olderThan: cutoff)
         }
 
+        // 3b. Browsing history retention TTL.
+        if policy.historyRetentionDays > 0 {
+            let cutoff = now.addingTimeInterval(-TimeInterval(policy.historyRetentionDays) * 86_400)
+            result.clearedHistory = store.historyStore.prune(olderThan: cutoff)
+            if result.clearedHistory > 0 {
+                store.markDirty(.history)
+            }
+        }
+
         // 4. Hash-chained audit log retention + hard byte cap (re-anchored to GENESIS).
         if policy.auditRetentionDays > 0 || policy.auditMaxBytes > 0 {
             let days = UInt32(max(0, policy.auditRetentionDays))
@@ -495,8 +553,8 @@ final class DataMaintenanceService {
         lastAutoCleanAt = now
         saveRetentionFile()
 
-        if result.clearedCachesStores > 0 || result.clearedDownloads > 0 || result.prunedAuditEntries > 0
-            || result.removedStaleRuleLists > 0 || result.expiredSiteRecords > 0 {
+        if result.clearedCachesStores > 0 || result.clearedDownloads > 0 || result.clearedHistory > 0
+            || result.prunedAuditEntries > 0 || result.removedStaleRuleLists > 0 || result.expiredSiteRecords > 0 {
             store.recordEvent(
                 actor: "retention",
                 action: "auto_clean",

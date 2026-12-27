@@ -70,6 +70,7 @@
     shieldBlockLog: [],
     workerRuns: [],
     bookmarks: [],
+    history: [],
     downloads: {
       items: [],
       activeCount: 0,
@@ -82,6 +83,7 @@
       webCacheBytes: 0,
       downloadsMetaBytes: 0,
       downloadsCount: 0,
+      historyCount: 0,
       auditBytes: 0,
       filterCacheBytes: 0,
       customRulesBytes: 0,
@@ -101,7 +103,8 @@
         auditRetentionDays: 14,
         auditMaxBytes: 10485760,
         idleSiteDataDays: 0,
-        clearLogsOnQuit: false
+        clearLogsOnQuit: false,
+        historyRetentionDays: 90
       }
     },
     theme: {
@@ -154,7 +157,7 @@
     if (v === 'agents') return 'automation';
     if (v === 'settings') return 'profiles';
     if (v === 'privacy' || v === 'storage') return 'data';
-    if (['home', 'shields', 'bookmarks', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
+    if (['home', 'shields', 'bookmarks', 'history', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
     return 'home';
   }
 
@@ -162,6 +165,7 @@
     home: 'New Tab',
     shields: 'Shields',
     bookmarks: 'Bookmarks',
+    history: 'History',
     downloads: 'Downloads',
     profiles: 'Profiles',
     data: 'Data & Privacy',
@@ -173,6 +177,7 @@
   const VIEW_SCOPES = {
     shields: 'Blocks ads and trackers privately on this Mac.',
     bookmarks: 'Saved locally on this Mac with zero sync telemetry. Export anytime as Netscape HTML.',
+    history: 'Stored locally on this Mac (capped at 2,500 URLs). Private windows never record history.',
     downloads: 'Track active downloads, open saved files, or choose your save folder.',
     profiles: 'Customize appearance and keep logins, cookies, and history separate.',
     data: 'Delete caches, logs, and browsing data, or set automatic retention to stay light.',
@@ -202,6 +207,7 @@
     if (Array.isArray(incoming.shieldBlockLog)) state.shieldBlockLog = incoming.shieldBlockLog;
     if (Array.isArray(incoming.workerRuns)) state.workerRuns = incoming.workerRuns;
     if (Array.isArray(incoming.bookmarks)) state.bookmarks = incoming.bookmarks;
+    if (Array.isArray(incoming.history)) state.history = incoming.history;
     if (incoming.theme && typeof incoming.theme === 'object') {
       state.theme = { ...state.theme, ...incoming.theme };
       applyThemeCSS(state.theme);
@@ -240,6 +246,12 @@
     if (!Array.isArray(incomingBookmarks)) return;
     state.bookmarks = incomingBookmarks;
     renderBookmarks();
+  };
+
+  window.__kestrelUpdateHistory = (incomingHistory) => {
+    if (!Array.isArray(incomingHistory)) return;
+    state.history = incomingHistory;
+    renderHistory();
   };
 
   window.__kestrelUpdateStorage = (incomingStorage) => {
@@ -925,6 +937,7 @@
 
     const staleNote = s.staleRuleListCount > 0 ? ` · ${s.staleRuleListCount} stale rule slot(s)` : '';
     setTxt('clr-logs-meta', `${s.recentlyClosedCount || 0} closed tabs, ${s.runtimeLogCount || 0} runtime log entries${staleNote}`);
+    setTxt('clr-history-meta', `${s.historyCount || 0} visited URL(s) stored locally`);
     setTxt('clr-downloads-meta', `${s.downloadsCount || 0} entries (${formatBytes(s.downloadsMetaBytes)}) — never deletes saved files`);
 
     const auditCb = document.getElementById('clr-audit');
@@ -942,6 +955,7 @@
     const retEnabled = document.getElementById('ret-enabled');
     const retCache = document.getElementById('ret-cache-days');
     const retDl = document.getElementById('ret-download-days');
+    const retHist = document.getElementById('ret-history-days');
     const retAudit = document.getElementById('ret-audit-days');
     const retSite = document.getElementById('ret-site-days');
     const retQuit = document.getElementById('ret-clear-quit');
@@ -949,6 +963,7 @@
     if (retEnabled) retEnabled.checked = Boolean(p.autoCleanEnabled);
     if (retCache) retCache.value = String(p.cacheRetentionDays ?? 7);
     if (retDl) retDl.value = String(p.downloadHistoryDays ?? 14);
+    if (retHist) retHist.value = String(p.historyRetentionDays ?? 90);
     if (retAudit) retAudit.value = String(p.auditRetentionDays ?? 14);
     if (retSite) retSite.value = String(p.idleSiteDataDays ?? 0);
     if (retQuit) retQuit.checked = Boolean(p.clearLogsOnQuit);
@@ -1049,11 +1064,80 @@
     }
   }
 
+  function renderHistory() {
+    const items = Array.isArray(state.history) ? state.history : [];
+    const pagesEl = document.getElementById('hist-fact-pages');
+    const visitsEl = document.getElementById('hist-fact-visits');
+    const storageEl = document.getElementById('hist-fact-storage');
+    const list = document.getElementById('history-list');
+
+    const totalVisits = items.reduce((sum, i) => sum + Number(i.visitCount || 1), 0);
+    if (pagesEl) pagesEl.textContent = String(items.length);
+    if (visitsEl) visitsEl.textContent = String(totalVisits);
+    if (storageEl) storageEl.textContent = state.isPrivate ? 'Off' : 'Local';
+    if (!list) return;
+
+    const query = (document.getElementById('hist-search')?.value || '').trim().toLowerCase();
+    const filtered = query
+      ? items.filter((i) =>
+          String(i.title || '').toLowerCase().includes(query) ||
+          String(i.url || '').toLowerCase().includes(query))
+      : items;
+
+    list.innerHTML = '';
+    if (!filtered.length) {
+      list.appendChild(el('div', {
+        className: 'k-empty',
+        textContent: state.isPrivate
+          ? 'Private windows never record browsing history.'
+          : query
+            ? 'No history entries match "' + query + '".'
+            : 'No browsing history yet. Sites you visit will appear here.'
+      }));
+      return;
+    }
+
+    for (const h of filtered) {
+      const openBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Open' });
+      openBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('historyAction', { action: 'open', url: h.url });
+        else if (/^https?:\/\//i.test(String(h.url || ''))) window.open(h.url, '_blank', 'noopener');
+      });
+
+      const removeBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Remove' });
+      removeBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('historyAction', { action: 'remove', id: h.id });
+        else {
+          state.history = state.history.filter((x) => x.id !== h.id);
+          renderHistory();
+        }
+      });
+
+      let when = '';
+      if (h.lastVisitedAt) {
+        const dt = new Date(h.lastVisitedAt);
+        if (!Number.isNaN(dt.getTime())) when = dt.toLocaleString();
+      }
+      const visitLabel = Number(h.visitCount || 1) === 1 ? '1 visit' : Number(h.visitCount) + ' visits';
+      const subText = when ? (h.url + ' · ' + when) : h.url;
+
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: h.title || h.url, title: h.url }),
+          el('div', { className: 'k-row-sub k-mono', textContent: subText, title: h.url }),
+          el('div', { className: 'k-state k-state-muted', textContent: visitLabel }),
+          el('div', { className: 'k-dl-actions' }, [openBtn, removeBtn])
+        ])
+      ]));
+    }
+  }
+
   function renderAll() {
     renderNTP();
     renderFacts();
     renderTheme();
     renderBookmarks();
+    renderHistory();
     renderDownloads();
     renderStorage();
     renderSpaces();
@@ -1349,6 +1433,19 @@
     else window.__kestrelFeedback('bookmarks-feedback', 'Preview mode: exports Netscape HTML inside Kestrel.app.', 'warn');
   });
 
+  // History controls
+  document.getElementById('hist-search')?.addEventListener('input', () => renderHistory());
+  document.getElementById('btn-hist-clear')?.addEventListener('click', () => {
+    const range = document.getElementById('hist-clear-range')?.value || 'allTime';
+    if (hasNativeBridge) {
+      postNative('historyAction', { action: 'clear', range });
+    } else {
+      state.history = [];
+      renderHistory();
+      window.__kestrelFeedback('history-feedback', 'Preview: history cleared.', 'ok');
+    }
+  });
+
   // Downloads controls
   document.getElementById('dl-search')?.addEventListener('input', () => renderDownloads());
   document.getElementById('btn-dl-open-folder')?.addEventListener('click', () => postNative('downloadAction', { action: 'openFolder' }));
@@ -1365,6 +1462,7 @@
       autoCleanEnabled: Boolean(document.getElementById('ret-enabled')?.checked),
       cacheRetentionDays: Number(document.getElementById('ret-cache-days')?.value || 0),
       downloadHistoryDays: Number(document.getElementById('ret-download-days')?.value || 0),
+      historyRetentionDays: Number(document.getElementById('ret-history-days')?.value || 0),
       auditRetentionDays: Number(document.getElementById('ret-audit-days')?.value || 0),
       idleSiteDataDays: Number(document.getElementById('ret-site-days')?.value || 0),
       clearLogsOnQuit: Boolean(document.getElementById('ret-clear-quit')?.checked)
@@ -1375,7 +1473,7 @@
     renderStorage();
   }
 
-  ['ret-enabled', 'ret-cache-days', 'ret-download-days', 'ret-audit-days', 'ret-site-days', 'ret-clear-quit'].forEach((id) => {
+  ['ret-enabled', 'ret-cache-days', 'ret-download-days', 'ret-history-days', 'ret-audit-days', 'ret-site-days', 'ret-clear-quit'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', sendRetentionPolicyUpdate);
   });
 
@@ -1395,12 +1493,13 @@
       allProfiles: (document.getElementById('clear-scope')?.value || 'current') === 'all',
       caches: Boolean(document.getElementById('clr-caches')?.checked),
       runtimeLogsAndClosedTabs: Boolean(document.getElementById('clr-logs')?.checked),
+      history: Boolean(document.getElementById('clr-history')?.checked),
       downloadHistory: Boolean(document.getElementById('clr-downloads')?.checked),
       siteDataAndCookies: Boolean(document.getElementById('clr-sitedata')?.checked),
       downloadedFilters: Boolean(document.getElementById('clr-filters')?.checked),
       auditLog: Boolean(document.getElementById('clr-audit')?.checked)
     };
-    if (!req.caches && !req.runtimeLogsAndClosedTabs && !req.downloadHistory && !req.siteDataAndCookies && !req.downloadedFilters && !req.auditLog) {
+    if (!req.caches && !req.runtimeLogsAndClosedTabs && !req.history && !req.downloadHistory && !req.siteDataAndCookies && !req.downloadedFilters && !req.auditLog) {
       window.__kestrelFeedback('data-feedback', 'Select at least one category to delete.', 'warn');
       return;
     }

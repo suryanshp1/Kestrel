@@ -58,7 +58,7 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeTask.didReceive(resp)
             urlSchemeTask.didFinish()
             return
-        } else if rel.isEmpty || ["start", "shields", "downloads", "bookmarks", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
+        } else if rel.isEmpty || ["start", "shields", "downloads", "bookmarks", "history", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
         let fileURL = webRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
@@ -439,10 +439,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let bm = self.store?.bookmarksStore {
                 payload["bookmarks"] = bm.payloadList()
             }
+            if let hs = self.store?.historyStore {
+                payload["history"] = hs.payloadList()
+            }
             if let s = self.store {
                 payload["storage"] = StorageUsageSnapshot(
                     downloadsMetaBytes: s.downloadManager.historyFileBytes,
                     downloadsCount: s.downloadManager.items.count,
+                    historyCount: s.historyStore.items.count,
                     recentlyClosedCount: s.recentlyClosed.count,
                     runtimeLogCount: s.totalRuntimeLogCount,
                     lastCacheSweepAt: s.dataMaintenance.lastCacheSweepAt,
@@ -503,6 +507,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.evaluateJavaScript("window.__kestrelUpdateBookmarks && window.__kestrelUpdateBookmarks(\(json));")
     }
 
+    func pushHistoryToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let hs = store?.historyStore else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: hs.payloadList()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateHistory && window.__kestrelUpdateHistory(\(json));")
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if let url = webView.url, !url.absoluteString.hasPrefix("kestrel://") {
             store?.setTabLoading(id: tabID, isLoading: true)
@@ -536,6 +548,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             hydrateInternalDashboard()
             resolveAllLoadWaiters(succeeded: true)
             return
+        }
+
+        if let scheme = webView.url?.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let store,
+           !store.isPrivate {
+            store.historyStore.recordVisit(url: currentURL, title: webView.title)
+            store.markDirty(.history)
         }
 
         if let savedY = store?.tabs.first(where: { $0.id == tabID })?.scrollY, savedY > 0 {

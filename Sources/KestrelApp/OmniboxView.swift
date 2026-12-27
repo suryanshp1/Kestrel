@@ -36,6 +36,10 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
 
     var onSubmit: ((String) -> Void)?
     var onCancel: (() -> Void)?
+    var onQueryChanged: ((String) -> Void)?
+    var onMoveSelection: ((Int) -> Void)?
+    var onAcceptSelection: (() -> Bool)?
+    var onEndEditing: (() -> Void)?
     var onBookmarkClicked: ((NSView) -> Void)?
     var onShieldClicked: (() -> Void)?
     var onExportClicked: ((NSView) -> Void)?
@@ -255,14 +259,32 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         textField.stringValue = currentRawURL
     }
 
+    func controlTextDidChange(_ obj: Notification) {
+        onQueryChanged?(textField.stringValue)
+    }
+
     func controlTextDidEndEditing(_ obj: Notification) {
         isEditing = false
         updateColors()
         applyFormattedURL(currentRawURL)
+        onEndEditing?()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.moveDown(_:)) {
+            onMoveSelection?(1)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveUp(_:)) {
+            onMoveSelection?(-1)
+            return true
+        }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if onAcceptSelection?() == true {
+                isEditing = false
+                updateColors()
+                return true
+            }
             let val = textField.stringValue
             isEditing = false
             updateColors()

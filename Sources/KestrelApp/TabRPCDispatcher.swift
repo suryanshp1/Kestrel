@@ -176,6 +176,35 @@ extension TabWebViewHost {
             }
             store?.markDirty(.bookmarks)
             pushBookmarksToInternalPage()
+        case "historyAction":
+            guard let store, !store.isPrivate, let action = body["action"] as? String else { return }
+            let uuid = (body["id"] as? String).flatMap(UUID.init(uuidString:))
+            switch action {
+            case "open":
+                guard let url = body["url"] as? String,
+                      let validated = BookmarksStore.validateHTTPURL(url),
+                      KestrelCoreBridge.validateURL(validated.normalized, profile: "human").allowed else {
+                    sendFeedback(id: "history-feedback", message: "Blocked invalid history URL.", kind: "err")
+                    return
+                }
+                actionHandler?.requestOpenNewTab(url: validated.normalized)
+                return
+            case "remove":
+                guard let uuid, store.historyStore.remove(id: uuid) else { return }
+            case "clear":
+                let range = (body["range"] as? String).flatMap(ClearTimeRange.init(rawValue:)) ?? .allTime
+                let cutoff: Date? = range == .allTime ? nil : range.cutoffDate()
+                let removed = store.historyStore.clear(since: cutoff)
+                sendFeedback(
+                    id: "history-feedback",
+                    message: removed > 0 ? "Cleared \(removed) history entr\(removed == 1 ? "y" : "ies")." : "History is already clear for that range.",
+                    kind: "ok"
+                )
+            default:
+                return
+            }
+            store.markDirty(.history)
+            pushHistoryToInternalPage()
         case "getStorageUsage":
             pushStorageUsageToInternalPage()
         case "setRetentionPolicy":
@@ -192,6 +221,7 @@ extension TabWebViewHost {
             if let v = (body["auditMaxBytes"] as? NSNumber)?.uint64Value { next.auditMaxBytes = v }
             if let v = (body["idleSiteDataDays"] as? NSNumber)?.intValue { next.idleSiteDataDays = v }
             if let v = body["clearLogsOnQuit"] as? Bool { next.clearLogsOnQuit = v }
+            if let v = (body["historyRetentionDays"] as? NSNumber)?.intValue { next.historyRetentionDays = v }
             store.dataMaintenance.updatePolicy(next)
             sendFeedback(id: "data-feedback", message: "Saved retention policy.", kind: "ok")
             pushStorageUsageToInternalPage()
@@ -218,7 +248,8 @@ extension TabWebViewHost {
                 downloadHistory: (body["downloadHistory"] as? Bool) ?? false,
                 siteDataAndCookies: (body["siteDataAndCookies"] as? Bool) ?? false,
                 auditLog: (body["auditLog"] as? Bool) ?? false,
-                downloadedFilters: (body["downloadedFilters"] as? Bool) ?? false
+                downloadedFilters: (body["downloadedFilters"] as? Bool) ?? false,
+                history: (body["history"] as? Bool) ?? false
             )
             sendFeedback(id: "data-feedback", message: "Deleting selected browsing data…", kind: "warn")
             Task { @MainActor [weak self] in

@@ -48,6 +48,7 @@ final class BrowserStore {
     let dataMaintenance: DataMaintenanceService
     let faviconService: FaviconService
     let bookmarksStore: BookmarksStore
+    let historyStore: HistoryStore
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -124,6 +125,7 @@ final class BrowserStore {
         self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate, mdm: mdmPolicy)
         self.faviconService = FaviconService(isPrivate: isPrivate)
         self.bookmarksStore = BookmarksStore(isPrivate: isPrivate)
+        self.historyStore = HistoryStore(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -236,6 +238,7 @@ final class BrowserStore {
         }
         dataMaintenance.runQuitCleanupIfNeeded()
         bookmarksStore.flush()
+        historyStore.flush()
         saveState(sync: true)
     }
 
@@ -1042,6 +1045,7 @@ final class BrowserStore {
         case "shields": return "Shields"
         case "downloads": return "Downloads"
         case "bookmarks": return "Bookmarks"
+        case "history": return "History"
         case "data", "privacy", "storage": return "Data & Privacy"
         case "profiles", "spaces", "settings": return "Profiles"
         case "extensions": return "Extensions"

@@ -247,4 +247,156 @@ struct ProductionFeaturesTests {
         #expect(reloaded.isBookmarked(url: "http://valid-http.example/a"))
         #expect(!reloaded.isBookmarked(url: "javascript:alert(1)"))
     }
+
+    @MainActor
+    @Test func historyRanksByFrecencyAndRespectsPrivateMode() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-hist-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let h = HistoryStore(isPrivate: false, storageURL: tmp)
+        h.recordVisit(url: "https://docs.swift.org", title: "Swift Docs", now: base)
+        h.recordVisit(url: "https://docs.swift.org/", title: "Swift Documentation", now: base.addingTimeInterval(60))
+        h.recordVisit(url: "https://swift.org", title: "Swift", now: base.addingTimeInterval(120))
+        h.recordVisit(url: "kestrel://start", title: "New Tab", now: base.addingTimeInterval(180))
+        h.recordVisit(url: "javascript:alert(1)", title: "Bad", now: base.addingTimeInterval(180))
+        h.recordVisit(url: "file:///etc/passwd", title: "File", now: base.addingTimeInterval(180))
+        h.recordVisit(url: "https://", title: "EmptyHost", now: base.addingTimeInterval(180))
+
+        let top = h.suggestions(query: "swift", limit: 5, now: base.addingTimeInterval(200))
+        #expect(top.count == 2)
+        #expect(top[0].url == "https://docs.swift.org")
+        #expect(top[0].visitCount == 2)
+        #expect(top[0].title == "Swift Documentation")
+        #expect(top[1].url == "https://swift.org")
+        #expect(top[1].visitCount == 1)
+
+        // Persist and check 0600 permissions.
+        h.flush()
+        let attrs = try FileManager.default.attributesOfItem(atPath: tmp.path)
+        let posix = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(posix == 0o600)
+        let originalBytes = try Data(contentsOf: tmp)
+
+        // Private mode reads ZERO seeded history and records/writes ZERO history.
+        let priv = HistoryStore(isPrivate: true, storageURL: tmp)
+        #expect(priv.isPrivate)
+        #expect(priv.items.isEmpty)
+        #expect(priv.suggestions(query: "swift").isEmpty)
+        priv.recordVisit(url: "https://secret.example", title: "Secret", now: base.addingTimeInterval(300))
+        #expect(priv.suggestions(query: "secret").isEmpty)
+        priv.flush()
+        let afterBytes = try Data(contentsOf: tmp)
+        #expect(afterBytes == originalBytes)
+
+        let privFreshTmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-hist-priv-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: privFreshTmp) }
+        let privFresh = HistoryStore(isPrivate: true, storageURL: privFreshTmp)
+        privFresh.recordVisit(url: "https://nowrite.example", title: "NoWrite", now: base)
+        privFresh.flush()
+        #expect(!FileManager.default.fileExists(atPath: privFreshTmp.path))
+    }
+
+    @MainActor
+    @Test func historyEnforcesMaxItemsLoadFilterClearPruneAndRemove() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-hist-bound-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let h = HistoryStore(isPrivate: false, storageURL: tmp)
+        for i in 0..<(HistoryStore.maxItems + 15) {
+            h.recordVisit(url: "https://site-\(i).example", title: "Site \(i)", now: base.addingTimeInterval(Double(i)))
+        }
+        #expect(h.items.count == HistoryStore.maxItems)
+        // Oldest entries should have been evicted.
+        #expect(h.suggestions(query: "site-0.example").isEmpty)
+        #expect(!h.suggestions(query: "site-\(HistoryStore.maxItems + 14).example").isEmpty)
+
+        // Remove single entry.
+        if let target = h.suggestions(query: "site-\(HistoryStore.maxItems + 14).example").first {
+            #expect(h.remove(id: target.id))
+            #expect(h.suggestions(query: "site-\(HistoryStore.maxItems + 14).example").isEmpty)
+        }
+
+        // Prune older than cutoff.
+        let pruneCutoff = base.addingTimeInterval(Double(HistoryStore.maxItems + 5))
+        let pruned = h.prune(olderThan: pruneCutoff)
+        #expect(pruned > 0)
+        #expect(h.items.allSatisfy { $0.lastVisitedAt >= pruneCutoff })
+
+        // Clear since cutoff.
+        let clearCutoff = base.addingTimeInterval(Double(HistoryStore.maxItems + 10))
+        let clearedRecent = h.clear(since: clearCutoff)
+        #expect(clearedRecent > 0)
+        #expect(h.items.allSatisfy { $0.lastVisitedAt < clearCutoff })
+
+        // Clear all.
+        let clearedAll = h.clear(since: nil)
+        #expect(clearedAll > 0)
+        #expect(h.items.isEmpty)
+
+        // Seed file directly with invalid schemes; load(from:) must strip them.
+        let iso = ISO8601DateFormatter().string(from: base)
+        let seeded: [[String: Any]] = [
+            ["id": UUID().uuidString, "url": "https://valid.example", "title": "Valid", "visitCount": 3, "lastVisitedAt": iso],
+            ["id": UUID().uuidString, "url": "http://valid-http.example/a", "title": "ValidHTTP", "visitCount": 1, "lastVisitedAt": iso],
+            ["id": UUID().uuidString, "url": "javascript:alert(1)", "title": "JS", "visitCount": 99, "lastVisitedAt": iso],
+            ["id": UUID().uuidString, "url": "file:///etc/passwd", "title": "File", "visitCount": 99, "lastVisitedAt": iso],
+            ["id": UUID().uuidString, "url": "data:text/html,x", "title": "Data", "visitCount": 99, "lastVisitedAt": iso],
+            ["id": UUID().uuidString, "url": "kestrel://start", "title": "Internal", "visitCount": 99, "lastVisitedAt": iso],
+            ["id": UUID().uuidString, "url": "https://", "title": "NoHost", "visitCount": 99, "lastVisitedAt": iso]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: seeded)
+        try data.write(to: tmp, options: .atomic)
+
+        let reloaded = HistoryStore(isPrivate: false, storageURL: tmp)
+        #expect(reloaded.items.count == 2)
+        #expect(reloaded.items.contains { $0.url == "https://valid.example" })
+        #expect(reloaded.items.contains { $0.url == "http://valid-http.example/a" })
+    }
+
+    @Test func omniboxSuggestionRankerOrdersTabsBookmarksHistorySearchAndDedups() {
+        let spaceID = UUID()
+        let activeID = UUID()
+        let otherTabID = UUID()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let tabs = [
+            BrowserTabModel(id: activeID, spaceID: spaceID, title: "Swift Active", urlString: "https://active.swift.org", isPinned: false, isHibernated: false, isLockdown: false, isAgentOwned: false, parentTabID: nil, lastActiveAt: now, blockedCount: 0, webMCPTools: []),
+            BrowserTabModel(id: otherTabID, spaceID: spaceID, title: "Swift Evolution", urlString: "https://forums.swift.org", isPinned: false, isHibernated: false, isLockdown: false, isAgentOwned: false, parentTabID: nil, lastActiveAt: now, blockedCount: 0, webMCPTools: []),
+        ]
+        let bookmarks = [
+            BookmarkItem(id: UUID(), title: "Swift Forums Dup", url: "https://forums.swift.org/", folder: "Dev", createdAt: now),
+            BookmarkItem(id: UUID(), title: "Swift Book", url: "https://docs.swift.org/swift-book", folder: "Dev", createdAt: now),
+        ]
+        let history = [
+            HistoryEntry(id: UUID(), url: "https://docs.swift.org/swift-book/", title: "Swift Book Dup", visitCount: 10, lastVisitedAt: now),
+            HistoryEntry(id: UUID(), url: "https://swift.org", title: "Swift Home", visitCount: 2, lastVisitedAt: now),
+            HistoryEntry(id: UUID(), url: "https://pkg.swift.org", title: "Swift Packages", visitCount: 5, lastVisitedAt: now),
+        ]
+
+        let ranked = OmniboxSuggestionRanker.build(
+            query: "swift",
+            tabs: tabs,
+            activeTabID: activeID,
+            bookmarks: bookmarks,
+            history: history,
+            maxTotal: 8,
+            now: now
+        )
+
+        #expect(ranked.map(\.kind) == [.tab, .bookmark, .history, .history, .search])
+        #expect(ranked[0].url == "https://forums.swift.org")
+        #expect(ranked[0].targetTabID == otherTabID)
+        #expect(ranked[1].url == "https://docs.swift.org/swift-book")
+        #expect(ranked[2].url == "https://pkg.swift.org")
+        #expect(ranked[3].url == "https://swift.org")
+        #expect(ranked[4].url == "https://duckduckgo.com/?q=swift")
+        #expect(ranked.count == 5)
+
+        // Backwards-compatible DataRetentionPolicy decoding when historyRetentionDays is absent.
+        let legacyJSON = Data(#"{"autoCleanEnabled":true,"cacheRetentionDays":7,"downloadHistoryDays":14,"auditRetentionDays":14,"auditMaxBytes":10485760,"idleSiteDataDays":0,"clearLogsOnQuit":false}"#.utf8)
+        let decoded = try? JSONDecoder().decode(DataRetentionPolicy.self, from: legacyJSON)
+        #expect(decoded?.historyRetentionDays == 90)
+    }
 }

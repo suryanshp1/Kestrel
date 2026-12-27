@@ -50,6 +50,7 @@
       <span class="ntp-privacy" id="ntp-privacy-summary">Ad &amp; tracker blocking is on · Private on this Mac</span>
       <nav class="ntp-links" aria-label="Quick settings">
         <button type="button" class="ntp-link" data-goto="bookmarks">Bookmarks</button>
+        <button type="button" class="ntp-link" data-goto="history">History</button>
         <button type="button" class="ntp-link" data-goto="shields">Shields</button>
         <button type="button" class="ntp-link" data-goto="downloads">Downloads</button>
         <button type="button" class="ntp-link" data-goto="profiles">Profiles</button>
@@ -81,6 +82,7 @@
       <nav class="k-nav" role="tablist" aria-label="Settings sections">
         <button type="button" class="k-tab" role="tab" id="tab-shields" aria-controls="panel-shields" aria-selected="true" data-view="shields">Shields</button>
         <button type="button" class="k-tab" role="tab" id="tab-bookmarks" aria-controls="panel-bookmarks" aria-selected="false" data-view="bookmarks">Bookmarks</button>
+        <button type="button" class="k-tab" role="tab" id="tab-history" aria-controls="panel-history" aria-selected="false" data-view="history">History</button>
         <button type="button" class="k-tab" role="tab" id="tab-downloads" aria-controls="panel-downloads" aria-selected="false" data-view="downloads">Downloads</button>
         <button type="button" class="k-tab" role="tab" id="tab-profiles" aria-controls="panel-profiles" aria-selected="false" data-view="profiles">Profiles</button>
         <button type="button" class="k-tab" role="tab" id="tab-data" aria-controls="panel-data" aria-selected="false" data-view="data">Data</button>
@@ -202,6 +204,43 @@
           <p class="k-note">Press ⌘⌥D on any page to bookmark it, or click the star in the address bar.</p>
         </div>
         <div class="k-list" id="bookmarks-list" aria-label="Saved bookmarks"></div>
+      </section>
+
+      <!-- PANEL 1A2: History -->
+      <section class="k-panel" id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden>
+        <div class="k-facts" aria-label="History summary">
+          <div class="k-fact">
+            <span class="k-fact-label">Pages</span>
+            <span class="k-fact-val" id="hist-fact-pages">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Visits</span>
+            <span class="k-fact-val" id="hist-fact-visits">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Storage</span>
+            <span class="k-fact-val" id="hist-fact-storage">Local</span>
+          </div>
+        </div>
+
+        <div id="history-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-form-row">
+          <input id="hist-search" class="k-input k-input-grow" type="search" placeholder="Search history…" aria-label="Search history">
+          <select id="hist-clear-range" class="k-select" aria-label="Clear history time range">
+            <option value="lastHour">Last hour</option>
+            <option value="last24Hours">Last 24 hours</option>
+            <option value="last7Days">Last 7 days</option>
+            <option value="allTime" selected>All time</option>
+          </select>
+          <button type="button" class="k-btn k-btn-danger" id="btn-hist-clear">Clear history</button>
+        </div>
+
+        <div class="k-section-head">
+          <h2>Recent visits</h2>
+          <p class="k-note">Press ⌘Y anytime to view history. Private windows never record history.</p>
+        </div>
+        <div class="k-list" id="history-list" aria-label="Browsing history"></div>
       </section>
 
       <!-- PANEL 1B: Downloads -->
@@ -346,6 +385,10 @@
               <span><strong>Closed tabs &amp; session logs</strong><span class="k-note" id="clr-logs-meta">Recently closed tabs, network, console, and shield logs</span></span>
             </label>
             <label class="k-data-check">
+              <input type="checkbox" id="clr-history">
+              <span><strong>Browsing history</strong><span class="k-note" id="clr-history-meta">Visited http/https URLs and titles (never recorded in Private mode)</span></span>
+            </label>
+            <label class="k-data-check">
               <input type="checkbox" id="clr-downloads">
               <span><strong>Download history</strong><span class="k-note" id="clr-downloads-meta">Metadata list only (never deletes saved files)</span></span>
             </label>
@@ -403,6 +446,17 @@
                 <option value="14" selected>14 days</option>
                 <option value="30">30 days</option>
                 <option value="90">90 days</option>
+              </select>
+            </label>
+            <label class="k-data-row" for="ret-history-days">
+              <span>Browsing history</span>
+              <select id="ret-history-days" class="k-select">
+                <option value="0">Off</option>
+                <option value="7">7 days</option>
+                <option value="30">30 days</option>
+                <option value="90" selected>90 days</option>
+                <option value="180">180 days</option>
+                <option value="365">365 days</option>
               </select>
             </label>
             <label class="k-data-row" for="ret-audit-days">
