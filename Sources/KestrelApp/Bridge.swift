@@ -309,4 +309,19 @@ enum KestrelCoreBridge {
             }
         }
     }
+
+    struct QuarantineMarkdownResult: Codable, Sendable {
+        let markdown: String
+        let stripped_injections: Int
+    }
+
+    static func quarantineMarkdown(_ markdown: String, sourceOrigin: String) -> QuarantineMarkdownResult {
+        let raw = markdown.withCString { cMd in
+            sourceOrigin.withCString { cOrig in
+                takeString(kestrel_camel_quarantine_markdown(cMd, cOrig))
+            }
+        }
+        return decode(QuarantineMarkdownResult.self, json: raw)
+            ?? QuarantineMarkdownResult(markdown: "", stripped_injections: 1)
+    }
 }

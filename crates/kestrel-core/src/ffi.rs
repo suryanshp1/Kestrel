@@ -252,6 +252,19 @@ pub extern "C" fn kestrel_camel_scan_text(
 }
 
 #[no_mangle]
+pub extern "C" fn kestrel_camel_quarantine_markdown(
+    markdown: *const c_char,
+    source_origin: *const c_char,
+) -> *mut c_char {
+    let md = from_c_str(markdown);
+    let origin = from_c_str(source_origin);
+    ffi_guard_string(move || {
+        let res = camel::quarantine_markdown(&md, &origin);
+        serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn kestrel_audit_log_path() -> *mut c_char {
     ffi_guard_string(|| camel::audit_log_path().to_string_lossy().into_owned())
 }

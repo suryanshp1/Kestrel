@@ -22,14 +22,24 @@ extension TabWebViewHost {
            let tool = body["tool"] as? [String: Any],
            let name = tool["name"] as? String {
             let desc = String((tool["description"] as? String ?? "").prefix(240))
+            let readOnlyHint = (tool["readOnlyHint"] as? Bool) ?? false
+            let schemaHash = String((tool["schemaHash"] as? String ?? "").prefix(64))
             // Derive origin authoritatively from WebKit securityOrigin instead of trusting page JSON.
             let secOrigin = message.frameInfo.securityOrigin
             let origin = "\(secOrigin.protocol)://\(secOrigin.host)" + (secOrigin.port > 0 ? ":\(secOrigin.port)" : "")
             if let idx = store?.tabs.firstIndex(where: { $0.id == tabID }) {
-                let entry = WebMCPTool(name: String(name.prefix(80)), description: desc, origin: origin)
-                if !(store!.tabs[idx].webMCPTools.contains(where: { $0.name == entry.name })) {
+                let entry = WebMCPTool(
+                    name: String(name.prefix(80)),
+                    description: desc,
+                    origin: origin,
+                    readOnlyHint: readOnlyHint,
+                    schemaHash: schemaHash
+                )
+                if !(store!.tabs[idx].webMCPTools.contains(where: { $0.name == entry.name && $0.origin == entry.origin })) {
                     store?.tabs[idx].webMCPTools.append(entry)
-                    store?.recordEvent(actor: "webmcp", action: "register_tool", target: entry.name, status: "ok", detail: "Same-origin tool on \(origin)", tokens: 0, owasp: "ASI04")
+                    store?.recordEvent(actor: "webmcp", action: "register_tool", target: entry.name, status: "ok", detail: "Same-origin tool on \(origin) readOnly=\(readOnlyHint)", tokens: 0, owasp: "ASI04")
+                } else {
+                    store?.recordEvent(actor: "webmcp", action: "register_blocked", target: entry.name, status: "blocked", detail: "Blocked duplicate WebMCP tool registration on \(origin)", tokens: 0, owasp: "ASI04")
                 }
             }
             return

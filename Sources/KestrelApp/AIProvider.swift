@@ -150,14 +150,31 @@ enum KestrelAI {
         return URLSession(configuration: cfg)
     }()
 
+    /// Resolves the model ID for a provider tier, allowing UserDefaults override so deployments
+    /// are never pinned to stale hardcoded model strings.
+    static func modelName(for tier: AIProviderTier, defaults: UserDefaults = .standard) -> String {
+        let key = "kestrel.ai.model.\(tier.rawValue)"
+        if let custom = defaults.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        switch tier {
+        case .appleOnDevice: return "system"
+        case .ollamaLocal: return "llama3.2"
+        case .anthropicBYO: return "claude-3-5-sonnet-latest"
+        case .openaiBYO: return "gpt-4o-mini"
+        case .geminiBYO: return "gemini-2.0-flash"
+        }
+    }
+
     private static func requestSpec(for tier: AIProviderTier, prompt: String, apiKey: String?) -> ProviderRequestSpec? {
+        let model = modelName(for: tier)
         switch tier {
         case .appleOnDevice:
             return nil
         case .ollamaLocal:
             return ProviderRequestSpec(
                 endpoint: "http://127.0.0.1:11434/api/generate",
-                body: ["model": "llama3.2", "prompt": prompt, "stream": false],
+                body: ["model": model, "prompt": prompt, "stream": false],
                 headers: [:],
                 timeout: 10,
                 extract: { $0["response"] as? String }
@@ -167,7 +184,7 @@ enum KestrelAI {
             return ProviderRequestSpec(
                 endpoint: "https://api.anthropic.com/v1/messages",
                 body: [
-                    "model": "claude-3-5-sonnet-latest",
+                    "model": model,
                     "max_tokens": 512,
                     "messages": [["role": "user", "content": prompt]]
                 ],
@@ -180,7 +197,7 @@ enum KestrelAI {
             return ProviderRequestSpec(
                 endpoint: "https://api.openai.com/v1/chat/completions",
                 body: [
-                    "model": "gpt-4o-mini",
+                    "model": model,
                     "messages": [["role": "user", "content": prompt]]
                 ],
                 headers: ["Authorization": "Bearer \(key)"],
@@ -193,7 +210,7 @@ enum KestrelAI {
             guard let key = apiKey, !key.isEmpty else { return nil }
             // Always send Gemini API key in header (never in URL query string).
             return ProviderRequestSpec(
-                endpoint: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+                endpoint: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent",
                 body: ["contents": [["parts": [["text": prompt]]]]],
                 headers: ["x-goog-api-key": key],
                 timeout: 25,

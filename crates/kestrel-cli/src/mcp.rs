@@ -570,26 +570,13 @@ fn write_http_and_drain(
 
 fn extract_markdown_quarantined(html: &str, url: &str) -> Value {
     let markdown = router::html_to_markdown(html, 3000);
-    let mut stripped_injections = 0usize;
-    let mut clean_lines = Vec::new();
-    for line in markdown.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            clean_lines.push("");
-            continue;
-        }
-        if camel::scan_text(trimmed, url).clean {
-            clean_lines.push(line);
-        } else {
-            stripped_injections += 1;
-        }
-    }
+    let q = camel::quarantine_markdown(&markdown, url);
     wrap_untrusted_content(
         "extract_markdown",
         &json!({
             "url": url,
-            "markdown": clean_lines.join("\n"),
-            "stripped_injections": stripped_injections
+            "markdown": q.markdown,
+            "stripped_injections": q.stripped_injections
         }),
     )
 }
@@ -621,9 +608,19 @@ fn handle_standalone_extract_markdown(args: &Value) -> Value {
     json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&wrapped).unwrap_or_default() }] })
 }
 
+fn default_mcp_session_id() -> &'static str {
+    static SID: OnceLock<String> = OnceLock::new();
+    SID.get_or_init(|| format!("mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]))
+}
+
 fn handle_tool_call(name: &str, args: &Value) -> Value {
+    let session_id = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_mcp_session_id());
     // Prefer live Kestrel GUI app over 0600 Unix socket if running.
-    match try_forward_to_app(json!({ "tool": name, "arguments": args })) {
+    match try_forward_to_app(json!({ "tool": name, "session_id": session_id, "arguments": args })) {
         ForwardResult::Response(live) => {
             return format_live_tool_response(name, live);
         }

@@ -373,6 +373,8 @@ final class AgentEngine {
             AgentEngine.writeAllAndClose(fd: fd, data: Data("{\"ok\":false,\"error\":\"Unauthorized mcp.sock token\"}\n".utf8))
             return
         }
+        let rawSessionID = (req["session_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionID = (rawSessionID?.isEmpty == false) ? String(rawSessionID!.prefix(64)) : "mcp-live"
         let args = req["arguments"] as? [String: Any] ?? [:]
 
         let navURL = args["url"] as? String
@@ -452,7 +454,15 @@ final class AgentEngine {
                 let s = KestrelCoreBridge.shieldStats()
                 finish(["backend": s.backend, "compiled_rules": s.compiled_rule_count, "slots": s.slot_count, "blocked": s.blocked_requests])
             case "webmcp_tools":
-                let tools = store.activeTab?.webMCPTools.map { ["name": $0.name, "description": $0.description, "origin": $0.origin] } ?? []
+                let tools = store.activeTab?.webMCPTools.map {
+                    [
+                        "name": $0.name,
+                        "description": $0.description,
+                        "origin": $0.origin,
+                        "readOnlyHint": $0.readOnlyHint,
+                        "schemaHash": $0.schemaHash
+                    ] as [String: Any]
+                } ?? []
                 finish(["tools": tools])
             case "agent_kill":
                 self.killAll()
@@ -540,10 +550,27 @@ final class AgentEngine {
                 }
                 Task { @MainActor in
                     let res = try? await wv.evaluateJavaScript(KestrelWebScripts.extractMarkdownJS)
-                    let text = (res as? String) ?? ""
+                    let rawText = (res as? String) ?? ""
                     let targetURL = wv.url?.absoluteString ?? store.activeTab?.urlString ?? ""
+                    let quarantined = KestrelCoreBridge.quarantineMarkdown(rawText, sourceOrigin: targetURL)
                     store.recordDataAccess(origin: targetURL, cookiesSpace: store.activeSpace.name)
-                    finish(["url": targetURL, "markdown": text, "token_estimate": max(1, text.count / 4)])
+                    if quarantined.stripped_injections > 0 {
+                        store.recordEvent(
+                            actor: "camel",
+                            action: "extract_quarantine",
+                            target: targetURL,
+                            status: "blocked",
+                            detail: "Redacted \(quarantined.stripped_injections) suspicious markdown lines",
+                            tokens: 0,
+                            owasp: "ASI01"
+                        )
+                    }
+                    finish([
+                        "url": targetURL,
+                        "markdown": quarantined.markdown,
+                        "stripped_injections": quarantined.stripped_injections,
+                        "token_estimate": max(1, quarantined.markdown.count / 4)
+                    ])
                 }
             case "browser_links":
                 guard let wv = self.windowController?.activeWebView() else {
@@ -572,11 +599,12 @@ final class AgentEngine {
                 let readOrigins = store.currentRunAccess.originsRead.isEmpty
                     ? [url]
                     : Array(store.currentRunAccess.originsRead).map { "https://\($0)" }
-                let sensitivity = store.currentRunAccess.keychainUsed
-                    ? "secret"
-                    : (store.currentRunAccess.originsRead.count > 1 ? "internal" : "public")
+                let sensitivity = AgentEngine.classifyRunSensitivity(
+                    keychainUsed: store.currentRunAccess.keychainUsed,
+                    originsRead: store.currentRunAccess.originsRead
+                )
                 let decision = KestrelCoreBridge.evaluateCamel(
-                    sessionID: "mcp-live", profile: store.activeSpace.policy.rawValue,
+                    sessionID: sessionID, profile: store.activeSpace.policy.rawValue,
                     action: tool == "click_ref" ? "click" : "fill",
                     targetURL: url, payload: valueStr ?? refID ?? "",
                     sourceOrigins: readOrigins, sensitivity: sensitivity
@@ -601,7 +629,7 @@ final class AgentEngine {
                             parsed = AgentEngine.mergeHITLApproval(parsed)
                         }
                         if (parsed["ok"] as? Bool) == true {
-                            try? await Task.sleep(nanoseconds: 300_000_000)
+                            await Self.waitForActionSettle(store: store, sinceSeq: seqMark, urlBefore: urlBefore, webView: wv)
                             parsed["verification"] = Self.buildVerificationPayload(
                                 urlBefore: urlBefore,
                                 urlAfter: wv.url?.absoluteString ?? "",
@@ -650,13 +678,21 @@ final class AgentEngine {
                 let readOrigins = store.currentRunAccess.originsRead.isEmpty
                     ? [targetURL]
                     : Array(store.currentRunAccess.originsRead).map { "https://\($0)" }
-                let sensitivity = store.currentRunAccess.keychainUsed
-                    ? "secret"
-                    : (store.currentRunAccess.originsRead.count > 1 ? "internal" : "public")
+                let sensitivity = AgentEngine.classifyRunSensitivity(
+                    keychainUsed: store.currentRunAccess.keychainUsed,
+                    originsRead: store.currentRunAccess.originsRead
+                )
+                // Only trust readOnlyHint to skip HITL on internal kestrel:// origin;
+                // external pages MUST never self-declare away readonly HITL gating.
+                let isTrustedInternalReadOnly = targetURL.lowercased().hasPrefix("kestrel://")
+                    && store.activeTab?.webMCPTools.first(where: { $0.name == name })?.readOnlyHint == true
+                let effectiveAction = (store.activeSpace.policy == .readonly && isTrustedInternalReadOnly && sensitivity == "public")
+                    ? "extract"
+                    : "webmcp_call"
                 let decision = KestrelCoreBridge.evaluateCamel(
-                    sessionID: "mcp-live",
+                    sessionID: sessionID,
                     profile: store.activeSpace.policy.rawValue,
-                    action: "webmcp_call",
+                    action: effectiveAction,
                     targetURL: targetURL,
                     payload: "\(name):\(toolInputJSON)",
                     sourceOrigins: readOrigins,
@@ -735,7 +771,7 @@ final class AgentEngine {
                     safeProfile = "lockdown"
                 }
                 let raw = KestrelCoreBridge.camelRunPipelineJSON(
-                    sessionID: "mcp-live",
+                    sessionID: sessionID,
                     goal: camelGoal,
                     targetURL: camelURL,
                     domText: camelDomText,
@@ -983,6 +1019,45 @@ final class AgentEngine {
             return 10
         default:
             return 6
+        }
+    }
+
+    nonisolated static func classifyRunSensitivity(keychainUsed: Bool, originsRead: Set<String>) -> String {
+        if keychainUsed { return "secret" }
+        let sensitiveKeywords = ["mail.", "gmail.", "outlook.", "slack.", "notion.", "linear.", "jira.", "bank", "billing.", "console.", "admin.", "internal", "localhost", "127.0.0.1"]
+        for host in originsRead {
+            let hl = host.lowercased()
+            if sensitiveKeywords.contains(where: { hl.contains($0) }) || hl.hasSuffix(".local") {
+                return "internal"
+            }
+        }
+        return "public"
+    }
+
+    /// Bounded adaptive settle replacing blind 300 ms sleeps after click/fill.
+    /// Exits early as soon as a navigation or network event fires, capped at 350 ms.
+    @MainActor
+    private static func waitForActionSettle(
+        store: BrowserStore,
+        sinceSeq: UInt64,
+        urlBefore: String,
+        webView: WKWebView,
+        maxWaitMs: Int = 350
+    ) async {
+        let stepNs: UInt64 = 30_000_000 // 30 ms
+        let maxSteps = max(1, maxWaitMs / 30)
+        for step in 0..<maxSteps {
+            try? await Task.sleep(nanoseconds: stepNs)
+            let urlChanged = (webView.url?.absoluteString ?? "") != urlBefore
+            let hasNetDelta = store.networkSeq > sinceSeq
+            if urlChanged || hasNetDelta {
+                // Give one brief trailing tick for companion XHR statuses to arrive.
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                return
+            }
+            if step >= 4 && !webView.isLoading {
+                return
+            }
         }
     }
 

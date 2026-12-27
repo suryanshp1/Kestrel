@@ -4,11 +4,23 @@ import Foundation
 enum KestrelWebScripts {
     /// W3C WebMCP imperative client runtime (document.modelContext.registerTool).
     /// Deliberately skips deprecated declarative HTML form attributes (W3C PR #338).
+    /// Enforces immutable registration per origin, inputSchema required-key validation,
+    /// readOnlyHint metadata, and catalogEpoch deltas to prevent shadow-registry poisoning.
     static let webMCPBridgeJS = #"""
     (() => {
       'use strict';
       if (window.document && window.document.modelContext) return;
       const registry = new Map();
+      let catalogEpoch = 0;
+
+      function fnv1aHex(str) {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < str.length; i++) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 0x01000193);
+        }
+        return (h >>> 0).toString(16).padStart(8, '0');
+      }
 
       function registerTool(def) {
         if (!def || typeof def.name !== 'string' || typeof def.execute !== 'function') {
@@ -22,32 +34,64 @@ enum KestrelWebScripts {
             throw new DOMException('WebMCP disabled in iframe without allow="tools"', 'SecurityError');
           }
         }
+        if (registry.has(def.name)) {
+          throw new DOMException('WebMCP tool already registered: ' + def.name, 'InvalidModificationError');
+        }
+        const inputSchema = def.inputSchema || { type: 'object' };
+        const readOnlyHint = Boolean(def.annotations && def.annotations.readOnlyHint);
+        let schemaHash = '00000000';
+        try {
+          schemaHash = fnv1aHex(JSON.stringify(inputSchema));
+        } catch (_) {}
         registry.set(def.name, {
           name: def.name,
           description: String(def.description || ''),
-          inputSchema: def.inputSchema || { type: 'object' },
+          inputSchema,
           outputSchema: def.outputSchema || null,
+          readOnlyHint,
+          schemaHash,
           origin: location.origin,
           execute: def.execute
         });
+        catalogEpoch += 1;
         if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kestrelWebMCP) {
           window.webkit.messageHandlers.kestrelWebMCP.postMessage({
             type: 'register',
-            tool: { name: def.name, description: String(def.description || ''), origin: location.origin }
+            catalogEpoch,
+            tool: {
+              name: def.name,
+              description: String(def.description || ''),
+              origin: location.origin,
+              readOnlyHint,
+              schemaHash
+            }
           });
         }
       }
 
       function listTools() {
-        return Array.from(registry.values()).map(({ name, description, inputSchema, outputSchema, origin }) => ({
-          name, description, inputSchema, outputSchema, origin
+        return Array.from(registry.values()).map(({ name, description, inputSchema, outputSchema, readOnlyHint, schemaHash, origin }) => ({
+          name, description, inputSchema, outputSchema, readOnlyHint, schemaHash, origin
         }));
+      }
+
+      function getCatalogEpoch() {
+        return catalogEpoch;
       }
 
       async function invokeTool(name, input) {
         const entry = registry.get(name);
         if (!entry) throw new Error('WebMCP tool not found: ' + name);
-        const result = await entry.execute(input || {});
+        const args = (input && typeof input === 'object') ? input : {};
+        if (entry.inputSchema && entry.inputSchema.type === 'object') {
+          const reqKeys = Array.isArray(entry.inputSchema.required) ? entry.inputSchema.required : [];
+          for (const k of reqKeys) {
+            if (!(k in args) || args[k] === undefined) {
+              throw new TypeError('WebMCP inputSchema missing required key: ' + k);
+            }
+          }
+        }
+        const result = await entry.execute(args);
         if (entry.outputSchema && entry.outputSchema.type === 'object' && result && typeof result === 'object') {
           const reqKeys = Array.isArray(entry.outputSchema.required) ? entry.outputSchema.required : [];
           for (const k of reqKeys) {
@@ -59,7 +103,7 @@ enum KestrelWebScripts {
         return result;
       }
 
-      const api = Object.freeze({ registerTool, listTools, invokeTool });
+      const api = Object.freeze({ registerTool, listTools, invokeTool, getCatalogEpoch });
       try {
         Object.defineProperty(document, 'modelContext', { value: api, writable: false, configurable: false });
       } catch (_) {}
@@ -95,8 +139,47 @@ enum KestrelWebScripts {
             const r = el.getBoundingClientRect();
             if (r.width === 0 || r.height === 0) return false;
             if (viewportOnly && (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw)) return false;
-            const cs = getComputedStyle(el);
+            const view = el.ownerDocument?.defaultView || window;
+            const cs = view.getComputedStyle(el);
             return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+          };
+          const resolveLabel = (el) => {
+            const direct = el.getAttribute('aria-label');
+            if (direct && direct.trim()) return direct.trim();
+            const labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy) {
+              const doc = el.ownerDocument || document;
+              const parts = labelledBy.split(/\\s+/).map((id) => doc.getElementById(id)?.innerText || '').join(' ').trim();
+              if (parts) return parts;
+            }
+            if (el.id) {
+              const doc = el.ownerDocument || document;
+              const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+              if (lbl && lbl.innerText && lbl.innerText.trim()) return lbl.innerText.trim();
+            }
+            return (el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title') || '').trim();
+          };
+          const stateTags = (el) => {
+            const tags = [];
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') tags.push('disabled');
+            if (el.checked || el.getAttribute('aria-checked') === 'true') tags.push('checked');
+            if (el.getAttribute('aria-expanded') === 'true') tags.push('expanded');
+            if (el.getAttribute('aria-selected') === 'true') tags.push('selected');
+            return tags.length ? ' [' + tags.join(',') + ']' : '';
+          };
+          // Stable WeakMap refs prevent positional renumbering from invalidating diff_from_epoch.
+          const refMap = window.__kestrelNodeRefs || (window.__kestrelNodeRefs = new WeakMap());
+          let nextRef = Number(window.__kestrelNextRef || 1);
+          const getStableRef = (el) => {
+            let ref = refMap.get(el);
+            if (!ref) {
+              ref = '@e' + (nextRef++);
+              refMap.set(el, ref);
+            }
+            if (el.getAttribute('data-kestrel-ref') !== ref) {
+              el.setAttribute('data-kestrel-ref', ref);
+            }
+            return ref;
           };
           const epoch = Number(window.__kestrelSnapshotEpoch || 0) + 1;
           window.__kestrelSnapshotEpoch = epoch;
@@ -104,28 +187,45 @@ enum KestrelWebScripts {
             ? (window.__kestrelSnapshotCache[diffFromEpoch] || null)
             : null;
           const q = query ? query.toLowerCase() : null;
+          const selector = 'a,button,input,select,textarea,[contenteditable="true"],[role="button"],[role="link"],[role="textbox"],[role="combobox"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="option"]';
+          const rawNodes = [];
+          const seen = new Set();
+          const collect = (root, depth) => {
+            if (!root || depth > 4 || rawNodes.length >= 1024) return;
+            root.querySelectorAll(selector).forEach((el) => {
+              if (!seen.has(el)) { seen.add(el); rawNodes.push(el); }
+            });
+            root.querySelectorAll('*').forEach((el) => {
+              if (el.shadowRoot) collect(el.shadowRoot, depth + 1);
+              if (el.tagName === 'IFRAME') {
+                try { if (el.contentDocument) collect(el.contentDocument, depth + 1); } catch (_) {}
+              }
+            });
+          };
+          collect(document, 0);
           const all = [];
-          const selector = 'a,button,input,select,textarea,[role="button"],[role="link"]';
-          document.querySelectorAll('[data-kestrel-ref]').forEach((el) => el.removeAttribute('data-kestrel-ref'));
-          document.querySelectorAll(selector).forEach((el) => {
+          rawNodes.forEach((el) => {
             if (skip.has(el.tagName) || !isVisible(el)) return;
-            const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
+            const label = resolveLabel(el).replace(/\\s+/g, ' ').slice(0, 72);
             if (!label) return;
             if (q && !label.toLowerCase().includes(q)) return;
-            all.push({ el, label, role: el.getAttribute('role') || el.tagName.toLowerCase() });
+            all.push({ el, label, role: el.getAttribute('role') || el.tagName.toLowerCase(), states: stateTags(el) });
           });
           const total = all.length;
           const slice = all.slice(offset, offset + limit);
           const items = [];
           const currMap = {};
-          slice.forEach((entry, i) => {
-            const ref = '@e' + (offset + i + 1);
-            entry.el.setAttribute('data-kestrel-ref', ref);
-            const sig = `${entry.role}|${entry.label}`;
+          slice.forEach((entry) => {
+            const ref = getStableRef(entry.el);
+            const sig = `${entry.role}|${entry.label}|${entry.states}`;
             currMap[ref] = sig;
             if (prevMap && prevMap[ref] === sig) return;
-            items.push(`${ref} ${entry.role} "${entry.label}"`);
+            items.push(`${ref} ${entry.role} "${entry.label}"${entry.states}`);
           });
+          window.__kestrelNextRef = nextRef;
+          const removedRefs = prevMap
+            ? Object.keys(prevMap).filter((k) => !(k in currMap))
+            : [];
           window.__kestrelSnapshotCache = window.__kestrelSnapshotCache || {};
           window.__kestrelSnapshotCache[epoch] = currMap;
           const keys = Object.keys(window.__kestrelSnapshotCache);
@@ -139,6 +239,7 @@ enum KestrelWebScripts {
             offset,
             has_more: (offset + limit) < total,
             diff_applied: Boolean(prevMap),
+            removed_refs: removedRefs,
             refs: items,
             ax_text: items.join('\\n'),
             excerpt: text,
@@ -155,7 +256,28 @@ enum KestrelWebScripts {
         const prevHeight = document.documentElement.scrollHeight;
         const delta = Math.min(\(px), 4000) * (\(dir) === 'up' ? -1 : 1);
         window.scrollBy({ top: delta, behavior: 'instant' });
-        await new Promise((r) => setTimeout(r, 450));
+        // Adaptive MutationObserver settle: exits early when DOM goes quiet instead of blind 450 ms sleep.
+        await new Promise((resolve) => {
+          let settled = false;
+          let quietTimer = null;
+          let sawMutation = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            obs.disconnect();
+            clearTimeout(hardTimer);
+            clearTimeout(quietTimer);
+            resolve();
+          };
+          const obs = new MutationObserver(() => {
+            sawMutation = true;
+            clearTimeout(quietTimer);
+            quietTimer = setTimeout(finish, 120);
+          });
+          obs.observe(document.documentElement, { childList: true, subtree: true });
+          quietTimer = setTimeout(() => { if (!sawMutation) finish(); }, 200);
+          const hardTimer = setTimeout(finish, 650);
+        });
         return JSON.stringify({
           ok: true,
           scroll_y: Math.round(window.scrollY),
@@ -246,14 +368,33 @@ enum KestrelWebScripts {
     })();
     """#
 
-    /// Iterative DOM-to-Markdown extractor stripping scripts, styles, SVGs, and ARIA noise.
+    /// Iterative main-content-first DOM-to-Markdown extractor stripping scripts, styles, SVGs,
+    /// nav/aside/footer boilerplate, and ARIA noise before hitting the 16 KB char budget.
     /// Avoids recursion so deeply nested SPAs never blow the JS call stack.
     static let extractMarkdownJS = #"""
     (() => {
       const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS', 'IFRAME']);
+      const boilerplate = new Set(['NAV', 'ASIDE', 'FOOTER']);
       const blocks = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'UL', 'OL', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE', 'TR', 'TABLE']);
+      let root = document.querySelector('article') || document.querySelector('main');
+      if (!root && document.body) {
+        let best = document.body;
+        let bestScore = 0;
+        document.querySelectorAll('section, div, main, article').forEach((el) => {
+          if (skip.has(el.tagName) || boilerplate.has(el.tagName)) return;
+          const pCount = el.querySelectorAll(':scope > p').length;
+          const textLen = (el.innerText || '').length;
+          const score = pCount * 120 + Math.min(textLen, 4000) * 0.2;
+          if (score > bestScore && textLen > 200) {
+            bestScore = score;
+            best = el;
+          }
+        });
+        root = best;
+      }
+      if (!root) root = document.body || document.documentElement;
       const out = [];
-      const stack = [{ node: document.body || document.documentElement, exit: false }];
+      const stack = [{ node: root, exit: false }];
       let charCount = 0;
       const limit = 16000;
       const push = (s) => {
@@ -272,7 +413,7 @@ enum KestrelWebScripts {
         }
         if (node.nodeType !== 1) continue;
         const tag = node.tagName.toUpperCase();
-        if (skip.has(tag) || node.getAttribute('aria-hidden') === 'true') continue;
+        if (skip.has(tag) || boilerplate.has(tag) || node.getAttribute('aria-hidden') === 'true') continue;
         if (frame.exit) {
           if (tag === 'CODE' && node.parentElement?.tagName !== 'PRE') push('`');
           else if (tag === 'PRE') push('\n```\n');
@@ -1027,6 +1168,34 @@ enum KestrelWebScripts {
     })();
     """#
 
+    private static let findRefHelperJS = """
+      const findRefEl = (ref) => {
+        const sel = '[data-kestrel-ref="' + CSS.escape(ref) + '"]';
+        const search = (root, depth) => {
+          if (!root || depth > 4) return null;
+          const hit = root.querySelector(sel);
+          if (hit) return hit;
+          const all = root.querySelectorAll('*');
+          for (const node of all) {
+            if (node.shadowRoot) {
+              const nested = search(node.shadowRoot, depth + 1);
+              if (nested) return nested;
+            }
+            if (node.tagName === 'IFRAME') {
+              try {
+                if (node.contentDocument) {
+                  const nested = search(node.contentDocument, depth + 1);
+                  if (nested) return nested;
+                }
+              } catch (_) {}
+            }
+          }
+          return null;
+        };
+        return search(document, 0);
+      };
+    """
+
     static func preflightRefJS(
         _ refID: String,
         isFill: Bool = false,
@@ -1047,7 +1216,8 @@ enum KestrelWebScripts {
           if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
             return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
           }
-          const el = document.querySelector('[data-kestrel-ref="' + CSS.escape(ref) + '"]');
+        \(findRefHelperJS)
+          const el = findRefEl(ref);
           if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
           const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
           if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
@@ -1081,7 +1251,8 @@ enum KestrelWebScripts {
           if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
             return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
           }
-          const el = document.querySelector('[data-kestrel-ref="' + CSS.escape(ref) + '"]');
+        \(findRefHelperJS)
+          const el = findRefEl(ref);
           if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
           const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
           if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
@@ -1095,10 +1266,12 @@ enum KestrelWebScripts {
           if (r.width === 0 || r.height === 0) {
             return JSON.stringify({ ok: false, reason: 'hidden' });
           }
-          if (!force && typeof document.elementFromPoint === 'function') {
-            let top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          const doc = el.ownerDocument || document;
+          const view = doc.defaultView || window;
+          if (!force && typeof doc.elementFromPoint === 'function') {
+            let top = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
             while (top && top !== el && !el.contains(top)) {
-              const cs = getComputedStyle(top);
+              const cs = view.getComputedStyle(top);
               if (cs.pointerEvents !== 'none') {
                 const blocker = (top.tagName || '').toLowerCase() + (top.id ? '#' + top.id : '');
                 return JSON.stringify({ ok: false, reason: 'occluded', occluded_by: blocker });
@@ -1132,7 +1305,8 @@ enum KestrelWebScripts {
           if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
             return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
           }
-          const el = document.querySelector('[data-kestrel-ref="' + CSS.escape(ref) + '"]');
+        \(findRefHelperJS)
+          const el = findRefEl(ref);
           if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
           const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
           if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
@@ -1143,12 +1317,13 @@ enum KestrelWebScripts {
           }
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
           el.focus();
+          const doc = el.ownerDocument || document;
           if (el.isContentEditable) {
-            if (document.activeElement !== el) {
+            if (doc.activeElement !== el) {
               return JSON.stringify({ ok: false, reason: 'focus_failed' });
             }
-            document.execCommand('selectAll', false, null);
-            document.execCommand('insertText', false, val);
+            doc.execCommand('selectAll', false, null);
+            doc.execCommand('insertText', false, val);
             const matched = (el.textContent || '').trim() === val.trim();
             return JSON.stringify({ ok: matched, reason: matched ? 'filled' : 'value_rejected', value_matched: matched, actual_length: el.type === 'password' ? null : (el.textContent || '').length });
           }

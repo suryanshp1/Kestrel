@@ -68,6 +68,9 @@ char *kestrel_camel_quarantine_extract(const char *raw_dom_text, const char *all
 /* Detects indirect prompt injection patterns (CometJacking, base64 exfil, hidden instruction overrides). */
 char *kestrel_camel_scan_text(const char *text, const char *source_origin);
 
+/* Quarantines readable markdown line-by-line, replacing flagged instruction patterns with a redaction marker. */
+char *kestrel_camel_quarantine_markdown(const char *markdown, const char *source_origin);
+
 /* Returns the active audit JSONL log file path (respects KESTREL_AUDIT_PATH). */
 char *kestrel_audit_log_path(void);
 

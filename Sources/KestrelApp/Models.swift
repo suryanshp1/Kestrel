@@ -219,6 +219,8 @@ struct WebMCPTool: Identifiable, Codable, Sendable {
     let name: String
     let description: String
     let origin: String
+    var readOnlyHint: Bool = false
+    var schemaHash: String = ""
 }
 
 struct ApprovalRequest: Identifiable, Sendable {
