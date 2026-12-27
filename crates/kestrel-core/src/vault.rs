@@ -86,7 +86,7 @@ fn derive_key_legacy_v1(passphrase: &str, salt: &[u8; 16], rounds: u32) -> [u8; 
     let mut digest = h.finalize();
     for i in 1..rounds {
         let mut round = Sha256::new();
-        round.update(&digest);
+        round.update(digest);
         round.update(salt);
         round.update(i.to_le_bytes());
         digest = round.finalize();

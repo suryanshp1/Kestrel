@@ -69,7 +69,7 @@ fn main() {
             opts.allow_private_network = allow_private;
             opts.max_time_secs = 15;
             match http_client::fetch_checked(&target, &opts) {
-                Ok((code, final_url, html)) if code >= 200 && code < 400 => {
+                Ok((code, final_url, html)) if (200..400).contains(&code) => {
                     match dump {
                         "markdown" | "md" => println!("{}", router::html_to_markdown(&html, 16000)),
                         "ax" => {
@@ -108,7 +108,7 @@ fn main() {
         "status" => {
             let stats = shield::get_stats();
             let verify = camel::audit_verify();
-            let sock_live = mcp::socket_path().exists();
+            let sock_live = mcp::is_socket_live();
             let out = json!({
                 "name": "kestrel",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -172,7 +172,7 @@ fn main() {
                         }
                     };
                     match vault::decrypt_vault(&env_obj, &pass) {
-                        Ok(pt) => println!("{}", pt),
+                        Ok(pt) => print!("{}", pt),
                         Err(e) => {
                             eprintln!("vault decrypt error: {}", e);
                             std::process::exit(1);

@@ -41,8 +41,7 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
 
-      - name: Run clippy (advisory until baseline warnings are resolved)
-        continue-on-error: true
+      - name: Run clippy
         run: cargo clippy --workspace --all-targets
 
       - name: Run Rust workspace tests

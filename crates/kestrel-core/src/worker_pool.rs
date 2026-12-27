@@ -210,7 +210,7 @@ fn execute_single(
 
     let status = if decision.needs_visual_fallback {
         "fallback_required"
-    } else if http_status >= 200 && http_status < 400 {
+    } else if (200..400).contains(&http_status) {
         "ok"
     } else {
         "error"

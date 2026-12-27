@@ -444,7 +444,7 @@ struct KestrelCoreTests {
 
     @Test @MainActor func agentEngineResetsDataAccessOnlyOnFirstActiveRun() {
         let store = BrowserStore()
-        let engine = AgentEngine(store: store)
+        let engine = AgentEngine(store: store, startSocket: false)
         store.recordDataAccess(origin: "https://stale.example/page", keychain: true, cookiesSpace: "Work", blocked: false)
         #expect(store.currentRunAccess.originsRead.contains("stale.example"))
 

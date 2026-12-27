@@ -55,7 +55,7 @@ Kestrel uses a **Dual-Lane Hybrid Architecture** that separates interactive huma
 | File | Responsibility |
 | --- | --- |
 | `main.rs` | CLI commands (`status`, `fetch`, `filters`, `shield`, `ext-audit`, `vault`, `redteam`, `bench`, `pin`, `pipeline`) |
-| `mcp.rs` | MCP server over stdio, `0600` Unix socket, `--slim` (8 core tools vs 20 full), and optional token-guarded loopback `--http` |
+| `mcp.rs` | MCP server over stdio, `0600` Unix socket, `--slim` (8 core tools vs 24 full), and optional token-guarded loopback `--http` |
 | `bidi.rs` | Origin- and token-guarded WebDriver BiDi WebSocket server (`127.0.0.1` only) |
 
 ### `Sources/KestrelApp` (Highlights)

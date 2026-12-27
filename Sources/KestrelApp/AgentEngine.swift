@@ -75,9 +75,11 @@ final class AgentEngine {
         set { pendingApprovalHandler = newValue }
     }
 
-    init(store: BrowserStore) {
+    init(store: BrowserStore, startSocket: Bool = true) {
         self.store = store
-        startLocalMCPSocket()
+        if startSocket {
+            startLocalMCPSocket()
+        }
     }
 
     func attach(windowController: MainWindowController) {

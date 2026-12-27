@@ -14,12 +14,15 @@ fn from_c_str(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
+/// Frees a NUL-terminated C string previously returned by a `kestrel_*` function.
+///
+/// # Safety
+/// `ptr` must either be null or have been returned by `kestrel_*` via `CString::into_raw`
+/// and must not be freed more than once.
 #[no_mangle]
-pub extern "C" fn kestrel_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn kestrel_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        unsafe {
-            let _ = CString::from_raw(ptr);
-        }
+        let _ = CString::from_raw(ptr);
     }
 }
 

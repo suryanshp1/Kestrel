@@ -13,7 +13,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
   <a href="https://github.com/kestrel-browser/kestrel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kestrel-browser/kestrel/ci.yml?style=flat-square&label=CI&color=68B0A1" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-181A1D?style=flat-square" alt="License: Apache-2.0" /></a>
   <a href="#prerequisites"><img src="https://img.shields.io/badge/macOS-15.4%2B%20Apple%20Silicon-181A1D?style=flat-square" alt="macOS 15.4+ Apple Silicon" /></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/OWASP%20ASI01--10-12%2F12%20pass-68B0A1?style=flat-square" alt="OWASP ASI01-ASI10: 12/12 pass" /></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/OWASP%20ASI01--10-17%2F17%20pass-68B0A1?style=flat-square" alt="OWASP ASI01-ASI10: 17/17 pass" /></a>
   <a href="#verification"><img src="https://img.shields.io/badge/telemetry-0%20B-68B0A1?style=flat-square" alt="Zero telemetry" /></a>
 </p>
 
@@ -31,7 +31,7 @@ System WebKit + native AppKit for humans. `adblock-rust` + CaMeL taint-tracking 
 
 | Footprint | Memory (idle) | Shield Lookup | CLI Startup | OWASP ASI01–ASI10 | Telemetry |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`12 MB` `.app` · `5.4 MB` `.dmg`** | **`~43 MB` RSS** | **`1.85 µs` / lookup** | **`20 ms`** | **`12/12` (`0%` exploit)** | **`0 B`** |
+| **`11 MB` `.app` · `5 MB` `.dmg`** | **`~43–53 MB` RSS** | **`4.54 µs` / lookup** | **`18 ms`** | **`17/17` (`0%` exploit)** | **`0 B`** |
 
 </div>
 
@@ -84,7 +84,7 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 ## Quick Start
 
 ```bash
-# 1. Run Rust (42/42), Swift Testing (37/37), and isolated OWASP red-team tests
+# 1. Run Rust (56/56), Swift Testing (45/45), and isolated OWASP red-team tests
 make test
 
 # 2. Build signed app bundle (dist/Kestrel.app) and DMG (dist/Kestrel-0.1.0-arm64.dmg)
@@ -141,7 +141,7 @@ Attach Claude Code, Cursor, or Codex to Kestrel's `0600` Unix socket (`~/Library
 export KESTREL_MCP_TOKEN="$(openssl rand -hex 32)"
 kestrel mcp --http --port 3000 --slim
 
-# Origin-guarded WebDriver BiDi RFC 6455 server (127.0.0.1 only, pre-upgrade Bearer/?token= auth)
+# Origin-guarded WebDriver BiDi RFC 6455 server (127.0.0.1 only, pre-upgrade Authorization: Bearer auth)
 kestrel bidi 9222
 ```
 
@@ -190,9 +190,9 @@ kestrel pin /Applications/Kestrel.app/Contents/MacOS/kestrel             # ASI04
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| `cargo test --workspace` | **`42/42`** | `29` `kestrel-core` + `13` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
-| `make test-swift` | **`37/37`** | Swift Testing on both Xcode and CLT-only macOS: DevTools formatters, sidebar resize clamping/collapse, Network status enrichment, safe cURL stub, `toolbarTrafficLightSafeInset`, `OmniboxView`, `FuzzyMatcher`, `${ENV_VAR}` fail-closed template resolution, network/shield/console ring buffers, tab isolation, JS escaping, Rust bridge. |
-| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint, Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA, OWASP ASI01–ASI10 (`12/12`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~23 ms`), and `telemetry_bytes: 0`. |
+| `cargo test --workspace` | **`56/56`** | `42` `kestrel-core` + `14` `kestrel-cli`: shield compilation, URL guard, CaMeL taint policy/pipeline, path-isolated & cross-process `flock` audit chain integrity, proxy `407` auth, PBKDF2 vault v2 + v1 compat, RFC 6455 WebSocket framing, strict BiDi origin & pre-upgrade token guards, GFM Markdown tables/lists, MCP tool registry & `isError` propagation, worker pool, and extension auditor. |
+| `make test-swift` | **`45/45`** | Swift Testing on both Xcode and CLT-only macOS: DevTools formatters, sidebar resize clamping/collapse, Network status enrichment, safe cURL stub, `toolbarTrafficLightSafeInset`, `OmniboxView`, `FuzzyMatcher`, `${ENV_VAR}` fail-closed template resolution, network/shield/console ring buffers, tab isolation, JS escaping, Rust bridge. |
+| `./scripts/verify-metrics.sh` | **Pass** | `.app`/`.dmg` footprint, Hardened Runtime signature, `adblock-rust` `< 15 µs` SLA, OWASP ASI01–ASI10 (`17/17`, `0%` exploit rate), SHA-256 binary pin, CLI startup (`~18 ms`), and `telemetry_bytes: 0`. |
 | `make verify-web` | **Pass** | Confirms `Resources/web/` renders cleanly across `1440`, `1024`, `768`, `390`, and `320px`. |
 
 > [!NOTE]

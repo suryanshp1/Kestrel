@@ -236,7 +236,7 @@ pub fn audit_log_path() -> PathBuf {
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        return p;
+        p
     }
     #[cfg(not(test))]
     {
@@ -601,6 +601,7 @@ fn update_hash_field(hasher: &mut Sha256, field: &str) {
     hasher.update(field.as_bytes());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_entry_hash(
     prev_hash: &str,
     id: &str,
