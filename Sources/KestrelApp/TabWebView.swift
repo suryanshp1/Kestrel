@@ -258,6 +258,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var tlsCertificatesByHost: [String: SiteCertificateSummary] = [:]
     private var tlsCertificateOrder: [String] = []
     private var pendingMainFrameEndpoint: TLSEndpoint?
+    private var lastMainFrameMIMEType: String?
+    private var lastMainFrameMIMEURL: URL?
     private var lastTLSInterstitial: (endpoint: TLSEndpoint, expiresAt: Date)?
     static let mediaStateMinInterval: TimeInterval = 0.15
     private var mediaFrameTracker = MediaFrameTracker()
@@ -443,11 +445,24 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.onDownloadImage = { [weak self] x, y in
             guard let self else { return }
             let js = KestrelWebScripts.imageURLAtPointJS(x: x, y: y)
-            self.webView.evaluateJavaScript(js) { [weak self] result, _ in
+            self.webView.evaluateJavaScript(js) { [weak self] result, error in
                 guard let self else { return }
-                let raw = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let jsText = result as? String
+                let errDetail = error.map { err -> String in
+                    let ns = err as NSError
+                    let msg = ns.userInfo["WKJavaScriptExceptionMessage"] as? String
+                    return msg ?? ns.localizedDescription
+                }
                 Task { @MainActor [weak self] in
-                    self?.startImageDownload(rawURL: raw)
+                    guard let self else { return }
+                    let resolved = Self.resolveImageDownloadCandidate(
+                        jsResult: jsText,
+                        jsError: errDetail,
+                        mainFrameURL: self.lastMainFrameMIMEURL,
+                        mainFrameMIMEType: self.lastMainFrameMIMEType,
+                        pageURL: self.webView.url
+                    )
+                    self.startImageDownload(rawURL: resolved.url, fallbackReason: resolved.errorDetail)
                 }
             }
         }
@@ -1172,6 +1187,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             decisionHandler(.cancel)
             return
         }
+        if navigationResponse.isForMainFrame {
+            lastMainFrameMIMEType = navigationResponse.response.mimeType?.lowercased()
+            lastMainFrameMIMEURL = navigationResponse.response.url
+        }
         if !navigationResponse.canShowMIMEType {
             decisionHandler(.download)
             return
@@ -1187,6 +1206,29 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         store?.downloadManager.attach(download, suggestedSourceURL: navigationResponse.response.url?.absoluteString)
     }
 
+    /// Resolves an image download URL from `imageURLAtPointJS`, falling back to `pageURL`
+    /// when WebKit blocks JS execution under `Content-Security-Policy: sandbox` (e.g.
+    /// standalone Google Drive `drive.usercontent.google.com/download` image responses).
+    static func resolveImageDownloadCandidate(
+        jsResult: String?,
+        jsError: String?,
+        mainFrameURL: URL?,
+        mainFrameMIMEType: String?,
+        pageURL: URL?
+    ) -> (url: String, errorDetail: String?) {
+        let trimmed = jsResult?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            return (trimmed, nil)
+        }
+        let mime = mainFrameMIMEType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if mime.hasPrefix("image/"),
+           let pageURL,
+           (mainFrameURL == nil || mainFrameURL == pageURL) {
+            return (pageURL.absoluteString, nil)
+        }
+        return ("", jsError)
+    }
+
     static func makeImageDownloadRequest(for url: URL, pageURL: URL?) -> URLRequest {
         var request = URLRequest(url: url)
         if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -1197,10 +1239,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         return request
     }
 
-    func startImageDownload(rawURL: String) {
+    func startImageDownload(rawURL: String, fallbackReason: String? = nil) {
         let validation = DownloadManager.validateImageDownloadURL(rawURL)
         guard validation.allowed, let url = validation.url else {
-            let reason = validation.reason ?? "Unable to resolve image URL"
+            let reason = fallbackReason ?? validation.reason ?? "Unable to resolve image URL"
             store?.recordEvent(
                 actor: "download",
                 action: "image_blocked",

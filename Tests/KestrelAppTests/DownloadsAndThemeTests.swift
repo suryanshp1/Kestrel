@@ -168,6 +168,55 @@ struct DownloadsAndThemeTests {
         #expect(!DownloadManager.validateImageDownloadURL("https://example.com/img.png\r\nX-Injected:1").allowed)
     }
 
+    @Test @MainActor func resolveImageDownloadCandidateHandlesCSPSandboxImageDocuments() {
+        let driveURL = URL(string: "https://drive.usercontent.google.com/download?id=abc123&export=view")!
+
+        // 1. JS succeeded -> prefer resolved JS URL over main-frame fallback.
+        let fromJS = TabWebViewHost.resolveImageDownloadCandidate(
+            jsResult: "https://cdn.example.com/photo.webp",
+            jsError: nil,
+            mainFrameURL: driveURL,
+            mainFrameMIMEType: "text/html",
+            pageURL: driveURL
+        )
+        #expect(fromJS.url == "https://cdn.example.com/photo.webp")
+        #expect(fromJS.errorDetail == nil)
+
+        // 2. CSP: sandbox blocked JS on standalone image/* response -> fall back to pageURL.
+        let sandboxFallback = TabWebViewHost.resolveImageDownloadCandidate(
+            jsResult: nil,
+            jsError: "Cannot execute JavaScript in this document",
+            mainFrameURL: driveURL,
+            mainFrameMIMEType: "image/jpeg",
+            pageURL: driveURL
+        )
+        #expect(sandboxFallback.url == driveURL.absoluteString)
+        #expect(sandboxFallback.errorDetail == nil)
+
+        // 3. Stale MIME type for a different URL must NOT be used.
+        let otherURL = URL(string: "https://example.com/page.html")!
+        let staleMIME = TabWebViewHost.resolveImageDownloadCandidate(
+            jsResult: nil,
+            jsError: "Cannot execute JavaScript in this document",
+            mainFrameURL: driveURL,
+            mainFrameMIMEType: "image/jpeg",
+            pageURL: otherURL
+        )
+        #expect(staleMIME.url.isEmpty)
+        #expect(staleMIME.errorDetail == "Cannot execute JavaScript in this document")
+
+        // 4. Non-image document with JS error surfaces the JS error cleanly.
+        let htmlError = TabWebViewHost.resolveImageDownloadCandidate(
+            jsResult: "",
+            jsError: "Cannot execute JavaScript in this document",
+            mainFrameURL: otherURL,
+            mainFrameMIMEType: "text/html",
+            pageURL: otherURL
+        )
+        #expect(htmlError.url.isEmpty)
+        #expect(htmlError.errorDetail == "Cannot execute JavaScript in this document")
+    }
+
     @Test @MainActor func imageDownloadRequestAddsRefererOnlyForHTTP() {
         let httpImg = URL(string: "https://cdn.example.com/img.jpg")!
         let httpPage = URL(string: "https://portal.example.com/admit-card")!
