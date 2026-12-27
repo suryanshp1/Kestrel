@@ -2,19 +2,45 @@ import AppKit
 import Network
 import WebKit
 
+/// Breaks the WebKit-to-host IPC cost for internal `kestrel://` dashboards by caching
+/// validated static asset bytes in memory (total bundle payload is ~136 KB).
+private final class StaticAssetCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: Data] = [:]
+    private let maxEntries = 32
+
+    func data(forKey key: String) -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func set(_ data: Data, forKey key: String) {
+        lock.lock(); defer { lock.unlock() }
+        if entries.count >= maxEntries && entries[key] == nil {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = data
+    }
+}
+
 /// Custom `kestrel://` URL scheme handler serving Taste-Skill 2.6 internal workspace assets
 /// including `kestrel://start` and `kestrel://webmcp-demo`.
 final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
     private let webRoot: URL
+    private let canonicalRootPath: String
+    private static let assetCache = StaticAssetCache()
 
     override init() {
+        let root: URL
         if let bundleRes = Bundle.main.resourceURL?.appendingPathComponent("web"),
            FileManager.default.fileExists(atPath: bundleRes.appendingPathComponent("index.html").path) {
-            self.webRoot = bundleRes
+            root = bundleRes
         } else {
-            self.webRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 .appendingPathComponent("Resources/web")
         }
+        self.webRoot = root
+        self.canonicalRootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
         super.init()
     }
 
@@ -35,13 +61,19 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
         } else if rel.isEmpty || ["start", "shields", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
-        let canonicalRoot = webRoot.standardizedFileURL.resolvingSymlinksInPath()
-        let fileURL = canonicalRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
-        guard fileURL.path.hasPrefix(canonicalRoot.path + "/") else {
+        let fileURL = webRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
+        guard fileURL.path.hasPrefix(canonicalRootPath + "/") else {
             urlSchemeTask.didFailWithError(URLError(.noPermissionsToReadFile))
             return
         }
-        guard let data = try? Data(contentsOf: fileURL) else {
+        let cacheKey = fileURL.path
+        let data: Data
+        if let cached = Self.assetCache.data(forKey: cacheKey) {
+            data = cached
+        } else if let loaded = try? Data(contentsOf: fileURL) {
+            Self.assetCache.set(loaded, forKey: cacheKey)
+            data = loaded
+        } else {
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
@@ -179,7 +211,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let config = existingConfig ?? WKWebViewConfiguration()
         config.websiteDataStore = store.dataStore(for: space)
         config.setURLSchemeHandler(schemeHandler, forURLScheme: "kestrel")
-        config.preferences.inactiveSchedulingPolicy = .none
+        // Throttle background JS timers/rendering on human tabs to cut idle CPU & battery use;
+        // keep agent-owned tabs unthrottled so automated DOM/network waits don't stall.
+        config.preferences.inactiveSchedulingPolicy = tab.isAgentOwned ? .none : .throttle
         config.preferences.isElementFullscreenEnabled = true
         config.defaultWebpagePreferences.allowsContentJavaScript = !tab.isLockdown
         if !space.isEphemeral, #available(macOS 15.4, *),

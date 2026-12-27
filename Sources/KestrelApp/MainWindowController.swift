@@ -364,6 +364,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         store.onHibernateTab = { [weak self] tabID in
             self?.evictHostForHibernation(tabID: tabID)
         }
+        store.hibernationVeto = { [weak self] tabID in
+            guard let self else { return true }
+            if self.fullscreenState.owningTabID == tabID { return true }
+            if !self.store.isPrivate && self.agentEngine.activeTaskCount > 0,
+               self.store.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true {
+                return true
+            }
+            guard let wv = self.hosts[tabID]?.webView else { return false }
+            if wv.cameraCaptureState != .none || wv.microphoneCaptureState != .none {
+                return true
+            }
+            let playbackState: WKMediaPlaybackState = await withCheckedContinuation { cont in
+                wv.requestMediaPlaybackState { state in
+                    cont.resume(returning: state)
+                }
+            }
+            return playbackState == .playing
+        }
         if !store.isPrivate {
             agentEngine.onApprovalRequested = { [weak self] req in
                 ApprovalSheetPresenter.present(request: req, over: self?.window)

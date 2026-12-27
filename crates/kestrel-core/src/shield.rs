@@ -5,7 +5,7 @@ use adblock::request::Request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Instant;
 
 pub const MAX_WK_SLOTS: usize = 5;
@@ -216,6 +216,10 @@ pub const DEFAULT_SCRIPTLET_JS: &str = r#"(() => {
 pub struct ShieldState {
     pub engine: Engine,
     pub content_rule_slots: Vec<String>,
+    /// Joined rule text kept only until the WKContentRuleList slots are materialized or released.
+    /// Warm launches skip `into_content_blocking()` (a second full parse + JSON serialization of
+    /// every rule) when WebKit already holds compiled bytecode for the same rules hash.
+    pending_rules: Option<Arc<str>>,
     pub rules_hash: String,
     pub raw_rule_count: usize,
     pub compiled_rule_count: usize,
@@ -323,6 +327,66 @@ fn try_load_cached_engine(rules_hash: &str) -> Option<Engine> {
     }
 }
 
+/// Rule counts persisted next to the engine cache so warm launches can report stats and the
+/// WKContentRuleList slot count without re-running the content-blocking conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ShieldMeta {
+    raw_rule_count: usize,
+    compiled_rule_count: usize,
+    skipped_rule_count: usize,
+    slot_count: usize,
+}
+
+#[cfg(not(test))]
+fn meta_path(rules_hash: &str) -> Option<std::path::PathBuf> {
+    let path = engine_cache_path(rules_hash)?;
+    Some(path.with_extension("meta.json"))
+}
+
+#[cfg(not(test))]
+fn load_meta(rules_hash: &str) -> Option<ShieldMeta> {
+    let raw = std::fs::read(meta_path(rules_hash)?).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+#[cfg(not(test))]
+fn store_meta(rules_hash: &str, meta: &ShieldMeta) {
+    if let (Some(path), Ok(json)) = (meta_path(rules_hash), serde_json::to_vec(meta)) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Removes engine caches for superseded rule sets. A 7-day grace period avoids ping-pong
+/// rebuilds when the CLI and the app briefly run with different rule sets.
+#[cfg(not(test))]
+fn prune_stale_engine_caches(current_hash: &str) {
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    let Some(dir) = engine_cache_path(current_hash).and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("adblock-") || name.contains(current_hash) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > GRACE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(not(test))]
 fn store_cached_engine(rules_hash: &str, engine: &Engine) {
     if let (Some(path), Some(sum_path)) = (engine_cache_path(rules_hash), engine_checksum_path(rules_hash)) {
@@ -365,31 +429,92 @@ fn build_state(extra_rules: &str, use_defaults: bool) -> (ShieldState, ShieldIni
 }
 
 fn build_state_from_joined(joined: &str, rules_hash: String) -> (ShieldState, ShieldInitSummary) {
+    // Load the cached FlatBuffers engine + rule counts to skip both parses on warm starts.
+    #[cfg(not(test))]
+    let cached = {
+        prune_stale_engine_caches(&rules_hash);
+        try_load_cached_engine(&rules_hash).map(|engine| (engine, load_meta(&rules_hash)))
+    };
+    #[cfg(test)]
+    let cached: Option<(Engine, Option<ShieldMeta>)> = None;
+    build_state_with_cache(joined, rules_hash, cached)
+}
+
+fn build_state_with_cache(
+    joined: &str,
+    rules_hash: String,
+    cached: Option<(Engine, Option<ShieldMeta>)>,
+) -> (ShieldState, ShieldInitSummary) {
     let t0 = Instant::now();
     let raw_rule_count = joined.lines().filter(|l| !l.is_empty()).count();
 
-    // 1. Load cached FlatBuffers engine when available to skip re-parsing on cold starts.
-    #[cfg(not(test))]
-    let cached_engine = try_load_cached_engine(&rules_hash);
-    #[cfg(test)]
-    let cached_engine: Option<Engine> = None;
-
-    let engine = if let Some(eng) = cached_engine {
-        eng
-    } else {
-        let mut engine_set = FilterSet::new(true);
-        engine_set.add_filter_list(joined.to_string(), ParseOptions::default());
-        let eng = Engine::new_with_filter_set(engine_set);
-        #[cfg(not(test))]
-        store_cached_engine(&rules_hash, &eng);
-        eng
+    let (engine, warm_meta) = match cached {
+        Some((engine, meta)) => (engine, meta.filter(|m| m.raw_rule_count == raw_rule_count)),
+        None => {
+            let mut engine_set = FilterSet::new(true);
+            engine_set.add_filter_list(joined.to_string(), ParseOptions::default());
+            let eng = Engine::new_with_filter_set(engine_set);
+            #[cfg(not(test))]
+            store_cached_engine(&rules_hash, &eng);
+            (eng, None)
+        }
     };
 
-    // 2. Compile to Apple WKContentRuleList JSON packed across up to 5 slots (150k rules each).
-    // Note: adblock-rust requires debug=true on FilterSet for into_content_blocking().
+    let state = if let Some(meta) = warm_meta {
+        // Warm path: defer WKContentRuleList JSON until WebKit actually misses its own cache.
+        ShieldState {
+            engine,
+            content_rule_slots: Vec::new(),
+            pending_rules: Some(Arc::from(joined)),
+            rules_hash: rules_hash.clone(),
+            raw_rule_count,
+            compiled_rule_count: meta.compiled_rule_count,
+            skipped_rule_count: meta.skipped_rule_count,
+            slot_count: meta.slot_count.max(1),
+        }
+    } else {
+        let (slots, compiled_rule_count, skipped_rule_count) = convert_to_content_blocking(joined, raw_rule_count);
+        let slot_count = slots.len();
+        #[cfg(not(test))]
+        store_meta(
+            &rules_hash,
+            &ShieldMeta { raw_rule_count, compiled_rule_count, skipped_rule_count, slot_count },
+        );
+        ShieldState {
+            engine,
+            content_rule_slots: slots,
+            pending_rules: None,
+            rules_hash: rules_hash.clone(),
+            raw_rule_count,
+            compiled_rule_count,
+            skipped_rule_count,
+            slot_count,
+        }
+    };
+
+    let summary = ShieldInitSummary {
+        raw_rule_count,
+        compiled_rule_count: state.compiled_rule_count,
+        skipped_rule_count: state.skipped_rule_count,
+        slot_count: state.slot_count,
+        slot_sizes: state.content_rule_slots.iter().map(|s| s.len()).collect(),
+        rules_hash,
+        compile_ms: t0.elapsed().as_millis(),
+        engine_backend: if state.pending_rules.is_some() {
+            "brave/adblock-rust 0.13 (FlatBuffers warm cache, lazy WKContentRuleList)".into()
+        } else {
+            "brave/adblock-rust 0.13 (FlatBuffers + WKContentRuleList)".into()
+        },
+    };
+    (state, summary)
+}
+
+/// Converts rules into WKContentRuleList JSON packed across up to 5 slots (150k rules each).
+/// Note: adblock-rust requires debug=true on FilterSet for into_content_blocking().
+fn convert_to_content_blocking(joined: &str, raw_rule_count: usize) -> (Vec<String>, usize, usize) {
     let mut cb_set = FilterSet::new(true);
     cb_set.add_filter_list(joined.to_string(), ParseOptions::default());
-    let (cb_rules_json_chunks, compiled_rule_count, skipped_rule_count) = match cb_set.into_content_blocking() {
+    match cb_set.into_content_blocking() {
         Ok((cb_rules, _)) => {
             let total = cb_rules.len();
             let mut slots = Vec::new();
@@ -409,32 +534,37 @@ fn build_state_from_joined(joined: &str, rules_hash: String) -> (ShieldState, Sh
             (slots, total, skipped)
         }
         Err(_) => (vec!["[]".to_string()], 0, raw_rule_count),
-    };
+    }
+}
 
-    let slot_sizes: Vec<usize> = cb_rules_json_chunks.iter().map(|s| s.len()).collect();
-    let slot_count = cb_rules_json_chunks.len();
+/// Serializes lazy slot materialization so concurrent WebKit cache misses convert only once.
+static MATERIALIZE_LOCK: Mutex<()> = Mutex::new(());
 
-    let state = ShieldState {
-        engine,
-        content_rule_slots: cb_rules_json_chunks,
-        rules_hash: rules_hash.clone(),
-        raw_rule_count,
-        compiled_rule_count,
-        skipped_rule_count,
-        slot_count,
+/// Materializes deferred WKContentRuleList JSON on first demand. The conversion runs outside
+/// the SHIELD write lock so concurrent `check_url` readers are never blocked by it.
+fn ensure_content_rule_slots() {
+    let _serial = MATERIALIZE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (joined, raw_rule_count, hash) = {
+        let guard = read_or_recover(&SHIELD);
+        match &guard.pending_rules {
+            Some(j) => (Arc::clone(j), guard.raw_rule_count, guard.rules_hash.clone()),
+            None => return,
+        }
     };
+    let converted = convert_to_content_blocking(&joined, raw_rule_count);
+    let mut guard = write_or_recover(&SHIELD);
+    if guard.rules_hash == hash && guard.pending_rules.is_some() {
+        apply_content_rule_slots(&mut guard, converted);
+    }
+}
 
-    let summary = ShieldInitSummary {
-        raw_rule_count,
-        compiled_rule_count,
-        skipped_rule_count,
-        slot_count,
-        slot_sizes,
-        rules_hash,
-        compile_ms: t0.elapsed().as_millis(),
-        engine_backend: "brave/adblock-rust 0.13 (FlatBuffers + WKContentRuleList)".into(),
-    };
-    (state, summary)
+fn apply_content_rule_slots(state: &mut ShieldState, converted: (Vec<String>, usize, usize)) {
+    let (slots, compiled, skipped) = converted;
+    state.slot_count = slots.len();
+    state.compiled_rule_count = compiled;
+    state.skipped_rule_count = skipped;
+    state.content_rule_slots = slots;
+    state.pending_rules = None;
 }
 
 pub fn init_shield(extra_rules: &str, use_defaults: bool) -> ShieldInitSummary {
@@ -469,6 +599,7 @@ pub fn init_shield(extra_rules: &str, use_defaults: bool) -> ShieldInitSummary {
 }
 
 pub fn get_content_rule_slots() -> Vec<String> {
+    ensure_content_rule_slots();
     SHIELD
         .read()
         .map(|s| s.content_rule_slots.clone())
@@ -476,6 +607,7 @@ pub fn get_content_rule_slots() -> Vec<String> {
 }
 
 pub fn get_content_rule_slot(index: usize) -> Option<String> {
+    ensure_content_rule_slots();
     SHIELD
         .read()
         .ok()
@@ -486,10 +618,12 @@ pub fn get_slot_count() -> usize {
     SHIELD.read().map(|s| s.slot_count).unwrap_or(0)
 }
 
+/// Drops Rust-side slot JSON and any deferred rule text once WebKit owns compiled bytecode.
 pub fn release_content_rule_slots() {
     if let Ok(mut guard) = SHIELD.write() {
         guard.content_rule_slots.clear();
         guard.content_rule_slots.shrink_to_fit();
+        guard.pending_rules = None;
     }
 }
 
@@ -630,5 +764,49 @@ mod tests {
     fn init_shield_short_circuits_on_matching_hash() {
         let summary = init_shield("", true);
         assert!(summary.engine_backend.contains("cached hash hit"));
+    }
+
+    #[test]
+    fn warm_cache_defers_content_blocking_until_requested() {
+        let joined = collect_rule_lines("", true).join("\n");
+        let hash = compute_rules_hash(&joined);
+        let (eager, _) = build_state_with_cache(&joined, hash.clone(), None);
+        assert!(eager.pending_rules.is_none());
+        let meta = ShieldMeta {
+            raw_rule_count: eager.raw_rule_count,
+            compiled_rule_count: eager.compiled_rule_count,
+            skipped_rule_count: eager.skipped_rule_count,
+            slot_count: eager.slot_count,
+        };
+
+        let mut set = FilterSet::new(true);
+        set.add_filter_list(joined.clone(), ParseOptions::default());
+        let warm_engine = Engine::new_with_filter_set(set);
+        let (mut lazy, summary) = build_state_with_cache(&joined, hash, Some((warm_engine, Some(meta))));
+
+        assert!(lazy.content_rule_slots.is_empty(), "warm path must not convert eagerly");
+        assert!(lazy.pending_rules.is_some());
+        assert_eq!(lazy.slot_count, eager.slot_count);
+        assert_eq!(lazy.compiled_rule_count, eager.compiled_rule_count);
+        assert!(summary.engine_backend.contains("lazy"));
+
+        let pending = lazy.pending_rules.clone().unwrap();
+        let converted = convert_to_content_blocking(&pending, lazy.raw_rule_count);
+        apply_content_rule_slots(&mut lazy, converted);
+        assert!(lazy.pending_rules.is_none());
+        assert_eq!(lazy.content_rule_slots, eager.content_rule_slots);
+    }
+
+    #[test]
+    fn stale_meta_falls_back_to_eager_conversion() {
+        let joined = collect_rule_lines("", true).join("\n");
+        let hash = compute_rules_hash(&joined);
+        let bogus = ShieldMeta { raw_rule_count: 1, compiled_rule_count: 1, skipped_rule_count: 0, slot_count: 1 };
+        let mut set = FilterSet::new(true);
+        set.add_filter_list(joined.clone(), ParseOptions::default());
+        let engine = Engine::new_with_filter_set(set);
+        let (state, _) = build_state_with_cache(&joined, hash, Some((engine, Some(bogus))));
+        assert!(state.pending_rules.is_none());
+        assert!(!state.content_rule_slots.is_empty());
     }
 }

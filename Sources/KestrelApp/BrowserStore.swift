@@ -11,7 +11,15 @@ final class BrowserStore {
     var spaces: [SpaceModel]
     var tabs: [BrowserTabModel] = []
     var activeSpaceID: UUID
-    var activeTabID: UUID?
+    var activeTabID: UUID? {
+        didSet {
+            guard oldValue != activeTabID else { return }
+            // Idle time is measured from when a tab stops being viewed, not from its last navigation;
+            // otherwise a page read for 20 minutes is hibernated seconds after the user switches away.
+            stampActivity(oldValue)
+            stampActivity(activeTabID)
+        }
+    }
     var splitLayout: SplitLayout = .single
     var splitTabIDs: [UUID] = []
     var recentlyClosed: [BrowserTabModel] = []
@@ -39,6 +47,9 @@ final class BrowserStore {
     var onDirty: ((StoreDirtyFlags) -> Void)?
     var onCloseTab: ((UUID) -> Void)?
     var onHibernateTab: ((UUID) -> Void)?
+    /// Async veto consulted before hibernating a tab (visible split pane, media playback,
+    /// camera/mic capture, running agent task). Returning `true` keeps the tab alive.
+    var hibernationVeto: (@MainActor (UUID) async -> Bool)?
     private(set) var latestShieldStats: ShieldStatsDTO = ShieldStatsDTO(
         raw_rule_count: 0, compiled_rule_count: 0, skipped_rule_count: 0,
         slot_count: 1, rules_hash: nil, max_capacity: 750_000, blocked_requests: 0,
@@ -752,23 +763,54 @@ final class BrowserStore {
     }
 
     func hibernateIdleTabs(olderThan seconds: TimeInterval? = nil) {
+        let candidates = hibernationCandidates(olderThan: seconds)
+        guard !candidates.isEmpty else { return }
+        guard let veto = hibernationVeto else {
+            commitHibernation(candidates, olderThan: seconds)
+            return
+        }
+        Task { @MainActor [weak self] in
+            var approved: [UUID] = []
+            for id in candidates where !(await veto(id)) {
+                approved.append(id)
+            }
+            self?.commitHibernation(approved, olderThan: seconds)
+        }
+    }
+
+    /// Tabs eligible for hibernation: not active, not in a visible split pane, not pinned,
+    /// not internal dashboards, not already hibernated, and idle for at least `seconds`.
+    func hibernationCandidates(olderThan seconds: TimeInterval? = nil, now: Date = Date()) -> [UUID] {
         let threshold = seconds ?? TimeInterval(hibernationMinutes * 60)
-        let now = Date()
+        let visible = Set(splitLayout == .single ? [] : splitTabIDs)
+        return tabs.compactMap { tab in
+            if tab.id == activeTabID || visible.contains(tab.id) || tab.isPinned || tab.isHibernated
+                || tab.urlString.hasPrefix("kestrel://") {
+                return nil
+            }
+            return now.timeIntervalSince(tab.lastActiveAt) >= threshold ? tab.id : nil
+        }
+    }
+
+    private func commitHibernation(_ ids: [UUID], olderThan seconds: TimeInterval?) {
+        // Re-validate: the user may have switched tabs or closed some while the veto awaited.
+        let stillEligible = Set(hibernationCandidates(olderThan: seconds))
         var count = 0
-        for i in tabs.indices {
-            if tabs[i].id == activeTabID || tabs[i].isPinned || tabs[i].isHibernated || tabs[i].urlString.hasPrefix("kestrel://") {
-                continue
-            }
-            if now.timeIntervalSince(tabs[i].lastActiveAt) >= threshold {
-                tabs[i].isHibernated = true
-                onHibernateTab?(tabs[i].id)
-                count += 1
-            }
+        for id in ids where stillEligible.contains(id) {
+            guard let i = tabs.firstIndex(where: { $0.id == id }) else { continue }
+            tabs[i].isHibernated = true
+            onHibernateTab?(id)
+            count += 1
         }
         if count > 0 {
             recordEvent(actor: "system", action: "hibernate_tabs", target: "\(count) tabs", status: "ok", detail: "Released WebContent memory for inactive tabs", tokens: 0, owasp: nil)
             onChange?()
         }
+    }
+
+    private func stampActivity(_ id: UUID?) {
+        guard let id, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs[idx].lastActiveAt = Date()
     }
 
     func applyImportedData(_ result: ImportResultDTO) {
@@ -798,13 +840,28 @@ final class BrowserStore {
 
     func updateTab(id: UUID, url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        if let url { tabs[idx].urlString = url }
-        if let title, !title.isEmpty { tabs[idx].title = title }
-        if incrementBlocked > 0 { tabs[idx].blockedCount += incrementBlocked }
-        tabs[idx].lastActiveAt = Date()
-        tabs[idx].isHibernated = false
-        scheduleSave()
-        onChange?()
+        var dirty: StoreDirtyFlags = []
+        if let url {
+            tabs[idx].urlString = url
+            dirty.insert(.tabs)
+        }
+        if let title, !title.isEmpty {
+            tabs[idx].title = title
+            dirty.insert(.tabs)
+        }
+        if incrementBlocked > 0 {
+            tabs[idx].blockedCount += incrementBlocked
+            dirty.insert(.shield)
+        }
+        // Only user/navigation updates refresh activity; blocked tracker pings must not keep idle tabs awake.
+        if dirty.contains(.tabs) {
+            tabs[idx].lastActiveAt = Date()
+            tabs[idx].isHibernated = false
+            scheduleSave()
+        }
+        if !dirty.isEmpty {
+            markDirty(dirty)
+        }
     }
 
     func updateActiveTab(url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
@@ -863,11 +920,14 @@ final class BrowserStore {
     }
 
     private func startHibernationLoop() {
-        hibernationTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.hibernateIdleTabs()
             }
         }
+        // Lets macOS coalesce this wakeup with other timers (App Nap / energy friendly).
+        timer.tolerance = 15
+        hibernationTimer = timer
     }
 
     private func makeTab(spaceID: UUID, title: String, url: String, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false) -> BrowserTabModel {

@@ -133,4 +133,101 @@ struct OptimizationTests {
         let js = DevToolsScripts.evalConsoleExpressionJS("1 + \"a\\nb\"")
         #expect(js.contains(#"1 + \"a\\nb\""#))
     }
+
+    @Test @MainActor func hibernationCandidatesProtectActiveSplitPinnedAndInternalTabs() {
+        let store = BrowserStore(isPrivate: true)
+        let active = store.openTab(urlString: "https://active.example.com", title: "Active")
+        let splitPeer = store.openTab(urlString: "https://split.example.com", title: "Split Peer")
+        let pinned = store.openTab(urlString: "https://pinned.example.com", title: "Pinned", pinned: true)
+        let internalTab = store.openTab(urlString: "kestrel://start#shields", title: "Shields")
+        let idle = store.openTab(urlString: "https://idle.example.com", title: "Idle")
+
+        store.activeTabID = active.id
+        store.splitLayout = .dual
+        store.splitTabIDs = [active.id, splitPeer.id]
+
+        let old = Date().addingTimeInterval(-3600)
+        for i in store.tabs.indices { store.tabs[i].lastActiveAt = old }
+
+        let candidates = store.hibernationCandidates(olderThan: 60)
+        #expect(candidates == [idle.id])
+        #expect(!candidates.contains(active.id))
+        #expect(!candidates.contains(splitPeer.id))
+        #expect(!candidates.contains(pinned.id))
+        #expect(!candidates.contains(internalTab.id))
+        store.shutdown()
+    }
+
+    @Test @MainActor func switchingTabsStampsActivityAndVetoBlocksHibernation() async {
+        let store = BrowserStore(isPrivate: true)
+        let first = store.openTab(urlString: "https://first.example.com", title: "First")
+        let second = store.openTab(urlString: "https://second.example.com", title: "Second")
+        let third = store.openTab(urlString: "https://third.example.com", title: "Third")
+
+        let stale = Date().addingTimeInterval(-3600)
+        for i in store.tabs.indices { store.tabs[i].lastActiveAt = stale }
+
+        // Third tab was active when opened, so switching to `first` stamps `third`.
+        // Re-age `third` afterwards to verify the veto protects an actually-stale background tab.
+        store.activeTabID = first.id
+        store.activeTabID = second.id
+        let firstAfterSwitch = store.tabs.first(where: { $0.id == first.id })!.lastActiveAt
+        #expect(Date().timeIntervalSince(firstAfterSwitch) < 5)
+        if let thirdIdx = store.tabs.firstIndex(where: { $0.id == third.id }) {
+            store.tabs[thirdIdx].lastActiveAt = stale
+        }
+
+        // Third tab is stale; veto protects it from hibernation.
+        var vetoed: [UUID] = []
+        var hibernated: [UUID] = []
+        store.onHibernateTab = { hibernated.append($0) }
+        store.hibernationVeto = { id in
+            vetoed.append(id)
+            return id == third.id
+        }
+        store.hibernateIdleTabs(olderThan: 60)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(vetoed.contains(third.id))
+        #expect(!hibernated.contains(third.id))
+        #expect(!hibernated.contains(first.id))
+        #expect(store.tabs.first(where: { $0.id == third.id })?.isHibernated == false)
+
+        // Without veto, stale tab hibernates cleanly.
+        store.hibernationVeto = { _ in false }
+        store.hibernateIdleTabs(olderThan: 60)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(hibernated == [third.id])
+        #expect(store.tabs.first(where: { $0.id == third.id })?.isHibernated == true)
+        store.shutdown()
+    }
+
+    @Test @MainActor func blockedCountUpdateDoesNotResetIdleOrTriggerTabReload() async {
+        let store = BrowserStore(isPrivate: true)
+        let tab = store.openTab(urlString: "https://ads.example.com", title: "Ads")
+        let stale = Date().addingTimeInterval(-3600)
+        if let idx = store.tabs.firstIndex(where: { $0.id == tab.id }) {
+            store.tabs[idx].lastActiveAt = stale
+            store.tabs[idx].isHibernated = true
+        }
+        var firstBatch: StoreDirtyFlags?
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            var resumed = false
+            store.onDirty = { flags in
+                if !resumed {
+                    resumed = true
+                    firstBatch = flags
+                    cont.resume()
+                }
+            }
+            store.updateTab(id: tab.id, incrementBlocked: 3)
+        }
+
+        let updated = store.tabs.first(where: { $0.id == tab.id })!
+        #expect(updated.blockedCount == 3)
+        #expect(updated.isHibernated == true)
+        #expect(updated.lastActiveAt == stale)
+        #expect(firstBatch == [.shield])
+        store.shutdown()
+    }
 }
