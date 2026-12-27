@@ -398,7 +398,7 @@ pub fn run_http_server(
         let Ok(mut stream) = stream else { continue };
         if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_CONNS {
             active_conns.fetch_sub(1, Ordering::AcqRel);
-            write_http(&mut stream, "503 Service Unavailable", r#"{"error":"Too many connections"}"#);
+            write_http_and_drain(&mut stream, "503 Service Unavailable", r#"{"error":"Too many connections"}"#, 64 * 1024, Duration::from_millis(5));
             continue;
         }
         let tok = token_owned.clone();
@@ -414,7 +414,7 @@ pub fn run_http_server(
             });
         if spawned.is_err() {
             if let Some(ref mut s) = fallback {
-                write_http(s, "503 Service Unavailable", r#"{"error":"Worker thread unavailable"}"#);
+                write_http_and_drain(s, "503 Service Unavailable", r#"{"error":"Worker thread unavailable"}"#, 64 * 1024, Duration::from_millis(5));
             }
         }
     }
@@ -486,8 +486,14 @@ fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_orig
         return;
     }
     if content_len > 1024 * 1024 {
-        drain_small_body(&mut reader, content_len);
-        write_http(&mut stream, "413 Payload Too Large", r#"{"error":"Body exceeds 1MB limit"}"#);
+        // Send 413 cleanly and drain bounded unread bytes so the client reads 413 instead of TCP RST.
+        write_http_and_drain(
+            &mut stream,
+            "413 Payload Too Large",
+            r#"{"error":"Body exceeds 1MB limit"}"#,
+            2 * 1024 * 1024,
+            Duration::from_millis(200),
+        );
         return;
     }
     let mut body = Vec::with_capacity(content_len.min(64 * 1024));
@@ -535,6 +541,31 @@ fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+/// Writes an error response, half-closes the write side, and performs a strictly bounded drain
+/// so BSD/macOS does not send a TCP RST while the peer finishes transmitting its request.
+fn write_http_and_drain(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    max_drain_bytes: usize,
+    timeout: Duration,
+) {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+    write_http(stream, status, body);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut remaining = max_drain_bytes;
+    let mut buf = [0u8; 8192];
+    let deadline = std::time::Instant::now() + timeout;
+    while remaining > 0 && std::time::Instant::now() < deadline {
+        let want = remaining.min(buf.len());
+        match stream.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => remaining = remaining.saturating_sub(n),
+            Err(_) => break,
+        }
+    }
 }
 
 fn extract_markdown_quarantined(html: &str, url: &str) -> Value {
@@ -1033,5 +1064,33 @@ mod tests {
         }
         assert!(!is_socket_live_at(&stale));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_413_returns_status_without_rst() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "a".repeat(32);
+        let tok_srv = token.clone();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http_conn(stream, false, &tok_srv, &[]);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let body = vec![b'x'; 1024 * 1024 + 64];
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            addr.port(),
+            token,
+            body.len()
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        client.write_all(&body).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        handle.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "unexpected response: {}", resp);
     }
 }

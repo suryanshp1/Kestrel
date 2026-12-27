@@ -4,7 +4,8 @@ use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Instant;
 
@@ -240,7 +241,7 @@ pub const DEFAULT_SCRIPTLET_JS: &str = r#"(() => {
 "#;
 
 pub struct ShieldState {
-    pub engine: Engine,
+    pub engine: Arc<Engine>,
     pub content_rule_slots: Vec<String>,
     /// Joined rule text kept only until the WKContentRuleList slots are materialized or released.
     /// Warm launches skip `into_content_blocking()` (a second full parse + JSON serialization of
@@ -253,9 +254,69 @@ pub struct ShieldState {
     pub slot_count: usize,
 }
 
-static BLOCKED_REQUESTS: AtomicU64 = AtomicU64::new(0);
-static TOTAL_CHECKS: AtomicU64 = AtomicU64::new(0);
-static TOTAL_CHECK_NANOS: AtomicU64 = AtomicU64::new(0);
+/// 128-byte aligned per-thread-hash stat shard (matches Apple Silicon cache-line size)
+/// to eliminate false sharing across concurrent `check_url` callers.
+#[repr(align(128))]
+struct StatShard {
+    blocked_requests: AtomicU64,
+    total_checks: AtomicU64,
+    total_check_nanos: AtomicU64,
+}
+
+impl StatShard {
+    const fn new() -> Self {
+        Self {
+            blocked_requests: AtomicU64::new(0),
+            total_checks: AtomicU64::new(0),
+            total_check_nanos: AtomicU64::new(0),
+        }
+    }
+}
+
+const STAT_SHARDS: usize = 64;
+static STAT_TABLE: [StatShard; STAT_SHARDS] = [const { StatShard::new() }; STAT_SHARDS];
+static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
+static SHIELD_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TL_SHARD: usize = NEXT_SHARD_IDX.fetch_add(1, Ordering::Relaxed) & (STAT_SHARDS - 1);
+    static TL_ENGINE: RefCell<Option<(u64, Arc<Engine>)>> = const { RefCell::new(None) };
+}
+
+fn reset_stat_shards() {
+    for s in &STAT_TABLE {
+        s.blocked_requests.store(0, Ordering::Relaxed);
+        s.total_checks.store(0, Ordering::Relaxed);
+        s.total_check_nanos.store(0, Ordering::Relaxed);
+    }
+}
+
+fn read_stat_totals() -> (u64, u64, u64) {
+    let mut blocked = 0u64;
+    let mut checks = 0u64;
+    let mut nanos = 0u64;
+    for s in &STAT_TABLE {
+        blocked = blocked.saturating_add(s.blocked_requests.load(Ordering::Relaxed));
+        checks = checks.saturating_add(s.total_checks.load(Ordering::Relaxed));
+        nanos = nanos.saturating_add(s.total_check_nanos.load(Ordering::Relaxed));
+    }
+    (blocked, checks, nanos)
+}
+
+#[inline]
+fn with_current_engine<R>(f: impl FnOnce(&Engine) -> R) -> R {
+    let gen = SHIELD_GEN.load(Ordering::Acquire);
+    TL_ENGINE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if !matches!(slot.as_ref(), Some((cached_gen, _)) if *cached_gen == gen) {
+            let guard = read_or_recover(&SHIELD);
+            let current_gen = SHIELD_GEN.load(Ordering::Acquire);
+            *slot = Some((current_gen, Arc::clone(&guard.engine)));
+        }
+        let (_, engine) = slot.as_ref().expect("TL_ENGINE populated");
+        f(engine)
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShieldInitSummary {
@@ -496,7 +557,7 @@ fn build_state_with_cache(
     let state = if let Some(meta) = warm_meta {
         // Warm path: defer WKContentRuleList JSON until WebKit actually misses its own cache.
         ShieldState {
-            engine,
+            engine: Arc::new(engine),
             content_rule_slots: Vec::new(),
             pending_rules: Some(Arc::from(joined)),
             rules_hash: rules_hash.clone(),
@@ -514,7 +575,7 @@ fn build_state_with_cache(
             &ShieldMeta { raw_rule_count, compiled_rule_count, skipped_rule_count, slot_count },
         );
         ShieldState {
-            engine,
+            engine: Arc::new(engine),
             content_rule_slots: slots,
             pending_rules: None,
             rules_hash: rules_hash.clone(),
@@ -639,9 +700,8 @@ pub fn init_shield(extra_rules: &str, use_defaults: bool) -> ShieldInitSummary {
     let old_state = {
         let mut guard = write_or_recover(&SHIELD);
         let old = std::mem::replace(&mut *guard, new_state);
-        BLOCKED_REQUESTS.store(0, Ordering::Relaxed);
-        TOTAL_CHECKS.store(0, Ordering::Relaxed);
-        TOTAL_CHECK_NANOS.store(0, Ordering::Relaxed);
+        SHIELD_GEN.fetch_add(1, Ordering::Release);
+        reset_stat_shards();
         old
     };
     drop(old_state);
@@ -692,18 +752,18 @@ pub fn check_url(url: &str, source_url: &str, request_type: &str) -> ShieldCheck
         }
     };
 
-    // Read lock only: Engine::check_network_request is immutable (&self), so checks run concurrently.
-    let res = {
-        let guard = read_or_recover(&SHIELD);
-        guard.engine.check_network_request(&req)
-    };
+    // Lock-free hot path: reads thread-local Arc<Engine> validated by a single Acquire load.
+    let res = with_current_engine(|engine| engine.check_network_request(&req));
     let nanos = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     let blocked = res.should_block();
-    TOTAL_CHECKS.fetch_add(1, Ordering::Relaxed);
-    TOTAL_CHECK_NANOS.fetch_add(nanos, Ordering::Relaxed);
-    if blocked {
-        BLOCKED_REQUESTS.fetch_add(1, Ordering::Relaxed);
-    }
+    TL_SHARD.with(|&idx| {
+        let shard = &STAT_TABLE[idx];
+        shard.total_checks.fetch_add(1, Ordering::Relaxed);
+        shard.total_check_nanos.fetch_add(nanos, Ordering::Relaxed);
+        if blocked {
+            shard.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        }
+    });
     ShieldCheckResult {
         blocked,
         exception: res.exception.and_then(|e| e.raw_line),
@@ -714,8 +774,7 @@ pub fn check_url(url: &str, source_url: &str, request_type: &str) -> ShieldCheck
 }
 
 pub fn get_cosmetic_resources(page_url: &str) -> CosmeticResources {
-    let guard = read_or_recover(&SHIELD);
-    let resources = guard.engine.url_cosmetic_resources(page_url);
+    let resources = with_current_engine(|engine| engine.url_cosmetic_resources(page_url));
     let mut selectors: Vec<String> = resources.hide_selectors.into_iter().collect();
     selectors.sort();
     let hide_selector_count = selectors.len();
@@ -736,9 +795,7 @@ pub fn get_cosmetic_resources(page_url: &str) -> CosmeticResources {
 
 pub fn get_stats() -> ShieldStats {
     let guard = read_or_recover(&SHIELD);
-    let total_checks = TOTAL_CHECKS.load(Ordering::Relaxed);
-    let total_nanos = TOTAL_CHECK_NANOS.load(Ordering::Relaxed);
-    let blocked_requests = BLOCKED_REQUESTS.load(Ordering::Relaxed);
+    let (blocked_requests, total_checks, total_nanos) = read_stat_totals();
     let avg_lookup_us = if total_checks == 0 {
         0.0
     } else {

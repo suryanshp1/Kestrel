@@ -62,4 +62,22 @@ struct NativeCDPTests {
         let handled = engine.handleCDPCommand(tool: "tabs_list", args: [:], store: store) { _ in }
         #expect(!handled)
     }
+
+    @Test @MainActor func cdpCloseTargetAcceptsCamelCaseTargetId() {
+        let store = BrowserStore(isPrivate: true)
+        let engine = AgentEngine(store: store, startSocket: false)
+        let tab = store.openTab(urlString: "https://example.com", title: "CamelCase")
+
+        let box = ResultBox()
+        let handled = engine.handleCDPCommand(
+            tool: "cdp_close_target",
+            args: ["targetId": tab.id.uuidString],
+            store: store
+        ) { res in
+            box.value = res
+        }
+        #expect(handled)
+        #expect((box.value?["ok"] as? Bool) == true)
+        #expect(!store.tabs.contains(where: { $0.id == tab.id }))
+    }
 }

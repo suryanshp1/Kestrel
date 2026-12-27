@@ -30,7 +30,9 @@ extension AgentEngine {
     ) -> Bool {
         guard tool.hasPrefix("cdp_") else { return false }
 
-        let targetIDStr = (args["target_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Accept both snake_case (`target_id`) and CDP camelCase (`targetId`).
+        let rawTargetID = (args["target_id"] as? String) ?? (args["targetId"] as? String)
+        let targetIDStr = rawTargetID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetUUID = targetIDStr.flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
 
         switch tool {

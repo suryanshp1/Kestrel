@@ -252,6 +252,9 @@ final class AgentEngine {
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = sockPath.utf8CString
         guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+            fputs("[Kestrel] mcp.sock disabled: path length \(bytes.count - 1) exceeds macOS AF_UNIX limit (\(maxLen)). Set a shorter KESTREL_DATA_DIR.\n", stderr)
+            store?.recordEvent(actor: "mcp", action: "socket_error", target: sockPath, status: "blocked", detail: "AF_UNIX sun_path limit exceeded (\(bytes.count - 1) > \(maxLen))", tokens: 0, owasp: nil)
             close(fd); return
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { ptr in
@@ -323,12 +326,18 @@ final class AgentEngine {
     }
 
     private nonisolated func handleMCPClient(fd: Int32, expectedToken: String) {
-        // Bound concurrent socket clients to prevent thread pool exhaustion.
+        // Bound concurrent in-flight MCP tool executions (socket read through response send)
+        // so slow JS/navigation calls cannot accumulate unbounded work on @MainActor.
         guard mcpConnCounter.tryAcquire(limit: 16) else {
-            Darwin.close(fd)
+            AgentEngine.writeAllAndClose(fd: fd, data: Data("{\"ok\":false,\"error\":\"MCP server busy\"}\n".utf8))
             return
         }
-        defer { mcpConnCounter.release() }
+        var handedOffToResponder = false
+        defer {
+            if !handedOffToResponder {
+                mcpConnCounter.release()
+            }
+        }
 
         // Verify peer UID matches current process owner.
         var euid: uid_t = 0
@@ -390,11 +399,16 @@ final class AgentEngine {
         let camelKeys = (args["keys"] as? [String]) ?? []
 
         // Non-blocking response responder: never parks a GCD worker thread on DispatchSemaphore.
+        // Holds the mcpConnCounter slot until the tool actually finishes or times out.
         final class Responder: @unchecked Sendable {
             private let fd: Int32
+            private let counter: ConnectionCounter
             private let lock = NSLock()
             private var done = false
-            init(fd: Int32) { self.fd = fd }
+            init(fd: Int32, counter: ConnectionCounter) {
+                self.fd = fd
+                self.counter = counter
+            }
             func send(_ obj: [String: Any]) {
                 lock.lock()
                 if done { lock.unlock(); return }
@@ -403,9 +417,11 @@ final class AgentEngine {
                 var out = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"ok\":false}".utf8)
                 out.append(0x0a)
                 AgentEngine.writeAllAndClose(fd: fd, data: out)
+                counter.release()
             }
         }
-        let responder = Responder(fd: fd)
+        let responder = Responder(fd: fd, counter: mcpConnCounter)
+        handedOffToResponder = true
         let waitSeconds = Self.mcpTimeoutSeconds(for: tool)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitSeconds) {
             responder.send(["ok": false, "error": "MCP tool timeout"])
