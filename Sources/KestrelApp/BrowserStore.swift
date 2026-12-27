@@ -38,7 +38,13 @@ final class BrowserStore {
 
     var activeHandoff: HandoffState?
     var currentRunAccess = RunDataAccessSummary()
+    nonisolated static let minSiteZoom: Double = 0.5
+    nonisolated static let maxSiteZoom: Double = 3.0
+    nonisolated static let maxSiteZoomHosts: Int = 500
+
     var disabledShieldHosts: Set<String> = []
+    private(set) var siteZoomLevels: [String: Double] = [:]
+    private var siteZoomOrder: [String] = []
     var importedBookmarks: [ImportBookmarkDTO] = []
     var hibernationMinutes: Int
     var hasCompletedOnboarding: Bool
@@ -101,6 +107,7 @@ final class BrowserStore {
         let hasCompletedOnboarding: Bool?
         let themeAccentHex: String?
         let themeAppearance: String?
+        let siteZoomLevels: [String: Double]?
     }
     private static var stateURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -179,6 +186,11 @@ final class BrowserStore {
             }
             self.activeSpaceID = self.spaces.contains(where: { $0.id == saved.activeSpaceID }) ? saved.activeSpaceID : self.spaces[0].id
             self.disabledShieldHosts = Set(saved.disabledShieldHosts)
+            if let savedZooms = saved.siteZoomLevels {
+                let sanitized = Self.sanitizeZoomLevels(savedZooms)
+                self.siteZoomLevels = sanitized
+                self.siteZoomOrder = sanitized.keys.sorted()
+            }
             self.hibernationMinutes = max(1, saved.hibernationMinutes)
             self.hasCompletedOnboarding = saved.hasCompletedOnboarding ?? false
             if let savedHex = saved.themeAccentHex, KestrelTheme.normalizeHex(savedHex) != nil {
@@ -345,7 +357,8 @@ final class BrowserStore {
             hibernationMinutes: hibernationMinutes,
             hasCompletedOnboarding: hasCompletedOnboarding,
             themeAccentHex: themeAccentHex,
-            themeAppearance: themeAppearance.rawValue
+            themeAppearance: themeAppearance.rawValue,
+            siteZoomLevels: siteZoomLevels.isEmpty ? nil : siteZoomLevels
         )
         let targetURL = Self.stateURL
         let encodedData = try? Self.stateEncoder.encode(persisted)
@@ -369,6 +382,58 @@ final class BrowserStore {
 
     func setHibernationMinutes(_ minutes: Int) {
         hibernationMinutes = max(1, min(240, minutes))
+        scheduleSave()
+    }
+
+    nonisolated static func clampedZoom(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return min(maxSiteZoom, max(minSiteZoom, value))
+    }
+
+    nonisolated private static func normalizeZoomHost(_ host: String?) -> String? {
+        guard let trimmed = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    nonisolated static func sanitizeZoomLevels(_ raw: [String: Double]) -> [String: Double] {
+        var out: [String: Double] = [:]
+        for key in raw.keys.sorted() {
+            guard let normKey = normalizeZoomHost(key), let val = raw[key] else { continue }
+            let clamped = clampedZoom(val)
+            guard abs(clamped - 1.0) >= 0.01 else { continue }
+            out[normKey] = clamped
+            if out.count >= maxSiteZoomHosts { break }
+        }
+        return out
+    }
+
+    func zoomLevel(forHost host: String?) -> Double {
+        guard let key = Self.normalizeZoomHost(host),
+              let stored = siteZoomLevels[key] else { return 1.0 }
+        return Self.clampedZoom(stored)
+    }
+
+    func setZoomLevel(_ zoom: Double, forHost host: String?) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        let clamped = Self.clampedZoom(zoom)
+        siteZoomOrder.removeAll { $0 == key }
+        if abs(clamped - 1.0) < 0.01 {
+            siteZoomLevels.removeValue(forKey: key)
+        } else {
+            siteZoomLevels[key] = clamped
+            siteZoomOrder.append(key)
+            while siteZoomLevels.count > Self.maxSiteZoomHosts, let oldest = siteZoomOrder.first {
+                siteZoomOrder.removeFirst()
+                siteZoomLevels.removeValue(forKey: oldest)
+            }
+            if siteZoomLevels.count > Self.maxSiteZoomHosts {
+                let excess = siteZoomLevels.count - Self.maxSiteZoomHosts
+                for k in siteZoomLevels.keys.sorted().prefix(excess) {
+                    siteZoomLevels.removeValue(forKey: k)
+                }
+            }
+        }
         scheduleSave()
     }
 

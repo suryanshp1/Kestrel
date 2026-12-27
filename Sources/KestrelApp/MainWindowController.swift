@@ -244,6 +244,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             self.suggestionsController.dismiss()
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
+        omnibox.onZoomResetClicked = { [weak self] in self?.resetZoom() }
         omnibox.onBookmarkClicked = { [weak self] anchor in self?.toggleBookmarkPopover(relativeTo: anchor) }
         omnibox.onShieldClicked = { [weak self] in self?.toggleSiteShield() }
         omnibox.onExportClicked = { [weak self] anchor in self?.showExportMenu(relativeTo: anchor) }
@@ -755,9 +756,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             if !omnibox.isFocused {
                 omnibox.setURL(tab.urlString, isInternal: isInternal)
             }
+            let zoomHost = URL(string: tab.urlString)?.host
+            let zoom = isInternal ? 1.0 : store.zoomLevel(forHost: zoomHost)
+            omnibox.setZoomLevel(zoom, isInternal: isInternal)
+            if let tabHost = hosts[tab.id], !isInternal, abs(tabHost.webView.pageZoom - zoom) >= 0.005 {
+                tabHost.webView.pageZoom = zoom
+            }
             moreBtn.contentTintColor = tab.isLockdown ? KestrelTheme.danger : KestrelTheme.inkMuted
             syncNavigationControls(for: hosts[tab.id]?.webView)
         } else {
+            omnibox.setZoomLevel(1.0, isInternal: true)
             backBtn.isEnabled = false
             fwdBtn.isEnabled = false
             updateLoadingIndicator(progress: 0)
@@ -1129,12 +1137,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     func adjustZoom(delta: CGFloat) {
-        guard let wv = activeWebView() else { return }
-        wv.pageZoom = min(3.0, max(0.5, wv.pageZoom + delta))
+        guard let tab = store.activeTab,
+              !tab.urlString.hasPrefix("kestrel://"),
+              let wv = activeWebView() else { return }
+        let next = BrowserStore.clampedZoom(Double(wv.pageZoom + delta))
+        wv.pageZoom = next
+        let host = wv.url?.host ?? URL(string: tab.urlString)?.host
+        store.setZoomLevel(next, forHost: host)
+        omnibox.setZoomLevel(next, isInternal: false)
     }
 
     func resetZoom() {
-        activeWebView()?.pageZoom = 1.0
+        guard let tab = store.activeTab else { return }
+        if let wv = activeWebView() {
+            wv.pageZoom = 1.0
+        }
+        let isInternal = tab.urlString.hasPrefix("kestrel://")
+        let host = activeWebView()?.url?.host ?? URL(string: tab.urlString)?.host
+        if !isInternal {
+            store.setZoomLevel(1.0, forHost: host)
+        }
+        omnibox.setZoomLevel(1.0, isInternal: isInternal)
     }
 
     func promptFindInPage() {

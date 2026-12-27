@@ -427,4 +427,122 @@ struct ProductionFeaturesTests {
         #expect(!TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(30), cooldownSeconds: 30))
         #expect(TabWebViewHost.shouldAutoRetryCrash(lastCrashAt: base, now: base.addingTimeInterval(31), cooldownSeconds: 30))
     }
+
+    @Test func siteZoomClampingBoundsAndNonFinite() {
+        #expect(BrowserStore.clampedZoom(0.5) == 0.5)
+        #expect(BrowserStore.clampedZoom(3.0) == 3.0)
+        #expect(BrowserStore.clampedZoom(1.25) == 1.25)
+        #expect(BrowserStore.clampedZoom(0.1) == 0.5)
+        #expect(BrowserStore.clampedZoom(-2.0) == 0.5)
+        #expect(BrowserStore.clampedZoom(4.5) == 3.0)
+        #expect(BrowserStore.clampedZoom(.nan) == 1.0)
+        #expect(BrowserStore.clampedZoom(.infinity) == 1.0)
+        #expect(BrowserStore.clampedZoom(-.infinity) == 1.0)
+    }
+
+    @MainActor
+    @Test func siteZoomPerHostStorageResetAndLowercase() {
+        let store = BrowserStore(isPrivate: true)
+        #expect(store.zoomLevel(forHost: nil) == 1.0)
+        #expect(store.zoomLevel(forHost: "") == 1.0)
+        #expect(store.zoomLevel(forHost: "   ") == 1.0)
+        #expect(store.zoomLevel(forHost: "example.com") == 1.0)
+
+        store.setZoomLevel(1.25, forHost: "Example.COM")
+        #expect(store.zoomLevel(forHost: "example.com") == 1.25)
+        #expect(store.zoomLevel(forHost: "  EXAMPLE.COM ") == 1.25)
+        #expect(store.siteZoomLevels["example.com"] == 1.25)
+
+        store.setZoomLevel(0.1, forHost: "tiny.example")
+        #expect(store.zoomLevel(forHost: "tiny.example") == 0.5)
+
+        store.setZoomLevel(9.0, forHost: "huge.example")
+        #expect(store.zoomLevel(forHost: "huge.example") == 3.0)
+
+        // Reset at 100% (within 0.01 tolerance) removes the stored entry.
+        store.setZoomLevel(1.005, forHost: "EXAMPLE.COM")
+        #expect(store.zoomLevel(forHost: "example.com") == 1.0)
+        #expect(store.siteZoomLevels["example.com"] == nil)
+
+        store.setZoomLevel(1.0, forHost: "tiny.example")
+        #expect(store.siteZoomLevels["tiny.example"] == nil)
+
+        // Invalid hosts are ignored.
+        store.setZoomLevel(1.5, forHost: nil)
+        store.setZoomLevel(1.5, forHost: "   ")
+        #expect(store.siteZoomLevels.count == 1)
+    }
+
+    @MainActor
+    @Test func siteZoomEnforcesMaxHostsCapAndEvictsOldest() {
+        let store = BrowserStore(isPrivate: true)
+        let total = BrowserStore.maxSiteZoomHosts + 20
+        for i in 0..<total {
+            if i == 50 {
+                // Touch host-0 so it moves to the back of the recency order.
+                store.setZoomLevel(1.4, forHost: "host-0.example")
+            }
+            store.setZoomLevel(1.2, forHost: "host-\(i).example")
+        }
+        #expect(store.siteZoomLevels.count == BrowserStore.maxSiteZoomHosts)
+        // host-0 was refreshed, so it must survive eviction.
+        #expect(store.zoomLevel(forHost: "host-0.example") == 1.4)
+        // host-1 through host-20 should be evicted (20 oldest untouched hosts).
+        #expect(store.zoomLevel(forHost: "host-1.example") == 1.0)
+        #expect(store.zoomLevel(forHost: "host-20.example") == 1.0)
+        #expect(store.zoomLevel(forHost: "host-21.example") == 1.2)
+        #expect(store.zoomLevel(forHost: "host-\(total - 1).example") == 1.2)
+    }
+
+    @MainActor
+    @Test func siteZoomPrivateModeDoesNotPersistToDisk() {
+        let stateURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Kestrel/state.json")
+        let existedBefore = FileManager.default.fileExists(atPath: stateURL.path)
+        let bytesBefore = existedBefore ? (try? Data(contentsOf: stateURL)) : nil
+
+        let priv = BrowserStore(isPrivate: true)
+        priv.setZoomLevel(1.5, forHost: "private-only.example")
+        #expect(priv.zoomLevel(forHost: "private-only.example") == 1.5)
+        priv.scheduleSave()
+        priv.saveState(sync: true)
+
+        let existedAfter = FileManager.default.fileExists(atPath: stateURL.path)
+        #expect(existedAfter == existedBefore)
+        if existedBefore {
+            let bytesAfter = try? Data(contentsOf: stateURL)
+            #expect(bytesAfter == bytesBefore)
+        }
+    }
+
+    @Test func siteZoomSanitizeAndOmniboxLabel() {
+        var raw: [String: Double] = [
+            "  ": 1.5,
+            "One.Example": 1.0,
+            "NearOne.Example": 0.995,
+            "Low.Example": 0.2,
+            "High.Example": 4.2,
+            "Bad.Example": .nan,
+            "Mixed.Example": 1.25,
+        ]
+        for i in 0..<520 {
+            raw["z-\(String(format: "%03d", i)).example"] = 1.3
+        }
+        let clean = BrowserStore.sanitizeZoomLevels(raw)
+        #expect(clean.count == BrowserStore.maxSiteZoomHosts)
+        #expect(clean["one.example"] == nil)
+        #expect(clean["nearone.example"] == nil)
+        #expect(clean["bad.example"] == nil)
+        #expect(clean["low.example"] == 0.5)
+        #expect(clean["high.example"] == 3.0)
+        #expect(clean["mixed.example"] == 1.25)
+
+        #expect(OmniboxView.formattedZoomLabel(1.0) == nil)
+        #expect(OmniboxView.formattedZoomLabel(1.005) == nil)
+        #expect(OmniboxView.formattedZoomLabel(0.995) == nil)
+        #expect(OmniboxView.formattedZoomLabel(1.25) == "125%")
+        #expect(OmniboxView.formattedZoomLabel(0.9) == "90%")
+        #expect(OmniboxView.formattedZoomLabel(0.2) == "50%")
+        #expect(OmniboxView.formattedZoomLabel(5.0) == "300%")
+    }
 }

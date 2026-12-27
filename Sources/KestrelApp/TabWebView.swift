@@ -546,9 +546,20 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
-        guard let currentURL = webView.url?.absoluteString,
-              !currentURL.hasPrefix("kestrel://"),
-              store?.isShieldEnabled(for: webView.url?.host) == true else { return }
+        guard let currentURL = webView.url?.absoluteString else { return }
+        if currentURL.hasPrefix("kestrel://") {
+            if abs(webView.pageZoom - 1.0) >= 0.005 {
+                webView.pageZoom = 1.0
+            }
+            return
+        }
+        if let store {
+            let savedZoom = store.zoomLevel(forHost: webView.url?.host)
+            if abs(webView.pageZoom - savedZoom) >= 0.005 {
+                webView.pageZoom = savedZoom
+            }
+        }
+        guard store?.isShieldEnabled(for: webView.url?.host) == true else { return }
         let cosmetic = KestrelCoreBridge.cosmeticResources(for: currentURL)
         if !cosmetic.css.isEmpty,
            let cssData = try? JSONSerialization.data(withJSONObject: [cosmetic.css]),

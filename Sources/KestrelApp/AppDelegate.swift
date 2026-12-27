@@ -170,7 +170,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(NSMenuItem(title: "Cycle Split View (1 / 2 / 4)", action: #selector(cycleSplit), keyEquivalent: "d"))
         viewMenu.addItem(NSMenuItem.separator())
-        viewMenu.addItem(NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+"))
+        let zoomInItem = NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+")
+        zoomInItem.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(zoomInItem)
+        let zoomInEquals = NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "=")
+        zoomInEquals.keyEquivalentModifierMask = [.command]
+        zoomInEquals.isHidden = true
+        zoomInEquals.allowsKeyEquivalentWhenHidden = true
+        viewMenu.addItem(zoomInEquals)
         viewMenu.addItem(NSMenuItem(title: "Zoom Out", action: #selector(zoomOut), keyEquivalent: "-"))
         viewMenu.addItem(NSMenuItem(title: "Actual Size", action: #selector(zoomReset), keyEquivalent: "0"))
         viewMenu.addItem(NSMenuItem.separator())

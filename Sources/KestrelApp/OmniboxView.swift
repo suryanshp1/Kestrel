@@ -25,8 +25,15 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return URLParts(scheme: scheme, host: String(afterScheme), rest: "")
     }
 
+    nonisolated static func formattedZoomLabel(_ zoom: Double) -> String? {
+        let clamped = BrowserStore.clampedZoom(zoom)
+        guard abs(clamped - 1.0) >= 0.01 else { return nil }
+        return "\(Int((clamped * 100.0).rounded()))%"
+    }
+
     private let securityIcon = NSImageView()
     let textField = NSTextField()
+    private let zoomBtn = NSButton()
     private let starBtn = NSButton()
     private let shieldBtn = NSButton()
     private let exportBtn = NSButton()
@@ -40,6 +47,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
     var onMoveSelection: ((Int) -> Bool)?
     var onAcceptSelection: (() -> Bool)?
     var onEndEditing: (() -> Void)?
+    var onZoomResetClicked: (() -> Void)?
     var onBookmarkClicked: ((NSView) -> Void)?
     var onShieldClicked: (() -> Void)?
     var onExportClicked: ((NSView) -> Void)?
@@ -95,6 +103,21 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         textField.delegate = self
         textField.translatesAutoresizingMaskIntoConstraints = false
 
+        zoomBtn.bezelStyle = .recessed
+        zoomBtn.isBordered = false
+        zoomBtn.wantsLayer = true
+        zoomBtn.layer?.cornerRadius = 5
+        zoomBtn.layer?.borderWidth = 0.5
+        zoomBtn.font = KestrelTheme.monoFont(size: 10.5, weight: .medium)
+        zoomBtn.contentTintColor = KestrelTheme.inkMuted
+        zoomBtn.toolTip = "Reset zoom to 100% (⌘0)"
+        zoomBtn.target = self
+        zoomBtn.action = #selector(zoomResetTapped)
+        zoomBtn.setContentHuggingPriority(.required, for: .horizontal)
+        zoomBtn.isHidden = true
+        zoomBtn.translatesAutoresizingMaskIntoConstraints = false
+        zoomBtn.heightAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
+
         starBtn.image = NSImage(systemSymbolName: "star", accessibilityDescription: "Bookmark page")
         starBtn.isBordered = false
         starBtn.contentTintColor = KestrelTheme.inkMuted
@@ -130,7 +153,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         exportBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
         exportBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let trailStack = NSStackView(views: [starBtn, shieldBtn, exportBtn])
+        let trailStack = NSStackView(views: [zoomBtn, starBtn, shieldBtn, exportBtn])
         trailStack.orientation = .horizontal
         trailStack.spacing = 6
         trailStack.alignment = .centerY
@@ -160,6 +183,20 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         layer?.backgroundColor = KestrelTheme.surface.cgColor
         layer?.borderColor = (isEditing ? KestrelTheme.accent : KestrelTheme.hairline).cgColor
         progressLayer.backgroundColor = KestrelTheme.accent.cgColor
+        zoomBtn.contentTintColor = KestrelTheme.inkMuted
+        zoomBtn.layer?.backgroundColor = KestrelTheme.ground.cgColor
+        zoomBtn.layer?.borderColor = KestrelTheme.hairline.cgColor
+    }
+
+    func setZoomLevel(_ zoom: Double, isInternal: Bool) {
+        guard !isInternal, let label = Self.formattedZoomLabel(zoom) else {
+            zoomBtn.isHidden = true
+            zoomBtn.title = ""
+            return
+        }
+        zoomBtn.title = " \(label) "
+        zoomBtn.setAccessibilityLabel("Zoom \(label), click to reset")
+        zoomBtn.isHidden = false
     }
 
     func setURL(_ urlString: String, isInternal: Bool) {
@@ -299,6 +336,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return false
     }
 
+    @objc private func zoomResetTapped() { onZoomResetClicked?() }
     @objc private func bookmarkTapped() { onBookmarkClicked?(starBtn) }
     @objc private func shieldTapped() { onShieldClicked?() }
     @objc private func exportTapped() { onExportClicked?(exportBtn) }
