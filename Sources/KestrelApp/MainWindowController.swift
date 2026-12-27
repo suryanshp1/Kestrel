@@ -15,7 +15,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     let store: BrowserStore
-    private let agentEngine: AgentEngine
+    let agentEngine: AgentEngine
     var onWindowClosed: ((MainWindowController) -> Void)?
     var onNewPrivateWindow: (() -> Void)?
     let extensionHost = ExtensionHost()
@@ -120,6 +120,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     func activeWebView() -> WKWebView? {
         guard let tab = store.activeTab else { return nil }
         return host(for: tab).webView
+    }
+
+    func webView(forTabID id: UUID?) -> WKWebView? {
+        guard let id else { return activeWebView() }
+        guard let tab = store.tabs.first(where: { $0.id == id }) else { return activeWebView() }
+        return host(for: tab).webView
+    }
+
+    func awaitExistingTabLoad(tabID: UUID, timeoutSeconds: Double = 8.0) async -> Bool {
+        guard let tab = store.tabs.first(where: { $0.id == tabID }) else { return false }
+        let tabHost = host(for: tab)
+        let ok = await tabHost.awaitLoadCompletion(timeoutSeconds: timeoutSeconds)
+        if ok && tab.urlString.hasPrefix("kestrel://") {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        return ok
+    }
+
+    func navigateAndAwaitLoad(tabID: UUID, urlString: String, timeoutSeconds: Double = 10.0) async -> Bool {
+        guard let tab = store.tabs.first(where: { $0.id == tabID }) else { return false }
+        let tabHost = host(for: tab)
+        tabHost.load(urlString: urlString)
+        return await tabHost.awaitLoadCompletion(timeoutSeconds: timeoutSeconds)
+    }
+
+    func reloadAndAwaitLoad(tabID: UUID, timeoutSeconds: Double = 10.0) async -> Bool {
+        guard let tab = store.tabs.first(where: { $0.id == tabID }) else { return false }
+        let tabHost = host(for: tab)
+        tabHost.webView.reload()
+        return await tabHost.awaitLoadCompletion(timeoutSeconds: timeoutSeconds)
     }
 
     func openTabAndAwaitLoad(urlString: String, agentOwned: Bool, timeoutSeconds: Double = 8.0) async -> Bool {
@@ -422,6 +452,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         agentDrawer.onKillAll = { [weak self] in self?.triggerKillSwitch() }
         agentDrawer.onExportAudit = { [weak self] in self?.exportAuditLog() }
         agentDrawer.onVerifyAudit = { [weak self] in self?.verifyAuditChain() }
+        agentDrawer.isCDPRunning = { [weak self] in self?.agentEngine.isCDPServerRunning ?? false }
+        agentDrawer.cdpPortProvider = { [weak self] in self?.agentEngine.cdpServerPort ?? 9222 }
+        agentDrawer.onToggleCDP = { [weak self] in
+            guard let self else { return false }
+            if self.agentEngine.isCDPServerRunning {
+                self.agentEngine.stopCDPServer()
+                self.store.recordEvent(actor: "cdp", action: "serve_stop", target: "127.0.0.1:\(self.agentEngine.cdpServerPort)", status: "ok", detail: "Stopped native Kestrel CDP server", tokens: 0, owasp: nil)
+                return false
+            }
+            return self.agentEngine.startCDPServer(port: 9222)
+        }
 
         store.downloadManager.presentSavePanel = { [weak self] suggestedName, defaultDir, completion in
             guard let window = self?.window else {

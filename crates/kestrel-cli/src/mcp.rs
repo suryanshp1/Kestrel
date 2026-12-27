@@ -56,14 +56,16 @@ fn read_mcp_socket_token(sock: &std::path::Path) -> Option<String> {
 fn socket_timeout_for(tool: &str) -> Duration {
     match tool {
         "click_ref" | "fill_ref" | "autofill_login" => Duration::from_secs(45),
-        "navigate" | "batch_extract" | "filters_update" | "handoff_to_human" | "wait_for_selector" => {
-            Duration::from_secs(15)
+        "navigate" | "batch_extract" | "filters_update" | "handoff_to_human" | "wait_for_selector"
+        | "cdp_navigate" | "cdp_create_target" | "cdp_reload" | "cdp_screenshot" | "cdp_print_pdf" => {
+            Duration::from_secs(18)
         }
+        "cdp_eval" | "cdp_get_content" => Duration::from_secs(12),
         _ => Duration::from_secs(8),
     }
 }
 
-enum ForwardResult {
+pub(crate) enum ForwardResult {
     Response(Value),
     TimedOut(String),
     Failed(String),
@@ -87,7 +89,7 @@ fn protocol_error_response(message: &str) -> Value {
 /// Forward a tool invocation to the live Kestrel GUI app over the 0600 Unix domain socket if running.
 /// Returns `TimedOut` instead of falling back to the headless CLI when the GUI accepted the request
 /// but did not respond before the per-tool deadline.
-fn try_forward_to_app(req: &Value) -> ForwardResult {
+pub(crate) fn try_forward_to_app(req: &Value) -> ForwardResult {
     let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
     try_forward_to_socket(&socket_path(), req, socket_timeout_for(tool))
 }

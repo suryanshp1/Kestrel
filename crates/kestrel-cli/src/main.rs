@@ -1,4 +1,5 @@
 mod bidi;
+mod cdp;
 mod mcp;
 mod mcp_tools;
 
@@ -103,6 +104,55 @@ fn main() {
             if let Err(e) = bidi::run_bidi_server(port) {
                 eprintln!("kestrel bidi error: {}", e);
                 std::process::exit(1);
+            }
+        }
+        "cdp" => {
+            let sub = args.get(2).map(String::as_str).unwrap_or("status");
+            match sub {
+                "status" => cdp::run_cdp_status(),
+                "serve" => {
+                    let port: u16 = args
+                        .windows(2)
+                        .find(|w| w[0] == "--port")
+                        .and_then(|w| w[1].parse().ok())
+                        .unwrap_or(9222);
+                    let require_token = args.iter().any(|a| a == "--require-token");
+                    let env_token = env::var("KESTREL_CDP_TOKEN").ok().filter(|s| !s.is_empty());
+                    if let Some(ref tok) = env_token {
+                        if tok.len() < 32 {
+                            eprintln!("kestrel cdp error: KESTREL_CDP_TOKEN must be at least 32 characters");
+                            std::process::exit(1);
+                        }
+                    }
+                    let bearer_token = if let Some(tok) = env_token {
+                        Some(tok)
+                    } else if require_token {
+                        let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+                        eprintln!("Generated ephemeral KESTREL_CDP_TOKEN={}", tok);
+                        Some(tok)
+                    } else {
+                        None
+                    };
+                    let allowed_origins: Vec<String> = env::var("KESTREL_CDP_ALLOWED_ORIGINS")
+                        .unwrap_or_default()
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let opts = cdp::CdpServerOptions {
+                        port,
+                        bearer_token,
+                        allowed_origins,
+                    };
+                    if let Err(e) = cdp::run_cdp_serve(opts) {
+                        eprintln!("kestrel cdp serve error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: kestrel cdp <status|serve [--port 9222] [--require-token]>");
+                    std::process::exit(2);
+                }
             }
         }
         "status" => {
@@ -422,7 +472,7 @@ fn main() {
             }
         }
         _ => {
-            println!("Usage: kestrel <mcp [--slim] [--http --port N]|fetch <url> [--dump markdown|links|ax] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>");
+            println!("Usage: kestrel <mcp [--slim] [--http --port N]|cdp <status|serve [--port 9222] [--require-token]>|fetch <url> [--dump markdown|links|ax] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>");
         }
     }
 }

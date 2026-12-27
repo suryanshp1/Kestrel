@@ -135,15 +135,12 @@ pub fn read_server_frame(stream: &mut impl Read, max_payload: usize) -> io::Resu
     read_frame_inner(stream, max_payload, true)
 }
 
-fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: bool) -> io::Result<WsMessage> {
+fn read_single_frame(stream: &mut impl Read, max_payload: usize, require_masked: bool) -> io::Result<(bool, u8, Vec<u8>)> {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr)?;
     let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0F;
     let masked = (hdr[1] & 0x80) != 0;
-    if !fin || opcode == 0x0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Fragmented WebSocket frames are not supported"));
-    }
     if require_masked && !masked {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "RFC 6455 requires masked client frames"));
     }
@@ -168,7 +165,6 @@ fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: 
     } else {
         None
     };
-    // Read in bounded chunks to avoid allocating full declared max_payload upfront on truncated frames.
     let mut payload = Vec::with_capacity(len.min(64 * 1024));
     let mut remaining = len;
     let mut chunk = [0u8; 8192];
@@ -183,12 +179,53 @@ fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: 
             *b ^= mk[i % 4];
         }
     }
-    match opcode {
-        0x1 => Ok(WsMessage::Text(String::from_utf8_lossy(&payload).into_owned())),
-        0x8 => Ok(WsMessage::Close),
-        0x9 => Ok(WsMessage::Ping(payload)),
-        0xA => Ok(WsMessage::Pong(payload)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported WebSocket opcode")),
+    Ok((fin, opcode, payload))
+}
+
+fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: bool) -> io::Result<WsMessage> {
+    let mut frag_opcode: Option<u8> = None;
+    let mut frag_buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = max_payload.saturating_sub(frag_buf.len());
+        let (fin, opcode, payload) = read_single_frame(stream, remaining, require_masked)?;
+        match opcode {
+            0x8 => return Ok(WsMessage::Close),
+            0x9 => {
+                if frag_opcode.is_none() {
+                    return Ok(WsMessage::Ping(payload));
+                }
+                continue;
+            }
+            0xA => {
+                if frag_opcode.is_none() {
+                    return Ok(WsMessage::Pong(payload));
+                }
+                continue;
+            }
+            0x1 | 0x2 => {
+                if frag_opcode.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected data frame during fragmentation"));
+                }
+                if fin {
+                    return Ok(WsMessage::Text(String::from_utf8_lossy(&payload).into_owned()));
+                }
+                frag_opcode = Some(opcode);
+                frag_buf = payload;
+            }
+            0x0 => {
+                if frag_opcode.is_none() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected continuation frame"));
+                }
+                if frag_buf.len().saturating_add(payload.len()) > max_payload {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Fragmented WebSocket message exceeds limit"));
+                }
+                frag_buf.extend_from_slice(&payload);
+                if fin {
+                    return Ok(WsMessage::Text(String::from_utf8_lossy(&frag_buf).into_owned()));
+                }
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported WebSocket opcode")),
+        }
     }
 }
 

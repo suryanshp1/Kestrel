@@ -141,6 +141,17 @@ extension MainWindowController {
             .init(title: "Hide page element", subtitle: "Element Zapper — click to hide and save rule", shortcut: "", category: "Shield", symbolName: "wand.and.rays", run: { [weak self] in self?.toggleZapper() }),
             .init(title: "Pause idle tabs", subtitle: "Reclaim memory from unused tabs", shortcut: "", category: "Perf", symbolName: "moon.zzz", run: { [weak self] in self?.store.hibernateIdleTabs(olderThan: 0) }),
             .init(title: "Toggle Agent Activity Drawer", subtitle: "Live preview, Network & Workers", shortcut: "⌘⇧A", category: "Automation", symbolName: "sidebar.right", run: { [weak self] in self?.toggleAgentDrawer() }),
+            .init(title: "Toggle Kestrel CDP Server", subtitle: "Connect Playwright & Puppeteer directly (no external install)", shortcut: "", category: "Automation", symbolName: "bolt.horizontal.circle", run: { [weak self] in
+                guard let self else { return }
+                if self.agentEngine.isCDPServerRunning {
+                    self.agentEngine.stopCDPServer()
+                    self.store.recordEvent(actor: "cdp", action: "serve_stop", target: "127.0.0.1:\(self.agentEngine.cdpServerPort)", status: "ok", detail: "Stopped native Kestrel CDP server", tokens: 0, owasp: nil)
+                } else if self.agentEngine.startCDPServer(port: 9222) {
+                    let snippet = "import { chromium } from 'playwright';\nconst browser = await chromium.connectOverCDP('ws://127.0.0.1:9222/devtools/browser');\nconst page = await browser.newPage();\nawait page.goto('https://example.com');"
+                    self.copyToPasteboard(snippet)
+                }
+                self.agentDrawer.reload()
+            }),
             .init(title: "Toggle Developer Tools", subtitle: "Elements, Console, Network & Storage", shortcut: "⌘⌥I", category: "Developer", symbolName: "hammer", run: { [weak self] in self?.toggleDevTools() }),
             .init(title: "Inspect Element", subtitle: "Pick any element to inspect box model & styles", shortcut: "⌘⌥C", category: "Developer", symbolName: "scope", run: { [weak self] in self?.toggleElementPicker() }),
             .init(title: "JavaScript Console", subtitle: "Live logs & REPL evaluator", shortcut: "⌘⌥J", category: "Developer", symbolName: "terminal", run: { [weak self] in self?.openDevTools(tab: .console) }),

@@ -42,13 +42,15 @@ private final class NavigationWaiter: NSObject, WKNavigationDelegate {
 @MainActor
 final class AgentEngine {
     private weak var store: BrowserStore?
-    private weak var windowController: MainWindowController?
+    weak var windowController: MainWindowController?
     private var activityToken: NSObjectProtocol?
     private var offscreenWindow: NSWindow?
     private var activeAgentTasks: Int = 0
     private var socketFD: Int32 = -1
     private var socketToken: String = ""
     private var socketSource: DispatchSourceRead?
+    private(set) var cdpServerProcess: Process?
+    private(set) var cdpServerPort: UInt16 = 9222
     private final class ConnectionCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
@@ -111,6 +113,39 @@ final class AgentEngine {
         store?.recordEvent(actor: "agent", action: "run_end", target: label, status: "ok", detail: "Remaining active tasks: \(activeAgentTasks)", tokens: 0, owasp: nil)
     }
 
+    func startCDPServer(port: UInt16 = 9222) -> Bool {
+        if let proc = cdpServerProcess, proc.isRunning { return true }
+        guard let cli = resolveBundledKestrelCLI() else {
+            store?.recordEvent(actor: "cdp", action: "serve_error", target: "kestrel", status: "blocked", detail: "Built-in kestrel CLI binary not found", tokens: 0, owasp: nil)
+            return false
+        }
+        let proc = Process()
+        proc.executableURL = cli
+        proc.arguments = ["cdp", "serve", "--port", "\(port)"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            cdpServerProcess = proc
+            cdpServerPort = port
+            store?.recordEvent(actor: "cdp", action: "serve_start", target: "127.0.0.1:\(port)", status: "ok", detail: "Native Kestrel CDP server listening", tokens: 0, owasp: nil)
+            return true
+        } catch {
+            store?.recordEvent(actor: "cdp", action: "serve_error", target: "127.0.0.1:\(port)", status: "blocked", detail: error.localizedDescription, tokens: 0, owasp: nil)
+            return false
+        }
+    }
+
+    func stopCDPServer() {
+        guard let proc = cdpServerProcess else { return }
+        if proc.isRunning { proc.terminate() }
+        cdpServerProcess = nil
+    }
+
+    var isCDPServerRunning: Bool {
+        cdpServerProcess?.isRunning == true
+    }
+
     func ensureOffscreenVisualHost(webView: WKWebView) {
         if offscreenWindow == nil {
             let win = NSWindow(
@@ -135,6 +170,7 @@ final class AgentEngine {
             activityToken = nil
         }
         offscreenWindow?.contentView = nil
+        stopCDPServer()
         windowController?.cancelAllPendingNavigations()
         onLiveFrameUpdated?(nil, "HALTED · KILL SWITCH", nil, false)
         if let store {
@@ -380,6 +416,10 @@ final class AgentEngine {
             guard let self, let store = self.store else { finish(["ok": false, "error": "Store unavailable"]); return }
             if store.mdm.disableAgentMode && tool != "shield_stats" && tool != "agent_kill" {
                 finish(["ok": false, "blocked": true, "reason": "Agent mode disabled by MDM policy (KestrelDisableAgentMode)"])
+                return
+            }
+
+            if self.handleCDPCommand(tool: tool, args: args, store: store, finish: finish) {
                 return
             }
 
@@ -866,8 +906,12 @@ final class AgentEngine {
         switch tool {
         case "click_ref", "fill_ref", "autofill_login":
             return 30
+        case "cdp_navigate", "cdp_create_target", "cdp_reload", "cdp_screenshot", "cdp_print_pdf":
+            return 15
         case "navigate", "batch_extract", "filters_update", "handoff_to_human", "wait_for_selector":
             return 12
+        case "cdp_eval", "cdp_get_content":
+            return 10
         default:
             return 6
         }

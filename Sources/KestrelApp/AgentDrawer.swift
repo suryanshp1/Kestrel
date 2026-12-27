@@ -19,6 +19,14 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     private let emptyLabel = NSTextField(labelWithString: "No matching entries yet.")
     private let replayPanel = NSView()
     private let replayText = NSTextField(wrappingLabelWithString: "")
+    private let cdpCard = NSView()
+    private let cdpBadge = NSTextField(labelWithString: "Kestrel CDP · off")
+    private let cdpDetailLabel = NSTextField(wrappingLabelWithString: "Connect Playwright or Puppeteer directly.")
+    private let cdpPrimaryBtn = NSButton(title: "Start CDP", target: nil, action: nil)
+    private let cdpCopyPWBtn = NSButton(title: "Playwright", target: nil, action: nil)
+    private let cdpCopyPPBtn = NSButton(title: "Puppeteer", target: nil, action: nil)
+    private var cdpTopConstraint: NSLayoutConstraint!
+    private var cdpHeightConstraint: NSLayoutConstraint!
     private let policyButton = NSPopUpButton()
     private let modeControl = NSSegmentedControl(labels: ["Activity", "Network", "Workers"], trackingMode: .selectOne, target: nil, action: nil)
     private let filterControl = NSSegmentedControl(labels: ["All", "Blocked", "HITL"], trackingMode: .selectOne, target: nil, action: nil)
@@ -31,6 +39,9 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     var onKillAll: (() -> Void)?
     var onExportAudit: (() -> Void)?
     var onVerifyAudit: (() -> Void)?
+    var onToggleCDP: (() -> Bool)?
+    var isCDPRunning: (() -> Bool)?
+    var cdpPortProvider: (() -> UInt16)?
     var accessSummaryText: String { accessSummaryLabel.stringValue }
 
     init(store: BrowserStore) {
@@ -48,6 +59,8 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         handoffBanner.layer?.borderColor = KestrelTheme.warn.withAlphaComponent(0.55).cgColor
         replayPanel.layer?.backgroundColor = KestrelTheme.surface.cgColor
         replayPanel.layer?.borderColor = KestrelTheme.hairline.cgColor
+        cdpCard.layer?.backgroundColor = KestrelTheme.surface.cgColor
+        cdpCard.layer?.borderColor = KestrelTheme.hairline.cgColor
     }
 
     func updateLiveFrame(_ image: NSImage?, status: String, url: String?, active: Bool) {
@@ -267,8 +280,68 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         handoffTopConstraint = handoffBanner.topAnchor.constraint(equalTo: livePreview.bottomAnchor, constant: 0)
         handoffHeightConstraint = handoffBanner.heightAnchor.constraint(equalToConstant: 0)
         replayHeightConstraint = replayPanel.heightAnchor.constraint(equalToConstant: 0)
+        cdpTopConstraint = cdpCard.topAnchor.constraint(equalTo: modeControl.bottomAnchor, constant: 0)
+        cdpHeightConstraint = cdpCard.heightAnchor.constraint(equalToConstant: 0)
 
-        [border, headerRow, livePreview, handoffBanner, summaryLabel, accessSummaryLabel, tokenBar, modeControl, filterControl, scroll, emptyLabel, replayPanel, actionRow].forEach {
+        cdpCard.wantsLayer = true
+        cdpCard.layer?.backgroundColor = KestrelTheme.surface.cgColor
+        cdpCard.layer?.cornerRadius = 6
+        cdpCard.layer?.borderWidth = 1
+        cdpCard.layer?.borderColor = KestrelTheme.hairline.cgColor
+        cdpCard.clipsToBounds = true
+        cdpCard.isHidden = true
+
+        cdpBadge.font = KestrelTheme.monoFont(size: 10.2, weight: .semibold)
+        cdpBadge.textColor = KestrelTheme.ink
+
+        cdpDetailLabel.font = KestrelTheme.monoFont(size: 9.6)
+        cdpDetailLabel.textColor = KestrelTheme.inkMuted
+        cdpDetailLabel.maximumNumberOfLines = 2
+        cdpDetailLabel.lineBreakMode = .byTruncatingMiddle
+
+        cdpPrimaryBtn.bezelStyle = .rounded
+        cdpPrimaryBtn.controlSize = .small
+        cdpPrimaryBtn.font = KestrelTheme.uiFont(size: 10.5, weight: .medium)
+        cdpPrimaryBtn.target = self
+        cdpPrimaryBtn.action = #selector(cdpPrimaryTapped)
+
+        cdpCopyPWBtn.bezelStyle = .inline
+        cdpCopyPWBtn.font = KestrelTheme.uiFont(size: 10)
+        cdpCopyPWBtn.target = self
+        cdpCopyPWBtn.action = #selector(copyPlaywrightSnippet)
+
+        cdpCopyPPBtn.bezelStyle = .inline
+        cdpCopyPPBtn.font = KestrelTheme.uiFont(size: 10)
+        cdpCopyPPBtn.target = self
+        cdpCopyPPBtn.action = #selector(copyPuppeteerSnippet)
+
+        let cdpHeader = NSStackView(views: [cdpBadge, cdpPrimaryBtn])
+        cdpHeader.orientation = .horizontal
+        cdpHeader.distribution = .equalSpacing
+        cdpHeader.translatesAutoresizingMaskIntoConstraints = false
+
+        let cdpCopyRow = NSStackView(views: [cdpCopyPWBtn, cdpCopyPPBtn])
+        cdpCopyRow.orientation = .horizontal
+        cdpCopyRow.spacing = 8
+        cdpCopyRow.translatesAutoresizingMaskIntoConstraints = false
+
+        cdpDetailLabel.translatesAutoresizingMaskIntoConstraints = false
+        cdpCard.addSubview(cdpHeader)
+        cdpCard.addSubview(cdpDetailLabel)
+        cdpCard.addSubview(cdpCopyRow)
+        NSLayoutConstraint.activate([
+            cdpHeader.topAnchor.constraint(equalTo: cdpCard.topAnchor, constant: 7),
+            cdpHeader.leadingAnchor.constraint(equalTo: cdpCard.leadingAnchor, constant: 8),
+            cdpHeader.trailingAnchor.constraint(equalTo: cdpCard.trailingAnchor, constant: -8),
+            cdpDetailLabel.topAnchor.constraint(equalTo: cdpHeader.bottomAnchor, constant: 4),
+            cdpDetailLabel.leadingAnchor.constraint(equalTo: cdpCard.leadingAnchor, constant: 8),
+            cdpDetailLabel.trailingAnchor.constraint(equalTo: cdpCard.trailingAnchor, constant: -8),
+            cdpCopyRow.topAnchor.constraint(equalTo: cdpDetailLabel.bottomAnchor, constant: 4),
+            cdpCopyRow.leadingAnchor.constraint(equalTo: cdpCard.leadingAnchor, constant: 8),
+            cdpCopyRow.bottomAnchor.constraint(lessThanOrEqualTo: cdpCard.bottomAnchor, constant: -6),
+        ])
+
+        [border, headerRow, livePreview, handoffBanner, summaryLabel, accessSummaryLabel, tokenBar, modeControl, filterControl, cdpCard, scroll, emptyLabel, replayPanel, actionRow].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             contentContainer.addSubview($0)
         }
@@ -312,7 +385,12 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             filterControl.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor),
             filterControl.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor),
 
-            scroll.topAnchor.constraint(equalTo: filterControl.bottomAnchor, constant: 6),
+            cdpTopConstraint,
+            cdpCard.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor),
+            cdpCard.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor),
+            cdpHeightConstraint,
+
+            scroll.topAnchor.constraint(equalTo: cdpCard.bottomAnchor, constant: 6),
             scroll.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 6),
             scroll.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -6),
             scroll.bottomAnchor.constraint(equalTo: replayPanel.topAnchor, constant: -6),
@@ -362,6 +440,16 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     private func applyFilter() {
         let mode = modeControl.selectedSegment
         filterControl.isHidden = (mode != 0)
+        if mode == 2 {
+            cdpCard.isHidden = false
+            cdpTopConstraint.constant = 6
+            cdpHeightConstraint.constant = 84
+            refreshCdpCard()
+        } else {
+            cdpCard.isHidden = true
+            cdpTopConstraint.constant = mode == 0 ? 28 : 0
+            cdpHeightConstraint.constant = 0
+        }
         switch mode {
         case 1:
             displayedNetwork = store.networkLog
@@ -381,6 +469,58 @@ final class AgentDrawerView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             emptyLabel.isHidden = !displayedEvents.isEmpty
         }
         tableView.reloadData()
+    }
+
+    private func refreshCdpCard() {
+        let running = isCDPRunning?() ?? false
+        let port = cdpPortProvider?() ?? 9222
+        let endpoint = "ws://127.0.0.1:\(port)/devtools/browser"
+        if running {
+            cdpBadge.stringValue = "Kestrel CDP · live"
+            cdpBadge.textColor = KestrelTheme.accent
+            cdpDetailLabel.stringValue = endpoint
+            cdpPrimaryBtn.title = "Stop"
+            cdpCopyPWBtn.isHidden = false
+            cdpCopyPPBtn.isHidden = false
+        } else {
+            cdpBadge.stringValue = "Kestrel CDP · ready"
+            cdpBadge.textColor = KestrelTheme.ink
+            cdpDetailLabel.stringValue = "Native WKWebView CDP (no external install)."
+            cdpPrimaryBtn.title = "Start CDP"
+            cdpCopyPWBtn.isHidden = true
+            cdpCopyPPBtn.isHidden = true
+        }
+    }
+
+    @objc private func cdpPrimaryTapped() {
+        _ = onToggleCDP?()
+        refreshCdpCard()
+    }
+
+    @objc private func copyPlaywrightSnippet() {
+        let port = cdpPortProvider?() ?? 9222
+        let snippet = """
+        import { chromium } from 'playwright';
+        const browser = await chromium.connectOverCDP('ws://127.0.0.1:\(port)/devtools/browser');
+        const page = browser.contexts()[0]?.pages()[0] ?? await browser.newPage();
+        await page.goto('https://example.com');
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(snippet, forType: .string)
+        store.recordEvent(actor: "cdp", action: "copy_snippet", target: "playwright", status: "ok", detail: "Copied Kestrel Playwright CDP snippet", tokens: 0, owasp: nil)
+    }
+
+    @objc private func copyPuppeteerSnippet() {
+        let port = cdpPortProvider?() ?? 9222
+        let snippet = """
+        import puppeteer from 'puppeteer';
+        const browser = await puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:\(port)/devtools/browser' });
+        const page = (await browser.pages())[0] ?? await browser.newPage();
+        await page.goto('https://example.com');
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(snippet, forType: .string)
+        store.recordEvent(actor: "cdp", action: "copy_snippet", target: "puppeteer", status: "ok", detail: "Copied Kestrel Puppeteer CDP snippet", tokens: 0, owasp: nil)
     }
 
     @objc private func modeChanged() { hideReplay(); applyFilter() }
