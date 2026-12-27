@@ -1,5 +1,34 @@
 import Foundation
 
+/// Resolves the installed macOS Safari version once so WKWebView sends a standard
+/// `Version/<X.Y> Safari/605.1.15` token (fixes Gmail, Google Workspace, WhatsApp Web, etc.)
+/// while keeping per-Space `customUserAgent` overrides intact.
+enum KestrelUserAgent {
+    nonisolated static let fallbackSafariVersion = "18.6"
+    private nonisolated static let safariInfoPlistPath = "/Applications/Safari.app/Contents/Info.plist"
+
+    nonisolated static func parseSafariVersion(from plistDict: [String: Any]?) -> String {
+        guard let raw = (plistDict?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.count <= 16,
+              raw.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }),
+              !raw.hasPrefix("."),
+              !raw.hasSuffix("."),
+              !raw.contains("..") else {
+            return fallbackSafariVersion
+        }
+        return raw
+    }
+
+    nonisolated static let safariVersion: String = {
+        let dict = NSDictionary(contentsOfFile: safariInfoPlistPath) as? [String: Any]
+        return parseSafariVersion(from: dict)
+    }()
+
+    nonisolated static let applicationNameForUserAgent: String = "Version/\(safariVersion) Safari/605.1.15"
+}
+
 enum AgentPolicy: String, Codable, CaseIterable, Sendable {
     case readonly = "readonly"
     case trusted = "trusted"

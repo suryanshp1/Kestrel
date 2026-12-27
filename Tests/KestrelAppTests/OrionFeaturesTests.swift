@@ -165,4 +165,17 @@ struct OrionFeaturesTests {
         #expect(moved?.spaceID == targetSpace)
         #expect(moved?.parentTabID == nil)
     }
+
+    @Test("KestrelUserAgent parses valid Safari versions and rejects malformed values")
+    func kestrelUserAgentParsing() {
+        #expect(KestrelUserAgent.parseSafariVersion(from: ["CFBundleShortVersionString": "26.2"]) == "26.2")
+        #expect(KestrelUserAgent.parseSafariVersion(from: ["CFBundleShortVersionString": " 18.5.1 "]) == "18.5.1")
+        #expect(KestrelUserAgent.parseSafariVersion(from: nil) == KestrelUserAgent.fallbackSafariVersion)
+        #expect(KestrelUserAgent.parseSafariVersion(from: [:]) == KestrelUserAgent.fallbackSafariVersion)
+        #expect(KestrelUserAgent.parseSafariVersion(from: ["CFBundleShortVersionString": ""]) == KestrelUserAgent.fallbackSafariVersion)
+        #expect(KestrelUserAgent.parseSafariVersion(from: ["CFBundleShortVersionString": "26.2\r\nX-Injected: 1"]) == KestrelUserAgent.fallbackSafariVersion)
+        #expect(KestrelUserAgent.parseSafariVersion(from: ["CFBundleShortVersionString": "..1"]) == KestrelUserAgent.fallbackSafariVersion)
+        #expect(KestrelUserAgent.applicationNameForUserAgent.hasPrefix("Version/"))
+        #expect(KestrelUserAgent.applicationNameForUserAgent.hasSuffix(" Safari/605.1.15"))
+    }
 }

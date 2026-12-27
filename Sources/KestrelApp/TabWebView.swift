@@ -350,6 +350,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let config = existingConfig ?? WKWebViewConfiguration()
         config.websiteDataStore = store.dataStore(for: space)
         config.setURLSchemeHandler(schemeHandler, forURLScheme: "kestrel")
+        if (config.applicationNameForUserAgent ?? "").isEmpty {
+            config.applicationNameForUserAgent = KestrelUserAgent.applicationNameForUserAgent
+        }
         // Throttle background JS timers/rendering on human tabs to cut idle CPU & battery use;
         // keep agent-owned tabs unthrottled so automated DOM/network waits don't stall.
         config.preferences.inactiveSchedulingPolicy = tab.isAgentOwned ? .none : .throttle

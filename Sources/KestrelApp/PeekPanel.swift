@@ -19,6 +19,7 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
         config.setURLSchemeHandler(schemeHandler, forURLScheme: "kestrel")
+        config.applicationNameForUserAgent = KestrelUserAgent.applicationNameForUserAgent
         config.preferences.isElementFullscreenEnabled = true
         config.defaultWebpagePreferences.allowsContentJavaScript = !isLockdown
         for list in ruleLists { config.userContentController.add(list) }

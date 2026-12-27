@@ -335,6 +335,7 @@ struct ProductionFeaturesTests {
         let clearedAll = h.clear(since: nil)
         #expect(clearedAll > 0)
         #expect(h.items.isEmpty)
+        h.flush()
 
         // Seed file directly with invalid schemes; load(from:) must strip them.
         let iso = ISO8601DateFormatter().string(from: base)
