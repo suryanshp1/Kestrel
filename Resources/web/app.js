@@ -20,6 +20,20 @@
   const state = {
     view: 'home',
     isPrivate: false,
+    isDefaultBrowser: false,
+    searchEngine: {
+      preset: 'duckduckgo',
+      customTemplate: '',
+      displayName: 'DuckDuckGo',
+      presets: [
+        { id: 'duckduckgo', name: 'DuckDuckGo', template: 'https://duckduckgo.com/?q=%s' },
+        { id: 'brave', name: 'Brave Search', template: 'https://search.brave.com/search?q=%s' },
+        { id: 'kagi', name: 'Kagi', template: 'https://kagi.com/search?q=%s' },
+        { id: 'startpage', name: 'Startpage', template: 'https://www.startpage.com/sp/search?query=%s' },
+        { id: 'google', name: 'Google', template: 'https://www.google.com/search?q=%s' },
+        { id: 'custom', name: 'Custom', template: '' }
+      ]
+    },
     policy: 'readonly',
     activeSpace: 'Personal',
     activeAgents: 0,
@@ -69,6 +83,8 @@
     disabledShieldHosts: [],
     shieldBlockLog: [],
     workerRuns: [],
+    bookmarks: [],
+    history: [],
     downloads: {
       items: [],
       activeCount: 0,
@@ -81,6 +97,7 @@
       webCacheBytes: 0,
       downloadsMetaBytes: 0,
       downloadsCount: 0,
+      historyCount: 0,
       auditBytes: 0,
       filterCacheBytes: 0,
       customRulesBytes: 0,
@@ -100,7 +117,8 @@
         auditRetentionDays: 14,
         auditMaxBytes: 10485760,
         idleSiteDataDays: 0,
-        clearLogsOnQuit: false
+        clearLogsOnQuit: false,
+        historyRetentionDays: 90
       }
     },
     theme: {
@@ -153,13 +171,15 @@
     if (v === 'agents') return 'automation';
     if (v === 'settings') return 'profiles';
     if (v === 'privacy' || v === 'storage') return 'data';
-    if (['home', 'shields', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
+    if (['home', 'shields', 'bookmarks', 'history', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
     return 'home';
   }
 
   const VIEW_TITLES = {
     home: 'New Tab',
     shields: 'Shields',
+    bookmarks: 'Bookmarks',
+    history: 'History',
     downloads: 'Downloads',
     profiles: 'Profiles',
     data: 'Data & Privacy',
@@ -170,6 +190,8 @@
 
   const VIEW_SCOPES = {
     shields: 'Blocks ads and trackers privately on this Mac.',
+    bookmarks: 'Saved locally on this Mac with zero sync telemetry. Export anytime as Netscape HTML.',
+    history: 'Stored locally on this Mac (capped at 2,500 URLs). Private windows never record history.',
     downloads: 'Track active downloads, open saved files, or choose your save folder.',
     profiles: 'Customize appearance and keep logins, cookies, and history separate.',
     data: 'Delete caches, logs, and browsing data, or set automatic retention to stay light.',
@@ -182,6 +204,10 @@
     if (!incoming || typeof incoming !== 'object') return;
     if (incoming.activeSpace) state.activeSpace = incoming.activeSpace;
     if (typeof incoming.isPrivate === 'boolean') state.isPrivate = incoming.isPrivate;
+    if (typeof incoming.isDefaultBrowser === 'boolean') state.isDefaultBrowser = incoming.isDefaultBrowser;
+    if (incoming.searchEngine && typeof incoming.searchEngine === 'object') {
+      state.searchEngine = { ...state.searchEngine, ...incoming.searchEngine };
+    }
     if (incoming.policy) {
       state.policy = incoming.policy;
       const sel = document.getElementById('policy-select');
@@ -198,6 +224,8 @@
     if (Array.isArray(incoming.disabledShieldHosts)) state.disabledShieldHosts = incoming.disabledShieldHosts;
     if (Array.isArray(incoming.shieldBlockLog)) state.shieldBlockLog = incoming.shieldBlockLog;
     if (Array.isArray(incoming.workerRuns)) state.workerRuns = incoming.workerRuns;
+    if (Array.isArray(incoming.bookmarks)) state.bookmarks = incoming.bookmarks;
+    if (Array.isArray(incoming.history)) state.history = incoming.history;
     if (incoming.theme && typeof incoming.theme === 'object') {
       state.theme = { ...state.theme, ...incoming.theme };
       applyThemeCSS(state.theme);
@@ -226,10 +254,34 @@
     renderTheme();
   };
 
+  window.__kestrelUpdateDefaultBrowser = (isDefault) => {
+    if (typeof isDefault !== 'boolean') return;
+    state.isDefaultBrowser = isDefault;
+    renderDefaultBrowser();
+  };
+
+  window.__kestrelUpdateSearchEngine = (incoming) => {
+    if (!incoming || typeof incoming !== 'object') return;
+    state.searchEngine = { ...state.searchEngine, ...incoming };
+    renderSearchEngine();
+  };
+
   window.__kestrelUpdateDownloads = (incomingDownloads) => {
     if (!incomingDownloads || typeof incomingDownloads !== 'object') return;
     state.downloads = { ...state.downloads, ...incomingDownloads };
     renderDownloads();
+  };
+
+  window.__kestrelUpdateBookmarks = (incomingBookmarks) => {
+    if (!Array.isArray(incomingBookmarks)) return;
+    state.bookmarks = incomingBookmarks;
+    renderBookmarks();
+  };
+
+  window.__kestrelUpdateHistory = (incomingHistory) => {
+    if (!Array.isArray(incomingHistory)) return;
+    state.history = incomingHistory;
+    renderHistory();
   };
 
   window.__kestrelUpdateStorage = (incomingStorage) => {
@@ -748,6 +800,51 @@
     }
   }
 
+  function renderSearchEngine() {
+    const sel = document.getElementById('search-engine-select');
+    const customForm = document.getElementById('search-engine-custom-form');
+    const customInput = document.getElementById('search-engine-custom-template');
+    const saveBtn = document.getElementById('btn-save-search-engine');
+    if (!sel || !customForm || !customInput) return;
+
+    const se = state.searchEngine || {};
+    const preset = String(se.preset || 'duckduckgo');
+    const presets = Array.isArray(se.presets) ? se.presets : [];
+    if (presets.length && sel.options.length !== presets.length) {
+      sel.innerHTML = '';
+      for (const p of presets) {
+        sel.appendChild(el('option', { value: p.id, textContent: p.name }));
+      }
+    }
+    sel.value = preset;
+    sel.disabled = Boolean(state.isPrivate);
+    customInput.value = String(se.customTemplate || '');
+    customInput.disabled = Boolean(state.isPrivate);
+    if (saveBtn) saveBtn.disabled = Boolean(state.isPrivate);
+    customForm.hidden = preset !== 'custom';
+  }
+
+  function renderDefaultBrowser() {
+    const statusEl = document.getElementById('default-browser-status');
+    const btn = document.getElementById('btn-set-default-browser');
+    if (!statusEl || !btn) return;
+    if (state.isPrivate) {
+      statusEl.textContent = 'Unavailable in Private windows';
+      btn.disabled = true;
+      btn.textContent = 'Set as default browser';
+      return;
+    }
+    if (state.isDefaultBrowser) {
+      statusEl.textContent = 'Kestrel is your default browser';
+      btn.disabled = true;
+      btn.textContent = 'Default browser';
+    } else {
+      statusEl.textContent = 'Kestrel is not your default browser';
+      btn.disabled = false;
+      btn.textContent = 'Set as default browser';
+    }
+  }
+
   function renderTheme() {
     const t = state.theme || {};
     const selected = String(t.accentHex || '#1F4B43').toUpperCase();
@@ -915,6 +1012,7 @@
 
     const staleNote = s.staleRuleListCount > 0 ? ` · ${s.staleRuleListCount} stale rule slot(s)` : '';
     setTxt('clr-logs-meta', `${s.recentlyClosedCount || 0} closed tabs, ${s.runtimeLogCount || 0} runtime log entries${staleNote}`);
+    setTxt('clr-history-meta', `${s.historyCount || 0} visited URL(s) stored locally`);
     setTxt('clr-downloads-meta', `${s.downloadsCount || 0} entries (${formatBytes(s.downloadsMetaBytes)}) — never deletes saved files`);
 
     const auditCb = document.getElementById('clr-audit');
@@ -932,6 +1030,7 @@
     const retEnabled = document.getElementById('ret-enabled');
     const retCache = document.getElementById('ret-cache-days');
     const retDl = document.getElementById('ret-download-days');
+    const retHist = document.getElementById('ret-history-days');
     const retAudit = document.getElementById('ret-audit-days');
     const retSite = document.getElementById('ret-site-days');
     const retQuit = document.getElementById('ret-clear-quit');
@@ -939,6 +1038,7 @@
     if (retEnabled) retEnabled.checked = Boolean(p.autoCleanEnabled);
     if (retCache) retCache.value = String(p.cacheRetentionDays ?? 7);
     if (retDl) retDl.value = String(p.downloadHistoryDays ?? 14);
+    if (retHist) retHist.value = String(p.historyRetentionDays ?? 90);
     if (retAudit) retAudit.value = String(p.auditRetentionDays ?? 14);
     if (retSite) retSite.value = String(p.idleSiteDataDays ?? 0);
     if (retQuit) retQuit.checked = Boolean(p.clearLogsOnQuit);
@@ -958,10 +1058,163 @@
     setTxt('ret-status-note', noteParts.length ? noteParts.join(' · ') : 'No automatic cleanup recorded yet.');
   }
 
+  function renderBookmarks() {
+    const items = Array.isArray(state.bookmarks) ? state.bookmarks : [];
+    const totalEl = document.getElementById('bm-fact-total');
+    const foldersEl = document.getElementById('bm-fact-folders');
+    const storageEl = document.getElementById('bm-fact-storage');
+    const list = document.getElementById('bookmarks-list');
+
+    const folders = new Set(items.map((i) => i.folder || 'Bookmarks'));
+    if (totalEl) totalEl.textContent = String(items.length);
+    if (foldersEl) foldersEl.textContent = String(items.length ? folders.size : 0);
+    if (storageEl) storageEl.textContent = state.isPrivate ? 'Memory only' : 'Local';
+    if (!list) return;
+
+    const query = (document.getElementById('bm-search')?.value || '').trim().toLowerCase();
+    const filtered = query
+      ? items.filter((i) =>
+          String(i.title || '').toLowerCase().includes(query) ||
+          String(i.url || '').toLowerCase().includes(query) ||
+          String(i.folder || '').toLowerCase().includes(query))
+      : items;
+
+    list.innerHTML = '';
+    if (!filtered.length) {
+      list.appendChild(el('div', {
+        className: 'k-empty',
+        textContent: query ? 'No bookmarks match "' + query + '".' : 'No bookmarks saved yet. Press ⌘⌥D or click the star in the address bar.'
+      }));
+      return;
+    }
+
+    for (const bm of filtered) {
+      const editTitle = el('input', { className: 'k-input', type: 'text', value: bm.title || '', 'aria-label': 'Edit title', maxlength: '160' });
+      const editFolder = el('input', { className: 'k-input', type: 'text', value: bm.folder || 'Bookmarks', 'aria-label': 'Edit folder', maxlength: '64', style: 'width:10rem' });
+      const saveBtn = el('button', { type: 'button', className: 'k-btn k-btn-primary', textContent: 'Save' });
+      const delBtn = el('button', { type: 'button', className: 'k-btn k-btn-danger', textContent: 'Delete' });
+      const detail = el('div', { className: 'k-row-detail', hidden: '' }, [
+        el('div', { className: 'k-form-row' }, [editTitle, editFolder, saveBtn, delBtn])
+      ]);
+
+      saveBtn.addEventListener('click', () => {
+        const nextTitle = editTitle.value.trim() || bm.title;
+        const nextFolder = editFolder.value.trim() || 'Bookmarks';
+        if (hasNativeBridge) {
+          postNative('bookmarkAction', { action: 'update', id: bm.id, title: nextTitle, folder: nextFolder });
+        } else {
+          bm.title = nextTitle;
+          bm.folder = nextFolder;
+          renderBookmarks();
+        }
+      });
+      delBtn.addEventListener('click', () => {
+        if (hasNativeBridge) {
+          postNative('bookmarkAction', { action: 'remove', id: bm.id });
+        } else {
+          state.bookmarks = state.bookmarks.filter((x) => x.id !== bm.id);
+          renderBookmarks();
+        }
+      });
+
+      const editToggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': 'false', textContent: 'Edit' });
+      wireRowToggle(editToggle, detail);
+
+      const openBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Open' });
+      openBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('bookmarkAction', { action: 'open', url: bm.url });
+        else if (/^https?:\/\//i.test(String(bm.url || ''))) window.open(bm.url, '_blank', 'noopener');
+      });
+
+      const actions = el('div', { className: 'k-dl-actions' }, [openBtn, editToggle]);
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: bm.title || bm.url, title: bm.url }),
+          el('div', { className: 'k-row-sub k-mono', textContent: bm.url, title: bm.url }),
+          el('div', { className: 'k-state k-state-muted', textContent: bm.folder || 'Bookmarks' }),
+          actions
+        ]),
+        detail
+      ]));
+    }
+  }
+
+  function renderHistory() {
+    const items = Array.isArray(state.history) ? state.history : [];
+    const pagesEl = document.getElementById('hist-fact-pages');
+    const visitsEl = document.getElementById('hist-fact-visits');
+    const storageEl = document.getElementById('hist-fact-storage');
+    const list = document.getElementById('history-list');
+
+    const totalVisits = items.reduce((sum, i) => sum + Number(i.visitCount || 1), 0);
+    if (pagesEl) pagesEl.textContent = String(items.length);
+    if (visitsEl) visitsEl.textContent = String(totalVisits);
+    if (storageEl) storageEl.textContent = state.isPrivate ? 'Off' : 'Local';
+    if (!list) return;
+
+    const query = (document.getElementById('hist-search')?.value || '').trim().toLowerCase();
+    const filtered = query
+      ? items.filter((i) =>
+          String(i.title || '').toLowerCase().includes(query) ||
+          String(i.url || '').toLowerCase().includes(query))
+      : items;
+
+    list.innerHTML = '';
+    if (!filtered.length) {
+      list.appendChild(el('div', {
+        className: 'k-empty',
+        textContent: state.isPrivate
+          ? 'Private windows never record browsing history.'
+          : query
+            ? 'No history entries match "' + query + '".'
+            : 'No browsing history yet. Sites you visit will appear here.'
+      }));
+      return;
+    }
+
+    for (const h of filtered) {
+      const openBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Open' });
+      openBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('historyAction', { action: 'open', url: h.url });
+        else if (/^https?:\/\//i.test(String(h.url || ''))) window.open(h.url, '_blank', 'noopener');
+      });
+
+      const removeBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Remove' });
+      removeBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('historyAction', { action: 'remove', id: h.id });
+        else {
+          state.history = state.history.filter((x) => x.id !== h.id);
+          renderHistory();
+        }
+      });
+
+      let when = '';
+      if (h.lastVisitedAt) {
+        const dt = new Date(h.lastVisitedAt);
+        if (!Number.isNaN(dt.getTime())) when = dt.toLocaleString();
+      }
+      const visitLabel = Number(h.visitCount || 1) === 1 ? '1 visit' : Number(h.visitCount) + ' visits';
+      const subText = when ? (h.url + ' · ' + when) : h.url;
+
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: h.title || h.url, title: h.url }),
+          el('div', { className: 'k-row-sub k-mono', textContent: subText, title: h.url }),
+          el('div', { className: 'k-state k-state-muted', textContent: visitLabel }),
+          el('div', { className: 'k-dl-actions' }, [openBtn, removeBtn])
+        ])
+      ]));
+    }
+  }
+
   function renderAll() {
     renderNTP();
     renderFacts();
     renderTheme();
+    renderSearchEngine();
+    renderDefaultBrowser();
+    renderBookmarks();
+    renderHistory();
     renderDownloads();
     renderStorage();
     renderSpaces();
@@ -1166,6 +1419,66 @@
     postNative('setHibernationMinutes', { minutes: mins });
   });
 
+  document.getElementById('search-engine-select')?.addEventListener('change', (ev) => {
+    const preset = String(ev.target.value || 'duckduckgo');
+    const customForm = document.getElementById('search-engine-custom-form');
+    const customInput = document.getElementById('search-engine-custom-template');
+    if (state.isPrivate) {
+      renderSearchEngine();
+      window.__kestrelFeedback('search-engine-feedback', 'Switch to a normal window to change the search engine.', 'warn');
+      return;
+    }
+    if (preset === 'custom') {
+      if (customForm) customForm.hidden = false;
+      customInput?.focus();
+      return;
+    }
+    if (customForm) customForm.hidden = true;
+    const customTemplate = String(customInput?.value || '');
+    if (hasNativeBridge) {
+      postNative('setSearchEngine', { preset, customTemplate });
+    } else {
+      state.searchEngine = { ...state.searchEngine, preset };
+      renderSearchEngine();
+      window.__kestrelFeedback('search-engine-feedback', 'Preview: search engine set to ' + preset + '.', 'ok');
+    }
+  });
+
+  document.getElementById('search-engine-custom-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (state.isPrivate) {
+      window.__kestrelFeedback('search-engine-feedback', 'Switch to a normal window to change the search engine.', 'warn');
+      return;
+    }
+    const customTemplate = String(document.getElementById('search-engine-custom-template')?.value || '').trim();
+    if (hasNativeBridge) {
+      postNative('setSearchEngine', { preset: 'custom', customTemplate });
+    } else {
+      const ok = /^https:\/\/[^/@\s]+(?:\/|\?|#).*%s/i.test(customTemplate);
+      if (!ok) {
+        window.__kestrelFeedback('search-engine-feedback', 'Custom template must use https://, have a valid host, contain no userinfo@, and include %s in the path or query.', 'err');
+        return;
+      }
+      state.searchEngine = { ...state.searchEngine, preset: 'custom', customTemplate, displayName: 'Custom' };
+      renderSearchEngine();
+      window.__kestrelFeedback('search-engine-feedback', 'Preview: custom search engine saved.', 'ok');
+    }
+  });
+
+  document.getElementById('btn-set-default-browser')?.addEventListener('click', () => {
+    if (state.isPrivate) {
+      window.__kestrelFeedback('default-browser-feedback', 'Switch to a normal window to change the default browser.', 'warn');
+      return;
+    }
+    if (hasNativeBridge) {
+      postNative('setDefaultBrowser');
+    } else {
+      state.isDefaultBrowser = true;
+      renderDefaultBrowser();
+      window.__kestrelFeedback('default-browser-feedback', 'Preview mode: requests macOS default browser prompt inside Kestrel.app.', 'ok');
+    }
+  });
+
   // Theme controls
   document.querySelectorAll('.k-seg-btn[data-appearance]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1218,6 +1531,58 @@
     });
   }
 
+  // Bookmarks controls
+  document.getElementById('bm-search')?.addEventListener('input', () => renderBookmarks());
+  document.getElementById('btn-bm-toggle-add')?.addEventListener('click', () => {
+    const form = document.getElementById('bm-add-form');
+    if (!form) return;
+    form.hidden = !form.hidden;
+    if (!form.hidden) document.getElementById('bm-add-url')?.focus();
+  });
+  document.getElementById('btn-bm-cancel-add')?.addEventListener('click', () => {
+    const form = document.getElementById('bm-add-form');
+    if (form) form.hidden = true;
+  });
+  document.getElementById('bm-add-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const titleInput = document.getElementById('bm-add-title');
+    const urlInput = document.getElementById('bm-add-url');
+    const folderInput = document.getElementById('bm-add-folder');
+    const rawUrl = (urlInput?.value || '').trim();
+    if (!rawUrl) return;
+    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : 'https://' + rawUrl;
+    const title = (titleInput?.value || '').trim();
+    const folder = (folderInput?.value || '').trim() || 'Bookmarks';
+    if (hasNativeBridge) {
+      postNative('bookmarkAction', { action: 'add', title, url, folder });
+    } else {
+      state.bookmarks.unshift({ id: String(Date.now()), title: title || url, url, folder, createdAt: new Date().toISOString() });
+      renderBookmarks();
+      window.__kestrelFeedback('bookmarks-feedback', 'Preview: bookmark added.', 'ok');
+    }
+    if (titleInput) titleInput.value = '';
+    if (urlInput) urlInput.value = '';
+    const form = document.getElementById('bm-add-form');
+    if (form) form.hidden = true;
+  });
+  document.getElementById('btn-bm-export')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('bookmarkAction', { action: 'exportHTML' });
+    else window.__kestrelFeedback('bookmarks-feedback', 'Preview mode: exports Netscape HTML inside Kestrel.app.', 'warn');
+  });
+
+  // History controls
+  document.getElementById('hist-search')?.addEventListener('input', () => renderHistory());
+  document.getElementById('btn-hist-clear')?.addEventListener('click', () => {
+    const range = document.getElementById('hist-clear-range')?.value || 'allTime';
+    if (hasNativeBridge) {
+      postNative('historyAction', { action: 'clear', range });
+    } else {
+      state.history = [];
+      renderHistory();
+      window.__kestrelFeedback('history-feedback', 'Preview: history cleared.', 'ok');
+    }
+  });
+
   // Downloads controls
   document.getElementById('dl-search')?.addEventListener('input', () => renderDownloads());
   document.getElementById('btn-dl-open-folder')?.addEventListener('click', () => postNative('downloadAction', { action: 'openFolder' }));
@@ -1234,6 +1599,7 @@
       autoCleanEnabled: Boolean(document.getElementById('ret-enabled')?.checked),
       cacheRetentionDays: Number(document.getElementById('ret-cache-days')?.value || 0),
       downloadHistoryDays: Number(document.getElementById('ret-download-days')?.value || 0),
+      historyRetentionDays: Number(document.getElementById('ret-history-days')?.value || 0),
       auditRetentionDays: Number(document.getElementById('ret-audit-days')?.value || 0),
       idleSiteDataDays: Number(document.getElementById('ret-site-days')?.value || 0),
       clearLogsOnQuit: Boolean(document.getElementById('ret-clear-quit')?.checked)
@@ -1244,7 +1610,7 @@
     renderStorage();
   }
 
-  ['ret-enabled', 'ret-cache-days', 'ret-download-days', 'ret-audit-days', 'ret-site-days', 'ret-clear-quit'].forEach((id) => {
+  ['ret-enabled', 'ret-cache-days', 'ret-download-days', 'ret-history-days', 'ret-audit-days', 'ret-site-days', 'ret-clear-quit'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', sendRetentionPolicyUpdate);
   });
 
@@ -1264,12 +1630,13 @@
       allProfiles: (document.getElementById('clear-scope')?.value || 'current') === 'all',
       caches: Boolean(document.getElementById('clr-caches')?.checked),
       runtimeLogsAndClosedTabs: Boolean(document.getElementById('clr-logs')?.checked),
+      history: Boolean(document.getElementById('clr-history')?.checked),
       downloadHistory: Boolean(document.getElementById('clr-downloads')?.checked),
       siteDataAndCookies: Boolean(document.getElementById('clr-sitedata')?.checked),
       downloadedFilters: Boolean(document.getElementById('clr-filters')?.checked),
       auditLog: Boolean(document.getElementById('clr-audit')?.checked)
     };
-    if (!req.caches && !req.runtimeLogsAndClosedTabs && !req.downloadHistory && !req.siteDataAndCookies && !req.downloadedFilters && !req.auditLog) {
+    if (!req.caches && !req.runtimeLogsAndClosedTabs && !req.history && !req.downloadHistory && !req.siteDataAndCookies && !req.downloadedFilters && !req.auditLog) {
       window.__kestrelFeedback('data-feedback', 'Select at least one category to delete.', 'warn');
       return;
     }

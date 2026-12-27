@@ -154,6 +154,9 @@ struct BrowserTabModel: Identifiable, Sendable {
     var lastActiveAt: Date
     var blockedCount: Int
     var scrollY: Double = 0
+    var isLoading: Bool = false
+    var isPlayingAudio: Bool = false
+    var isMuted: Bool = false
     var webMCPTools: [WebMCPTool]
 }
 
@@ -421,5 +424,154 @@ struct DownloadItem: Identifiable, Codable, Sendable {
         if let finishedAt { dict["finishedAt"] = ISO8601DateFormatter().string(from: finishedAt) }
         if let errorMessage { dict["errorMessage"] = errorMessage }
         return dict
+    }
+}
+
+enum SearchEnginePreset: String, Codable, CaseIterable, Sendable {
+    case duckduckgo
+    case brave
+    case kagi
+    case startpage
+    case google
+    case custom
+
+    var displayName: String {
+        switch self {
+        case .duckduckgo: return "DuckDuckGo"
+        case .brave: return "Brave Search"
+        case .kagi: return "Kagi"
+        case .startpage: return "Startpage"
+        case .google: return "Google"
+        case .custom: return "Custom"
+        }
+    }
+
+    var urlTemplate: String? {
+        switch self {
+        case .duckduckgo: return "https://duckduckgo.com/?q=%s"
+        case .brave: return "https://search.brave.com/search?q=%s"
+        case .kagi: return "https://kagi.com/search?q=%s"
+        case .startpage: return "https://www.startpage.com/sp/search?query=%s"
+        case .google: return "https://www.google.com/search?q=%s"
+        case .custom: return nil
+        }
+    }
+}
+
+struct SearchEngineConfig: Codable, Equatable, Sendable {
+    var preset: SearchEnginePreset = .duckduckgo
+    var customTemplate: String = ""
+
+    init(preset: SearchEnginePreset = .duckduckgo, customTemplate: String = "") {
+        self.preset = preset
+        self.customTemplate = customTemplate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawPreset = try c.decodeIfPresent(String.self, forKey: .preset) ?? ""
+        self.preset = SearchEnginePreset(rawValue: rawPreset) ?? .duckduckgo
+        self.customTemplate = try c.decodeIfPresent(String.self, forKey: .customTemplate) ?? ""
+    }
+
+    nonisolated private static let explicitSchemes: [String] = [
+        "kestrel://", "about:", "http://", "https://",
+        "file://", "javascript:", "data:", "vbscript:"
+    ]
+
+    nonisolated static func containsControlCharacters(_ s: String) -> Bool {
+        s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    nonisolated static func validateCustomTemplate(_ raw: String) -> String? {
+        guard !containsControlCharacters(raw) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+        guard trimmed.range(of: "https://", options: [.anchored, .caseInsensitive]) != nil else {
+            return nil
+        }
+        let normalized = "https://" + trimmed.dropFirst("https://".count)
+        let afterScheme = normalized.dropFirst("https://".count)
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        let remainder = afterScheme[authorityEnd...]
+        guard !authority.isEmpty,
+              !authority.contains("@"),
+              !authority.contains("%s"),
+              remainder.contains("%s") else {
+            return nil
+        }
+        // Substitute %s with an ASCII placeholder because URLComponents rejects raw %s as invalid percent-encoding.
+        let probe = normalized.replacingOccurrences(of: "%s", with: "kestrelquery")
+        guard let comps = URLComponents(string: probe),
+              comps.scheme?.lowercased() == "https",
+              comps.user == nil,
+              comps.password == nil,
+              let host = comps.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return normalized
+    }
+
+    nonisolated var activeTemplate: String {
+        if preset == .custom, let valid = Self.validateCustomTemplate(customTemplate) {
+            return valid
+        }
+        return preset.urlTemplate ?? SearchEnginePreset.duckduckgo.urlTemplate!
+    }
+
+    nonisolated var activeDisplayName: String {
+        if preset == .custom, Self.validateCustomTemplate(customTemplate) == nil {
+            return SearchEnginePreset.duckduckgo.displayName
+        }
+        return preset.displayName
+    }
+
+    nonisolated func sanitized() -> SearchEngineConfig {
+        let validCustom = Self.validateCustomTemplate(customTemplate) ?? ""
+        if preset == .custom && validCustom.isEmpty {
+            return SearchEngineConfig(preset: .duckduckgo, customTemplate: "")
+        }
+        return SearchEngineConfig(preset: preset, customTemplate: validCustom)
+    }
+
+    nonisolated func searchURL(for query: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#?/")
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
+        return activeTemplate.replacingOccurrences(of: "%s", with: encoded)
+    }
+
+    nonisolated func resolve(input: String) -> String {
+        guard !Self.containsControlCharacters(input) else { return input }
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        let lower = trimmed.lowercased()
+        if Self.explicitSchemes.contains(where: { lower.hasPrefix($0) }) {
+            return trimmed
+        }
+        if !trimmed.contains(" ") && trimmed.contains(".") {
+            return trimmed
+        }
+        return searchURL(for: trimmed)
+    }
+
+    func toPayloadDictionary() -> [String: Any] {
+        [
+            "preset": preset.rawValue,
+            "customTemplate": customTemplate,
+            "displayName": activeDisplayName,
+            "presets": SearchEnginePreset.allCases.map { p -> [String: String] in
+                [
+                    "id": p.rawValue,
+                    "name": p.displayName,
+                    "template": p.urlTemplate ?? ""
+                ]
+            }
+        ]
     }
 }

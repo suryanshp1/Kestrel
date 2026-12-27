@@ -239,6 +239,36 @@ final class SidebarResizeHandleView: NSView {
 /// SF Symbol status glyphs, hover-reveal close buttons, middle-click close, and calm two-item footer.
 @MainActor
 final class SidebarView: NSView {
+    static let tabDragPasteboardType = NSPasteboard.PasteboardType("dev.kestrel.browser.tab-id")
+
+    nonisolated static func resolvedDropDestination(dropSlot: Int, sourceIndex: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        let clampedSlot = max(0, min(count, dropSlot))
+        let adjusted = clampedSlot > sourceIndex ? clampedSlot - 1 : clampedSlot
+        return max(0, min(count - 1, adjusted))
+    }
+
+    nonisolated static func dropSlot(y: CGFloat, rowFrames: [CGRect]) -> Int {
+        guard !rowFrames.isEmpty else { return 0 }
+        for (idx, frame) in rowFrames.enumerated() where y < frame.midY {
+            return idx
+        }
+        return rowFrames.count
+    }
+
+    nonisolated static func dropIndicatorY(slot: Int, rowFrames: [CGRect]) -> CGFloat? {
+        guard !rowFrames.isEmpty else { return nil }
+        if slot <= 0 {
+            return max(0, rowFrames[0].minY - 1)
+        } else if slot >= rowFrames.count {
+            return rowFrames[rowFrames.count - 1].maxY + 1
+        } else {
+            let prevMax = rowFrames[slot - 1].maxY
+            let nextMin = rowFrames[slot].minY
+            return ((prevMax + nextMin) * 0.5).rounded()
+        }
+    }
+
     private let store: BrowserStore
     private let tabCountLabel = NSTextField(labelWithString: "")
     private let profilePopup = NSPopUpButton()
@@ -254,6 +284,7 @@ final class SidebarView: NSView {
     private var scrollLeadingConstraint: NSLayoutConstraint!
     private var scrollTrailingConstraint: NSLayoutConstraint!
     private let tabsStack = NSStackView()
+    private let tabsDropContainer = TabListDropContainerView()
     private let shieldFooterBtn = NSButton()
     private var lastRenderSignature = ""
     private var profileSpaceIDs: [UUID] = []
@@ -261,6 +292,9 @@ final class SidebarView: NSView {
 
     var onSelectTab: ((UUID) -> Void)?
     var onCloseTab: ((UUID) -> Void)?
+    var onMoveTab: ((UUID, Int) -> Void)?
+    var onToggleMute: ((UUID) -> Void)?
+    var onPauseAllMedia: ((UUID) -> Void)?
     var onNewTab: (() -> Void)?
     var onNewSpace: (() -> Void)?
     var onEditSpace: ((SpaceModel) -> Void)?
@@ -275,13 +309,18 @@ final class SidebarView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
+    func refreshTheme() {
         layer?.backgroundColor = KestrelTheme.sidebar.cgColor
         privateBadge.layer?.backgroundColor = KestrelTheme.surface.cgColor
         privateBadge.layer?.borderColor = KestrelTheme.hairline.cgColor
+        tabsDropContainer.refreshTheme()
         lastRenderSignature = ""
         reload()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
     }
 
     private func buildUI() {
@@ -381,22 +420,30 @@ final class SidebarView: NSView {
         tabsStack.spacing = 2
         tabsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let docView = FlippedView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        docView.addSubview(tabsStack)
+        tabsDropContainer.translatesAutoresizingMaskIntoConstraints = false
+        tabsDropContainer.attach(tabsStack: tabsStack)
+        tabsDropContainer.activeTabIDsProvider = { [weak self] in
+            self?.store.tabsInActiveSpace.map(\.id) ?? []
+        }
+        tabsDropContainer.onMoveTab = { [weak self] id, destIdx in
+            self?.onMoveTab?(id, destIdx)
+        }
+        tabsDropContainer.addSubview(tabsStack)
+        tabsDropContainer.bringDropIndicatorToFront()
         NSLayoutConstraint.activate([
-            tabsStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: 4),
-            tabsStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            tabsStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-            tabsStack.bottomAnchor.constraint(lessThanOrEqualTo: docView.bottomAnchor),
+            tabsStack.topAnchor.constraint(equalTo: tabsDropContainer.topAnchor, constant: 4),
+            tabsStack.leadingAnchor.constraint(equalTo: tabsDropContainer.leadingAnchor),
+            tabsStack.trailingAnchor.constraint(equalTo: tabsDropContainer.trailingAnchor),
+            tabsStack.bottomAnchor.constraint(lessThanOrEqualTo: tabsDropContainer.bottomAnchor, constant: -4),
         ])
 
         let scroll = NSScrollView()
-        scroll.documentView = docView
+        scroll.documentView = tabsDropContainer
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        docView.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        tabsDropContainer.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        tabsDropContainer.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor).isActive = true
 
         let footerDivider = NSBox()
         footerDivider.boxType = .separator
@@ -520,8 +567,15 @@ final class SidebarView: NSView {
             shieldFooterBtn.contentTintColor = KestrelTheme.inkMuted
         }
 
+        let activeTabs = store.tabsInActiveSpace
+        var faviconByTabID: [UUID: NSImage] = [:]
         let spacesSig = store.spaces.map { "\($0.id):\($0.name):\($0.policy.rawValue)" }.joined(separator: "|")
-        let tabsSig = store.tabsInActiveSpace.map { "\($0.id):\($0.title):\($0.urlString):\($0.isPinned):\($0.isHibernated):\($0.isLockdown):\($0.isAgentOwned):\($0.parentTabID?.uuidString ?? "")" }.joined(separator: "|")
+        let tabsSig = activeTabs.map { tab -> String in
+            let host = tab.urlString.hasPrefix("kestrel://") ? "" : (URL(string: tab.urlString)?.host ?? "")
+            let icon = host.isEmpty ? nil : store.faviconService.cachedIcon(forHost: host)
+            if let icon { faviconByTabID[tab.id] = icon }
+            return "\(tab.id):\(tab.title):\(tab.urlString):\(tab.isPinned):\(tab.isHibernated):\(tab.isLockdown):\(tab.isAgentOwned):\(tab.isLoading):\(tab.isPlayingAudio):\(tab.isMuted):\(icon != nil):\(tab.parentTabID?.uuidString ?? "")"
+        }.joined(separator: "|")
         let sig = "\(store.activeSpaceID)|\(store.activeTabID?.uuidString ?? "")|\(spacesSig)|\(tabsSig)"
         guard sig != lastRenderSignature else { return }
         lastRenderSignature = sig
@@ -564,20 +618,39 @@ final class SidebarView: NSView {
             pinnedHeightConstraint.constant = 32
             dividerTopConstraint.constant = 8
             for pin in essentials {
-                let tile = PinTileButton(tab: pin, isActive: pin.id == store.activeTabID)
+                let tile = PinTileButton(
+                    tab: pin,
+                    isActive: pin.id == store.activeTabID,
+                    isPrivate: store.isPrivate,
+                    favicon: faviconByTabID[pin.id]
+                )
                 tile.onClick = { [weak self] in self?.onSelectTab?(pin.id) }
                 pinnedStack.addArrangedSubview(tile)
             }
         }
 
         tabsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for tab in store.tabsInActiveSpace {
-            let row = TabRowView(tab: tab, isActive: tab.id == store.activeTabID, isPrivate: store.isPrivate)
+        for (idx, tab) in activeTabs.enumerated() {
+            let canCloseOthers = activeTabs.contains { $0.id != tab.id && !$0.isPinned }
+            let canCloseBelow = idx + 1 < activeTabs.count && activeTabs[(idx + 1)...].contains { !$0.isPinned }
+            let row = TabRowView(
+                tab: tab,
+                isActive: tab.id == store.activeTabID,
+                isPrivate: store.isPrivate,
+                favicon: faviconByTabID[tab.id],
+                canCloseOthers: canCloseOthers,
+                canCloseBelow: canCloseBelow
+            )
             row.onSelect = { [weak self] in self?.onSelectTab?(tab.id) }
             row.onClose = { [weak self] in self?.onCloseTab?(tab.id) }
+            row.onDuplicate = { [weak self] in self?.store.duplicateTab(id: tab.id) }
+            row.onToggleMute = { [weak self] in self?.onToggleMute?(tab.id) }
+            row.onPauseAllMedia = { [weak self] in self?.onPauseAllMedia?(tab.id) }
             row.onTogglePin = { [weak self] in self?.store.togglePin(tabID: tab.id) }
             row.onHibernate = { [weak self] in self?.store.hibernateTab(id: tab.id) }
             row.onCloseChildren = { [weak self] in self?.store.closeChildTabs(of: tab.id) }
+            row.onCloseOthers = { [weak self] in self?.store.closeOtherTabs(keeping: tab.id) }
+            row.onCloseBelow = { [weak self] in self?.store.closeTabsBelow(id: tab.id) }
             tabsStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: tabsStack.widthAnchor).isActive = true
         }
@@ -616,13 +689,144 @@ final class SidebarView: NSView {
     @objc private func openSettings() { onOpenDashboard?("kestrel://start#profiles") }
 }
 
-private final class FlippedView: NSView { override var isFlipped: Bool { true } }
+final class TabListDropContainerView: NSView {
+    override var isFlipped: Bool { true }
+
+    private weak var tabsStack: NSStackView?
+    let dropIndicator = NSView()
+    var activeTabIDsProvider: (() -> [UUID])?
+    var onMoveTab: ((UUID, Int) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        dropIndicator.wantsLayer = true
+        dropIndicator.layer?.backgroundColor = KestrelTheme.accent.cgColor
+        dropIndicator.layer?.cornerRadius = 1
+        dropIndicator.isHidden = true
+        addSubview(dropIndicator)
+        registerForDraggedTypes([SidebarView.tabDragPasteboardType])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func attach(tabsStack: NSStackView) {
+        self.tabsStack = tabsStack
+    }
+
+    func bringDropIndicatorToFront() {
+        if subviews.last !== dropIndicator {
+            addSubview(dropIndicator, positioned: .above, relativeTo: nil)
+        }
+    }
+
+    func refreshTheme() {
+        dropIndicator.layer?.backgroundColor = KestrelTheme.accent.cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    func rowFramesInSelf() -> [CGRect] {
+        guard let tabsStack else { return [] }
+        return tabsStack.arrangedSubviews.map { tabsStack.convert($0.frame, to: self) }
+    }
+
+    func computeDropSlot(pointInSelf: NSPoint) -> Int {
+        SidebarView.dropSlot(y: pointInSelf.y, rowFrames: rowFramesInSelf())
+    }
+
+    func showIndicator(atDropSlot slot: Int) {
+        guard let centerY = SidebarView.dropIndicatorY(slot: slot, rowFrames: rowFramesInSelf()) else {
+            hideIndicator()
+            return
+        }
+        let yInSelf = centerY - 1
+        let horizontalInset: CGFloat = 4
+        dropIndicator.frame = NSRect(
+            x: horizontalInset,
+            y: max(0, min(bounds.height - 2, yInSelf)),
+            width: max(0, bounds.width - horizontalInset * 2),
+            height: 2
+        )
+        bringDropIndicatorToFront()
+        dropIndicator.isHidden = false
+    }
+
+    private func draggedActiveTabID(from sender: NSDraggingInfo) -> UUID? {
+        guard let raw = sender.draggingPasteboard.string(forType: SidebarView.tabDragPasteboardType),
+              let uuid = UUID(uuidString: raw),
+              let activeIDs = activeTabIDsProvider?(),
+              activeIDs.contains(uuid) else {
+            return nil
+        }
+        return uuid
+    }
+
+    private func computeDropSlot(for sender: NSDraggingInfo) -> Int {
+        computeDropSlot(pointInSelf: convert(sender.draggingLocation, from: nil))
+    }
+
+    private func hideIndicator() {
+        dropIndicator.isHidden = true
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard draggedActiveTabID(from: sender) != nil else {
+            hideIndicator()
+            return []
+        }
+        showIndicator(atDropSlot: computeDropSlot(for: sender))
+        return .move
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard draggedActiveTabID(from: sender) != nil else {
+            hideIndicator()
+            return []
+        }
+        showIndicator(atDropSlot: computeDropSlot(for: sender))
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        hideIndicator()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        hideIndicator()
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        hideIndicator()
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { hideIndicator() }
+        guard let uuid = draggedActiveTabID(from: sender),
+              let activeIDs = activeTabIDsProvider?(),
+              let sourceIdx = activeIDs.firstIndex(of: uuid) else {
+            return false
+        }
+        let dropSlot = computeDropSlot(for: sender)
+        let destinationIdx = SidebarView.resolvedDropDestination(
+            dropSlot: dropSlot,
+            sourceIndex: sourceIdx,
+            count: activeIDs.count
+        )
+        if destinationIdx != sourceIdx {
+            onMoveTab?(uuid, destinationIdx)
+        }
+        return true
+    }
+}
 
 private final class PinTileButton: NSView {
     private let isActiveState: Bool
     var onClick: (() -> Void)?
 
-    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false) {
+    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false, favicon: NSImage? = nil) {
         self.isActiveState = isActive
         super.init(frame: .zero)
         wantsLayer = true
@@ -630,11 +834,31 @@ private final class PinTileButton: NSView {
         toolTip = "\(tab.title)\n\(tab.urlString)"
         translatesAutoresizingMaskIntoConstraints = false
 
-        let glyphName = tab.urlString.hasPrefix("kestrel://") ? "sparkles" : "globe"
-        let icon = NSImageView(image: NSImage(systemSymbolName: glyphName, accessibilityDescription: tab.title)!)
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
-        icon.contentTintColor = isActive ? KestrelTheme.accent : KestrelTheme.inkMuted
+        let icon: NSImageView
+        if !tab.urlString.hasPrefix("kestrel://"), let favicon {
+            icon = NSImageView(image: favicon)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+        } else {
+            let glyphName = tab.urlString.hasPrefix("kestrel://") ? "sparkles" : "globe"
+            icon = NSImageView(image: NSImage(systemSymbolName: glyphName, accessibilityDescription: tab.title)!)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            icon.contentTintColor = isActive ? KestrelTheme.accent : KestrelTheme.inkMuted
+        }
         icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        if tab.isLoading {
+            icon.isHidden = true
+            spinner.isHidden = false
+            spinner.startAnimation(nil)
+        } else {
+            spinner.isHidden = true
+            spinner.stopAnimation(nil)
+        }
 
         let code = String(tab.title.prefix(6))
         let lbl = NSTextField(labelWithString: code)
@@ -644,12 +868,19 @@ private final class PinTileButton: NSView {
         lbl.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(icon)
+        addSubview(spinner)
         addSubview(lbl)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 28),
             widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 12),
+            icon.heightAnchor.constraint(equalToConstant: 12),
+            spinner.centerXAnchor.constraint(equalTo: icon.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 12),
+            spinner.heightAnchor.constraint(equalToConstant: 12),
             lbl.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 4),
             lbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
             lbl.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -675,25 +906,55 @@ private final class PinTileButton: NSView {
     }
 }
 
-private final class TabRowView: NSView {
+private final class TabRowView: NSView, NSDraggingSource {
+    private static let dragThreshold: CGFloat = 4.0
+
+    private let tabID: UUID
     private let isActiveState: Bool
     private var isHovered = false
     private var trackingAreaRef: NSTrackingArea?
+    private var mouseDownPoint: NSPoint?
+    private var didStartDrag = false
+    private let muteBtn = HoverPillButton()
     private let closeBtn = HoverPillButton()
     private let activeStripe = NSView()
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onDuplicate: (() -> Void)?
+    var onToggleMute: (() -> Void)?
+    var onPauseAllMedia: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onHibernate: (() -> Void)?
     var onCloseChildren: (() -> Void)?
+    var onCloseOthers: (() -> Void)?
+    var onCloseBelow: (() -> Void)?
 
-    init(tab: BrowserTabModel, isActive: Bool, isPrivate: Bool = false) {
+    init(
+        tab: BrowserTabModel,
+        isActive: Bool,
+        isPrivate: Bool = false,
+        favicon: NSImage? = nil,
+        canCloseOthers: Bool = true,
+        canCloseBelow: Bool = true
+    ) {
+        self.tabID = tab.id
         self.isActiveState = isActive
         super.init(frame: .zero)
         let ctx = NSMenu()
+        ctx.autoenablesItems = false
         ctx.addItem(NSMenuItem(title: tab.isPinned ? "Unpin Tab" : "Pin Tab", action: #selector(pinTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: "Duplicate Tab", action: #selector(duplicateTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: tab.isMuted ? "Unmute Tab" : "Mute Tab", action: #selector(muteTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem(title: "Pause All Media", action: #selector(pauseMediaTapped), keyEquivalent: ""))
         ctx.addItem(NSMenuItem(title: "Pause Tab to Save Memory", action: #selector(hibernateTapped), keyEquivalent: ""))
+        ctx.addItem(NSMenuItem.separator())
         ctx.addItem(NSMenuItem(title: "Close Related Tabs", action: #selector(closeChildrenTapped), keyEquivalent: ""))
+        let closeOthersItem = NSMenuItem(title: "Close Other Tabs", action: #selector(closeOthersTapped), keyEquivalent: "")
+        closeOthersItem.isEnabled = canCloseOthers
+        ctx.addItem(closeOthersItem)
+        let closeBelowItem = NSMenuItem(title: "Close Tabs Below", action: #selector(closeBelowTapped), keyEquivalent: "")
+        closeBelowItem.isEnabled = canCloseBelow
+        ctx.addItem(closeBelowItem)
         ctx.addItem(NSMenuItem.separator())
         ctx.addItem(NSMenuItem(title: "Close Tab", action: #selector(closeTapped), keyEquivalent: ""))
         ctx.items.forEach { $0.target = self }
@@ -724,16 +985,49 @@ private final class TabRowView: NSView {
             return ("globe", KestrelTheme.inkMuted)
         }()
 
-        let icon = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: tab.title)!)
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
-        icon.contentTintColor = isActive && !tab.isLockdown ? KestrelTheme.accent : tint
+        let icon: NSImageView
+        if sym == "globe", let favicon {
+            icon = NSImageView(image: favicon)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+        } else {
+            icon = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: tab.title)!)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+            icon.contentTintColor = isActive && !tab.isLockdown ? KestrelTheme.accent : tint
+        }
         icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        if tab.isLoading {
+            icon.isHidden = true
+            spinner.isHidden = false
+            spinner.startAnimation(nil)
+        } else {
+            spinner.isHidden = true
+            spinner.stopAnimation(nil)
+        }
 
         let label = NSTextField(labelWithString: tab.title)
         label.font = KestrelTheme.uiFont(size: 12.5, weight: isActive ? .medium : .regular)
         label.textColor = tab.isHibernated ? KestrelTheme.inkMuted : KestrelTheme.ink
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
+
+        let showMediaButton = tab.isPlayingAudio || tab.isMuted
+        let muteSymbol = tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        let muteLabel = tab.isMuted ? "Unmute \(tab.title)" : "Mute \(tab.title)"
+        muteBtn.image = NSImage(systemSymbolName: muteSymbol, accessibilityDescription: muteLabel)
+        muteBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        muteBtn.hoverCornerRadius = 8
+        muteBtn.contentTintColor = tab.isMuted ? KestrelTheme.inkMuted : KestrelTheme.accent
+        muteBtn.toolTip = tab.isMuted ? "Unmute tab" : "Mute tab"
+        muteBtn.target = self
+        muteBtn.action = #selector(muteTapped)
+        muteBtn.isHidden = !showMediaButton
+        muteBtn.translatesAutoresizingMaskIntoConstraints = false
 
         closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close \(tab.title)")
         closeBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
@@ -747,10 +1041,13 @@ private final class TabRowView: NSView {
 
         addSubview(activeStripe)
         addSubview(icon)
+        addSubview(spinner)
         addSubview(label)
+        addSubview(muteBtn)
         addSubview(closeBtn)
 
         let indent: CGFloat = tab.parentTabID == nil ? 9 : 22
+        let labelTrailingAnchor = showMediaButton ? muteBtn.leadingAnchor : closeBtn.leadingAnchor
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 30),
             activeStripe.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
@@ -763,9 +1060,19 @@ private final class TabRowView: NSView {
             icon.widthAnchor.constraint(equalToConstant: 14),
             icon.heightAnchor.constraint(equalToConstant: 14),
 
+            spinner.centerXAnchor.constraint(equalTo: icon.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 12),
+            spinner.heightAnchor.constraint(equalToConstant: 12),
+
             label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -4),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: labelTrailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            muteBtn.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -2),
+            muteBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            muteBtn.widthAnchor.constraint(equalToConstant: 18),
+            muteBtn.heightAnchor.constraint(equalToConstant: 18),
 
             closeBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             closeBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -787,8 +1094,53 @@ private final class TabRowView: NSView {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true; updateColors(animated: true) }
     override func mouseExited(with event: NSEvent) { isHovered = false; updateColors(animated: true) }
+    override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if (!closeBtn.isHidden && closeBtn.alphaValue > 0 && closeBtn.frame.contains(local))
+            || (!muteBtn.isHidden && muteBtn.frame.contains(local)) {
+            super.mouseDown(with: event)
+            return
+        }
+        mouseDownPoint = local
+        didStartDrag = false
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = mouseDownPoint, !didStartDrag else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        let distance = hypot(current.x - start.x, current.y - start.y)
+        guard distance >= Self.dragThreshold else { return }
+
+        let pasteboardItem = NSPasteboardItem()
+        pasteboardItem.setString(tabID.uuidString, forType: SidebarView.tabDragPasteboardType)
+        let dragItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
+        if let rep = bitmapImageRepForCachingDisplay(in: bounds) {
+            cacheDisplay(in: bounds, to: rep)
+            let snapshot = NSImage(size: bounds.size)
+            snapshot.addRepresentation(rep)
+            dragItem.setDraggingFrame(bounds, contents: snapshot)
+        } else {
+            dragItem.setDraggingFrame(bounds, contents: nil)
+        }
+
+        didStartDrag = true
+        isHovered = false
+        updateColors(animated: false)
+        beginDraggingSession(with: [dragItem], event: event, source: self)
+    }
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onSelect?() }
+        let shouldSelect = mouseDownPoint != nil && !didStartDrag
+        mouseDownPoint = nil
+        didStartDrag = false
+        if shouldSelect, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onSelect?()
+        }
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        mouseDownPoint = nil
+        didStartDrag = false
     }
     override func otherMouseUp(with event: NSEvent) {
         if event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil)) {
@@ -839,7 +1191,12 @@ private final class TabRowView: NSView {
     }
 
     @objc private func closeTapped() { onClose?() }
+    @objc private func duplicateTapped() { onDuplicate?() }
+    @objc private func muteTapped() { onToggleMute?() }
+    @objc private func pauseMediaTapped() { onPauseAllMedia?() }
     @objc private func pinTapped() { onTogglePin?() }
     @objc private func hibernateTapped() { onHibernate?() }
     @objc private func closeChildrenTapped() { onCloseChildren?() }
+    @objc private func closeOthersTapped() { onCloseOthers?() }
+    @objc private func closeBelowTapped() { onCloseBelow?() }
 }

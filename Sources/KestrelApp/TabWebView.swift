@@ -1,5 +1,6 @@
 import AppKit
 import Network
+import Security
 import WebKit
 
 /// Breaks the WebKit-to-host IPC cost for internal `kestrel://` dashboards by caching
@@ -58,7 +59,7 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeTask.didReceive(resp)
             urlSchemeTask.didFinish()
             return
-        } else if rel.isEmpty || ["start", "shields", "downloads", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
+        } else if rel.isEmpty || ["start", "shields", "downloads", "bookmarks", "history", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
         let fileURL = webRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
@@ -115,10 +116,123 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Bounded FIFO tracker for per-frame HTML5 media playback state and iframe references.
+@MainActor
+struct MediaFrameTracker {
+    nonisolated static let maxFrames = 16
+    struct Entry {
+        let key: String
+        var playing: Bool
+        var frameInfo: WKFrameInfo?
+    }
+
+    private(set) var entries: [Entry] = []
+
+    mutating func update(key: String, playing: Bool, frameInfo: WKFrameInfo? = nil) -> Bool {
+        if let idx = entries.firstIndex(where: { $0.key == key }) {
+            entries[idx].playing = playing
+            if let frameInfo { entries[idx].frameInfo = frameInfo }
+        } else {
+            if entries.count >= Self.maxFrames {
+                entries.removeFirst()
+            }
+            entries.append(Entry(key: key, playing: playing, frameInfo: frameInfo))
+        }
+        return isAnyPlaying
+    }
+
+    mutating func removeAll() {
+        entries.removeAll(keepingCapacity: true)
+    }
+
+    var isAnyPlaying: Bool {
+        entries.contains(where: \.playing)
+    }
+
+    var nonMainFrames: [WKFrameInfo] {
+        entries.compactMap { entry in
+            guard let info = entry.frameInfo, !info.isMainFrame else { return nil }
+            return info
+        }
+    }
+}
+
+/// Wraps Apple's immutable SecTrust reference to evaluate TLS trust off @MainActor.
+private final class SendableTrustBox: @unchecked Sendable {
+    let trust: SecTrust
+    init(_ trust: SecTrust) { self.trust = trust }
+}
+
+private struct TLSEvaluationResult: Sendable {
+    let isValid: Bool
+    let summary: SiteCertificateSummary?
+    let errorReason: String?
+}
+
 /// Manages a single tab's WKWebView with 3-layer adblock, W3C WebMCP, Shift+Click Peek,
 /// Widevine native-app fallback, JS dialogs, file uploads, downloads, error pages, and Lockdown mode.
 @MainActor
 final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    struct TLSEndpoint: Equatable, Sendable {
+        let host: String
+        let port: Int
+
+        nonisolated static func from(url: URL?) -> TLSEndpoint? {
+            guard let url,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !rawHost.isEmpty else {
+                return nil
+            }
+            let defaultPort = (scheme == "https") ? 443 : 80
+            return TLSEndpoint(host: rawHost, port: url.port ?? defaultPort)
+        }
+
+        nonisolated static func fromChallenge(host: String, port: Int) -> TLSEndpoint? {
+            let clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { return nil }
+            return TLSEndpoint(host: clean, port: port > 0 ? port : 443)
+        }
+
+        nonisolated var httpsURLString: String {
+            let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            return port == 443 ? "https://\(formattedHost)/" : "https://\(formattedHost):\(port)/"
+        }
+    }
+
+    nonisolated static func isTLSCertificateError(_ error: NSError) -> Bool {
+        guard error.domain == NSURLErrorDomain else { return false }
+        switch error.code {
+        case NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid,
+             NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired,
+             NSURLErrorSecureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated private static func evaluateTrustOffMain(
+        _ trustBox: SendableTrustBox,
+        host: String
+    ) -> TLSEvaluationResult {
+        var cfError: CFError?
+        let isValid = SecTrustEvaluateWithError(trustBox.trust, &cfError)
+        if isValid {
+            let summary = SiteCertificateSummary.extract(from: trustBox.trust, isTrusted: true, errorReason: nil)
+            return TLSEvaluationResult(isValid: true, summary: summary, errorReason: nil)
+        }
+        let reason = SiteInfoSnapshot.classifyTLSError(cfError)
+        let summary = SiteCertificateSummary.extract(from: trustBox.trust, isTrusted: false, errorReason: reason)
+            ?? SiteCertificateSummary(subject: host, issuer: nil, isTrusted: false, errorReason: reason)
+        return TLSEvaluationResult(isValid: false, summary: summary, errorReason: reason)
+    }
+
     static let cachedScriptletJS: String = {
         KestrelCoreBridge.cosmeticResources(for: "https://www.youtube.com").scriptlet_js
     }()
@@ -135,13 +249,36 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var isCurrentlyLoading = false
     private var hasCompletedAnyLoad = false
     private var lastLoadSucceeded = false
+    private var lastCrashAt: Date?
+    private(set) var lastFailedURL: String?
+    private static let maxTrackedTLSHosts = 16
+    private static let tlsInterstitialTTL: TimeInterval = 3.0
+    private var tlsCertificatesByHost: [String: SiteCertificateSummary] = [:]
+    private var tlsCertificateOrder: [String] = []
+    private var pendingMainFrameEndpoint: TLSEndpoint?
+    private var lastTLSInterstitial: (endpoint: TLSEndpoint, expiresAt: Date)?
+    static let mediaStateMinInterval: TimeInterval = 0.15
+    private var mediaFrameTracker = MediaFrameTracker()
+    private var lastMediaStateEmitAt: Date = .distantPast
+    private var pendingMediaPlaying: Bool?
+    private var mediaStateTrailingTask: Task<Void, Never>?
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
+
+    nonisolated static func shouldAutoRetryCrash(
+        lastCrashAt: Date?,
+        now: Date = Date(),
+        cooldownSeconds: TimeInterval = 10
+    ) -> Bool {
+        guard let lastCrashAt else { return true }
+        return now.timeIntervalSince(lastCrashAt) > cooldownSeconds
+    }
 
     func teardown() {
         progressObservation?.invalidate()
         progressObservation = nil
         fullscreenObservation?.invalidate()
         fullscreenObservation = nil
+        resetActiveMediaFrames()
         cancelPendingLoadWaiters()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -169,6 +306,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func cancelPendingLoadWaiters() {
         isCurrentlyLoading = false
+        store?.setTabLoading(id: tabID, isLoading: false)
         let waiters = loadWaiters
         loadWaiters.removeAll()
         for w in waiters {
@@ -181,6 +319,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         isCurrentlyLoading = false
         hasCompletedAnyLoad = true
         lastLoadSucceeded = succeeded
+        store?.setTabLoading(id: tabID, isLoading: false)
         let waiters = loadWaiters
         loadWaiters.removeAll()
         for w in waiters {
@@ -226,6 +365,27 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
         // Keep DevTools self-contained inside Kestrel; never expose tabs to Safari Web Inspector.
         webView.isInspectable = false
+        webView.onCopyCleanLink = { [weak self] x, y in
+            guard let self else { return }
+            let js = KestrelWebScripts.linkURLAtPointJS(x: x, y: y)
+            self.webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let raw = result as? String, !raw.isEmpty else { return }
+                let cleaned = KestrelCoreBridge.cleanTracking(raw)
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.actionHandler?.copyToPasteboard(cleaned)
+                    self.store?.recordEvent(
+                        actor: "shield",
+                        action: "copy_clean_link",
+                        target: cleaned,
+                        status: "ok",
+                        detail: "Copied tracking-stripped link",
+                        tokens: 0,
+                        owasp: nil
+                    )
+                }
+            }
+        }
         webView.onInspectElementAtPoint = { [weak self] x, y in
             guard let self else { return }
             self.actionHandler?.requestInspectElement(tabID: self.tabID, x: x, y: y)
@@ -254,7 +414,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             guard let self else { return }
             let id = self.tabID
             Task { @MainActor in
-                self.actionHandler?.tabProgressChanged(tabID: id, progress: wv.estimatedProgress)
+                let progress = wv.estimatedProgress
+                let loading = wv.isLoading && progress < 1.0 && !(wv.url?.absoluteString.hasPrefix("kestrel://") ?? false)
+                self.store?.setTabLoading(id: id, isLoading: loading)
+                self.actionHandler?.tabProgressChanged(tabID: id, progress: progress)
             }
         }
         fullscreenObservation = webView.observe(\.fullscreenState, options: [.new]) { [weak self] wv, _ in
@@ -297,6 +460,66 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.consoleCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.networkCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.elementFullscreenBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        controller.addUserScript(WKUserScript(source: KestrelWebScripts.mediaObserverJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+    }
+
+    func setMediaMuted(_ muted: Bool) {
+        let js = KestrelWebScripts.setMediaMutedJS(muted)
+        webView.evaluateJavaScript(js, in: nil, in: .page) { _ in }
+        for frameInfo in mediaFrameTracker.nonMainFrames {
+            webView.evaluateJavaScript(js, in: frameInfo, in: .page) { _ in }
+        }
+    }
+
+    func applyMuteIfNeeded(to frameInfo: WKFrameInfo) {
+        guard store?.tabs.first(where: { $0.id == tabID })?.isMuted == true else { return }
+        let target: WKFrameInfo? = frameInfo.isMainFrame ? nil : frameInfo
+        webView.evaluateJavaScript(KestrelWebScripts.setMediaMutedJS(true), in: target, in: .page) { _ in }
+    }
+
+    func pauseAllMedia() {
+        webView.pauseAllMediaPlayback { [weak self] in
+            guard let self else { return }
+            self.resetActiveMediaFrames()
+            self.store?.setTabMediaState(id: self.tabID, isPlaying: false)
+        }
+    }
+
+    func recordMediaFrameState(key: String, playing: Bool, frameInfo: WKFrameInfo? = nil) -> Bool {
+        mediaFrameTracker.update(key: key, playing: playing, frameInfo: frameInfo)
+    }
+
+    func scheduleMediaStateCommit(anyPlaying: Bool) {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastMediaStateEmitAt)
+        if elapsed >= Self.mediaStateMinInterval {
+            mediaStateTrailingTask?.cancel()
+            mediaStateTrailingTask = nil
+            pendingMediaPlaying = nil
+            lastMediaStateEmitAt = now
+            store?.setTabMediaState(id: tabID, isPlaying: anyPlaying)
+            return
+        }
+        pendingMediaPlaying = anyPlaying
+        guard mediaStateTrailingTask == nil else { return }
+        let remaining = max(0.01, Self.mediaStateMinInterval - elapsed)
+        mediaStateTrailingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.mediaStateTrailingTask = nil
+            if let finalPlaying = self.pendingMediaPlaying {
+                self.pendingMediaPlaying = nil
+                self.lastMediaStateEmitAt = Date()
+                self.store?.setTabMediaState(id: self.tabID, isPlaying: finalPlaying)
+            }
+        }
+    }
+
+    func resetActiveMediaFrames() {
+        mediaStateTrailingTask?.cancel()
+        mediaStateTrailingTask = nil
+        pendingMediaPlaying = nil
+        mediaFrameTracker.removeAll()
     }
 
     func exitElementFullscreenInJS() {
@@ -308,10 +531,12 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func load(urlString: String) {
-        let validation = KestrelCoreBridge.validateURL(urlString, profile: "human")
+        lastFailedURL = nil
+        let resolved = store?.searchEngine.resolve(input: urlString) ?? SearchEngineConfig().resolve(input: urlString)
+        let validation = KestrelCoreBridge.validateURL(resolved, profile: "human")
         guard validation.allowed, let norm = validation.normalized_url else {
-            store?.recordEvent(actor: "url_guard", action: "block_nav", target: urlString, status: "blocked", detail: validation.reason ?? "Unsafe URL", tokens: 0, owasp: validation.owasp_id)
-            renderErrorPage(title: "Navigation blocked", detail: validation.reason ?? "Unsafe URL scheme or authority component.", failedURL: urlString)
+            store?.recordEvent(actor: "url_guard", action: "block_nav", target: resolved, status: "blocked", detail: validation.reason ?? "Unsafe URL", tokens: 0, owasp: validation.owasp_id)
+            renderErrorPage(title: "Navigation blocked", detail: validation.reason ?? "Unsafe URL scheme or authority component.", failedURL: resolved)
             return
         }
         let cleaned = KestrelCoreBridge.cleanTracking(norm)
@@ -322,30 +547,46 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let h = url.host?.lowercased(), let appName = KestrelTheme.widevineAppHints[h] {
             actionHandler?.suggestNativeApp(appName: appName, url: url)
         }
+        pendingMainFrameEndpoint = TLSEndpoint.from(url: url)
+        lastTLSInterstitial = nil
         isCurrentlyLoading = true
         hasCompletedAnyLoad = false
+        if !url.absoluteString.hasPrefix("kestrel://") {
+            store?.setTabLoading(id: tabID, isLoading: true)
+        }
         webView.load(URLRequest(url: url))
     }
 
     private func renderErrorPage(title: String, detail: String, failedURL: String) {
         resolveAllLoadWaiters(succeeded: false)
+        let safeReloadURL = BookmarksStore.validateHTTPURL(failedURL)?.normalized
+        lastFailedURL = safeReloadURL
+        let trimmedFailed = failedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showFailedURL = !trimmedFailed.isEmpty && trimmedFailed != "about:blank"
         func esc(_ s: String) -> String {
             s.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&#39;")
         }
+        let failedLine = showFailedURL ? "<p class=\"muted\"><code>\(esc(trimmedFailed))</code></p>" : ""
+        let reloadLink = safeReloadURL.map { "<p><a class=\"reload\" href=\"\(esc($0))\">Reload page</a></p>" } ?? ""
         let html = """
         <!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
           body{margin:0;padding:4rem 2rem;font-family:system-ui,-apple-system,sans-serif;background:#f6f5f2;color:#17181a}
-          @media(prefers-color-scheme:dark){body{background:#141517;color:#ecebe7}.muted{color:#9fa3aa}}
           main{max-width:560px;margin:0 auto}h1{font-size:1.5rem;margin:0 0 .5rem;font-weight:560}
           .muted{color:#555961;font-size:.95rem;line-height:1.5;word-break:break-word}
+          a.reload{display:inline-block;margin-top:.75rem;padding:.5rem 1rem;border-radius:6px;background:#1F4B43;color:#f6f5f2;text-decoration:none;font-size:.9rem;font-weight:500}
+          a.reload:hover{opacity:.92}
+          @media(prefers-color-scheme:dark){body{background:#141517;color:#ecebe7}.muted{color:#9fa3aa}a.reload{background:#68B0A1;color:#141517}}
         </style></head><body><main>
         <h1>\(esc(title))</h1>
         <p class="muted">\(esc(detail))</p>
-        <p class="muted"><code>\(esc(failedURL))</code></p>
+        \(failedLine)
+        \(reloadLink)
         </main></body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -414,6 +655,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
             payload["activeSpace"] = activeSpaceName
             payload["isPrivate"] = self.store?.isPrivate ?? false
+            payload["isDefaultBrowser"] = AppDelegate.isDefaultBrowser()
+            if let engine = self.store?.searchEngine {
+                payload["searchEngine"] = engine.toPayloadDictionary()
+            }
             payload["policy"] = activePolicyRaw
             payload["activeAgents"] = self.actionHandler?.activeAgentCount() ?? 0
             payload["spaces"] = spacesPayload
@@ -428,10 +673,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let dm = self.store?.downloadManager {
                 payload["downloads"] = dm.payloadDictionary()
             }
+            if let bm = self.store?.bookmarksStore {
+                payload["bookmarks"] = bm.payloadList()
+            }
+            if let hs = self.store?.historyStore {
+                payload["history"] = hs.payloadList()
+            }
             if let s = self.store {
                 payload["storage"] = StorageUsageSnapshot(
                     downloadsMetaBytes: s.downloadManager.historyFileBytes,
                     downloadsCount: s.downloadManager.items.count,
+                    historyCount: s.historyStore.items.count,
                     recentlyClosedCount: s.recentlyClosed.count,
                     runtimeLogCount: s.totalRuntimeLogCount,
                     lastCacheSweepAt: s.dataMaintenance.lastCacheSweepAt,
@@ -484,11 +736,84 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.evaluateJavaScript("window.__kestrelUpdateDownloads && window.__kestrelUpdateDownloads(\(json));")
     }
 
+    func pushBookmarksToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let bm = store?.bookmarksStore else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: bm.payloadList()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateBookmarks && window.__kestrelUpdateBookmarks(\(json));")
+    }
+
+    func pushDefaultBrowserToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true else { return }
+        let flag = AppDelegate.isDefaultBrowser() ? "true" : "false"
+        webView.evaluateJavaScript("window.__kestrelUpdateDefaultBrowser && window.__kestrelUpdateDefaultBrowser(\(flag));")
+    }
+
+    func pushSearchEngineToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let store else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: store.searchEngine.toPayloadDictionary()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateSearchEngine && window.__kestrelUpdateSearchEngine(\(json));")
+    }
+
+    func pushHistoryToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let hs = store?.historyStore else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: hs.payloadList()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateHistory && window.__kestrelUpdateHistory(\(json));")
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let url = webView.url, !url.absoluteString.hasPrefix("kestrel://") {
+            store?.setTabLoading(id: tabID, isLoading: true)
+        }
+    }
+
+    func certificateSummary(forHost host: String?) -> SiteCertificateSummary? {
+        guard let key = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !key.isEmpty else { return nil }
+        return tlsCertificatesByHost[key]
+    }
+
+    private func recordCertificateSummary(_ summary: SiteCertificateSummary, forHost host: String) {
+        let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        tlsCertificatesByHost[key] = summary
+        tlsCertificateOrder.removeAll { $0 == key }
+        tlsCertificateOrder.append(key)
+        while tlsCertificatesByHost.count > Self.maxTrackedTLSHosts, let oldest = tlsCertificateOrder.first {
+            tlsCertificateOrder.removeFirst()
+            tlsCertificatesByHost.removeValue(forKey: oldest)
+        }
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let committed = TLSEndpoint.from(url: webView.url) {
+            pendingMainFrameEndpoint = committed
+        }
+        // Do NOT clear lastTLSInterstitial here: loadHTMLString fires didCommit for the
+        // diagnostic interstitial itself before WebKit delivers the cancelled provisional error.
         actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
-        guard let currentURL = webView.url?.absoluteString,
-              !currentURL.hasPrefix("kestrel://"),
-              store?.isShieldEnabled(for: webView.url?.host) == true else { return }
+        guard let currentURL = webView.url?.absoluteString else { return }
+        if currentURL.hasPrefix("kestrel://") {
+            if abs(webView.pageZoom - 1.0) >= 0.005 {
+                webView.pageZoom = 1.0
+            }
+            return
+        }
+        if let store {
+            let savedZoom = store.zoomLevel(forHost: webView.url?.host)
+            if abs(webView.pageZoom - savedZoom) >= 0.005 {
+                webView.pageZoom = savedZoom
+            }
+            if store.tabs.first(where: { $0.id == tabID })?.isMuted == true {
+                setMediaMuted(true)
+            }
+        }
+        guard store?.isShieldEnabled(for: webView.url?.host) == true else { return }
         let cosmetic = KestrelCoreBridge.cosmeticResources(for: currentURL)
         if !cosmetic.css.isEmpty,
            let cssData = try? JSONSerialization.data(withJSONObject: [cosmetic.css]),
@@ -500,6 +825,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let currentURL = webView.url?.absoluteString ?? ""
+        if !currentURL.isEmpty && currentURL != "about:blank" {
+            lastFailedURL = nil
+        }
         if !currentURL.isEmpty {
             store?.updateTab(id: tabID, url: currentURL, title: webView.title)
         } else {
@@ -513,26 +841,160 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
 
+        if let scheme = webView.url?.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let store,
+           !store.isPrivate {
+            store.historyStore.recordVisit(url: currentURL, title: webView.title)
+            store.markDirty(.history)
+        }
+
         if let savedY = store?.tabs.first(where: { $0.id == tabID })?.scrollY, savedY > 0 {
             webView.evaluateJavaScript("window.scrollTo(0, \(Int(savedY)));")
+        }
+        if store?.tabs.first(where: { $0.id == tabID })?.isMuted == true {
+            setMediaMuted(true)
+        }
+        if let scheme = webView.url?.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let host = webView.url?.host, !host.isEmpty,
+           let pageURL = webView.url?.absoluteString,
+           let store,
+           store.faviconService.cachedIcon(forHost: host) == nil {
+            let shieldOn = store.isShieldEnabled(for: host)
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store else { return }
+                if let iconStr = try? await self.webView.evaluateJavaScript(KestrelWebScripts.extractFaviconURLJS) as? String,
+                   self.webView.url?.host?.lowercased() == host.lowercased(),
+                   let iconURL = URL(string: iconStr),
+                   await store.faviconService.fetchAndCache(iconURL: iconURL, pageHost: host, pageURL: pageURL, shieldEnabled: shieldOn) != nil {
+                    store.markDirty(.tabs)
+                }
+            }
         }
         resolveAllLoadWaiters(succeeded: true)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        if nsErr.code == NSURLErrorCancelled { return }
+        let now = Date()
+        if let entry = lastTLSInterstitial {
+            if now <= entry.expiresAt && (nsErr.code == NSURLErrorCancelled || Self.isTLSCertificateError(nsErr)) {
+                lastTLSInterstitial = nil
+                pendingMainFrameEndpoint = nil
+                resolveAllLoadWaiters(succeeded: false)
+                store?.recordEvent(actor: "tls", action: "interstitial_kept", target: entry.endpoint.host, status: "blocked", detail: "Preserved TLS diagnostic interstitial", tokens: 0, owasp: nil)
+                return
+            }
+            if now > entry.expiresAt {
+                lastTLSInterstitial = nil
+            }
+        }
+        if Self.isTLSCertificateError(nsErr) {
+            let failed = (nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? webView.url?.absoluteString ?? ""
+            let reason = SiteInfoSnapshot.classifyTLSError(nsErr)
+            renderErrorPage(
+                title: "Your connection is not private",
+                detail: "\(reason) Kestrel cancelled this connection to keep your data safe.",
+                failedURL: failed
+            )
+            resolveAllLoadWaiters(succeeded: false)
+            return
+        }
+        if nsErr.code == NSURLErrorCancelled {
+            if !webView.isLoading { store?.setTabLoading(id: tabID, isLoading: false) }
+            return
+        }
         let failed = (nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? webView.url?.absoluteString ?? ""
         renderErrorPage(title: "Could not load page", detail: error.localizedDescription, failedURL: failed)
         resolveAllLoadWaiters(succeeded: false)
     }
 
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard let endpoint = TLSEndpoint.fromChallenge(
+            host: challenge.protectionSpace.host,
+            port: challenge.protectionSpace.port
+        ), let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+
+        // Evaluate SecTrustEvaluateWithError off @MainActor (it may perform OCSP/AIA I/O).
+        let trustBox = SendableTrustBox(trust)
+        Task { @MainActor [weak self] in
+            let eval = await Task.detached(priority: .userInitiated) {
+                Self.evaluateTrustOffMain(trustBox, host: endpoint.host)
+            }.value
+            if let summary = eval.summary {
+                self?.recordCertificateSummary(summary, forHost: endpoint.host)
+            }
+            if eval.isValid {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+
+            // Fail closed: NEVER silently bypass invalid TLS certificates.
+            let reason = eval.errorReason ?? "The server's TLS certificate could not be verified."
+            self?.store?.recordEvent(
+                actor: "tls",
+                action: "reject_cert",
+                target: endpoint.host,
+                status: "blocked",
+                detail: reason,
+                tokens: 0,
+                owasp: nil
+            )
+            completionHandler(.cancelAuthenticationChallenge, nil)
+
+            guard let self else { return }
+            let targetEndpoint = self.pendingMainFrameEndpoint ?? TLSEndpoint.from(url: self.webView.url)
+            if targetEndpoint == endpoint {
+                self.lastTLSInterstitial = (
+                    endpoint: endpoint,
+                    expiresAt: Date().addingTimeInterval(Self.tlsInterstitialTTL)
+                )
+                self.renderErrorPage(
+                    title: "Your connection is not private",
+                    detail: "\(reason) Kestrel cancelled this connection to keep your data safe.",
+                    failedURL: endpoint.httpsURLString
+                )
+                self.actionHandler?.tabDidUpdate(tabID: self.tabID)
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        if nsErr.code == NSURLErrorCancelled { return }
+        if nsErr.code == NSURLErrorCancelled {
+            if !webView.isLoading { store?.setTabLoading(id: tabID, isLoading: false) }
+            return
+        }
         let failed = webView.url?.absoluteString ?? ""
         renderErrorPage(title: "Page load interrupted", detail: error.localizedDescription, failedURL: failed)
         resolveAllLoadWaiters(succeeded: false)
+    }
+
+    private func validatedExternalURL(for url: URL, sourceURL: String?) -> String? {
+        let s = url.absoluteString
+        if store?.isShieldEnabled(for: url.host) == true, let src = sourceURL, !src.isEmpty {
+            let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document")
+            if check.blocked {
+                store?.updateTab(id: tabID, incrementBlocked: 1)
+                store?.recordShieldBlock(url: s, rule: check.filter ?? "adblock-rust rule", layer: "Layer 1", latencyUs: check.latency_us)
+                store?.recordEvent(actor: "shield", action: "block_nav", target: s, status: "blocked", detail: check.filter ?? "Matched adblock-rust rule", tokens: 0, owasp: nil)
+                return nil
+            }
+        }
+        let v = KestrelCoreBridge.validateURL(s, profile: "human")
+        if !v.allowed {
+            store?.recordEvent(actor: "url_guard", action: "block_nav", target: s, status: "blocked", detail: v.reason ?? "Blocked URL", tokens: 0, owasp: v.owasp_id)
+            return nil
+        }
+        return v.normalized_url ?? s
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
@@ -549,34 +1011,38 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
 
+        let isBackgroundTabClick = navigationAction.navigationType == .linkActivated
+            && (navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber == 2)
+
         let s = url.absoluteString
         if s.hasPrefix("about:") { decisionHandler(.allow); return }
-        if s.hasPrefix("kestrel://") {
+        if url.scheme?.lowercased() == "kestrel" {
             let srcScheme = webView.url?.scheme?.lowercased()
             // Prevent external web pages from navigating or framing privileged kestrel:// routes.
             if srcScheme == nil || srcScheme == "kestrel" || navigationAction.navigationType == .other && (webView.url == nil || webView.url?.absoluteString == "about:blank") {
-                decisionHandler(.allow)
+                if isBackgroundTabClick && srcScheme == "kestrel" {
+                    actionHandler?.requestOpenBackgroundTab(url: s, parentID: tabID)
+                    decisionHandler(.cancel)
+                } else {
+                    decisionHandler(.allow)
+                }
             } else {
                 decisionHandler(.cancel)
             }
             return
         }
 
-        if store?.isShieldEnabled(for: url.host) == true, let src = webView.url?.absoluteString, !src.isEmpty {
-            let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document")
-            if check.blocked {
-                store?.updateTab(id: tabID, incrementBlocked: 1)
-                store?.recordShieldBlock(url: s, rule: check.filter ?? "adblock-rust rule", layer: "Layer 1", latencyUs: check.latency_us)
-                store?.recordEvent(actor: "shield", action: "block_nav", target: s, status: "blocked", detail: check.filter ?? "Matched adblock-rust rule", tokens: 0, owasp: nil)
-                decisionHandler(.cancel)
-                return
-            }
-        }
-        let v = KestrelCoreBridge.validateURL(s, profile: "human")
-        if !v.allowed {
-            store?.recordEvent(actor: "url_guard", action: "block_nav", target: s, status: "blocked", detail: v.reason ?? "Blocked URL", tokens: 0, owasp: v.owasp_id)
+        guard let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) else {
             decisionHandler(.cancel)
             return
+        }
+        if isBackgroundTabClick {
+            actionHandler?.requestOpenBackgroundTab(url: allowedURL, parentID: tabID)
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame == true {
+            pendingMainFrameEndpoint = TLSEndpoint.from(url: URL(string: allowedURL) ?? url)
         }
         decisionHandler(.allow)
     }
@@ -601,11 +1067,51 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         store?.downloadManager.attach(download, suggestedSourceURL: navigationResponse.response.url?.absoluteString)
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = Date()
+        let shouldAutoRetry = Self.shouldAutoRetryCrash(lastCrashAt: lastCrashAt, now: now)
+        lastCrashAt = now
+        store?.recordEvent(
+            actor: "system",
+            action: "webcontent_crash",
+            target: webView.url?.absoluteString ?? "tab",
+            status: "warn",
+            detail: shouldAutoRetry ? "WebContent terminated; reloading once" : "Repeated crash; showing recovery page",
+            tokens: 0,
+            owasp: nil
+        )
+        if shouldAutoRetry, let u = webView.url, !u.absoluteString.hasPrefix("about:") {
+            webView.reload()
+        } else {
+            renderErrorPage(
+                title: "This tab stopped responding",
+                detail: "The web process exited unexpectedly. Click Reload (⌘R) to try again.",
+                failedURL: webView.url?.absoluteString ?? ""
+            )
+        }
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        store?.closeTab(id: tabID)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // ADR-01: Re-attach user scripts, handlers, and content rules to Apple's provided config
         // so window.open() keeps a valid JS WindowProxy under full Kestrel protection.
         let targetURL = navigationAction.request.url?.absoluteString ?? "about:blank"
         if navigationAction.targetFrame == nil {
+            if navigationAction.modifierFlags.contains(.command) || navigationAction.buttonNumber == 2 {
+                if let url = navigationAction.request.url, !url.absoluteString.hasPrefix("about:") {
+                    if url.scheme?.lowercased() == "kestrel" {
+                        if webView.url?.scheme?.lowercased() == "kestrel" {
+                            actionHandler?.requestOpenBackgroundTab(url: url.absoluteString, parentID: tabID)
+                        }
+                    } else if let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) {
+                        actionHandler?.requestOpenBackgroundTab(url: allowedURL, parentID: tabID)
+                    }
+                }
+                return nil
+            }
             return actionHandler?.requestCreatePopupWebView(configuration: configuration, url: targetURL, parentID: tabID)
         }
         if let url = navigationAction.request.url {
@@ -676,19 +1182,61 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+        let requiredKinds: [SitePermissionKind]
+        let mediaLabel: String
+        switch type {
+        case .camera:
+            requiredKinds = [.camera]
+            mediaLabel = "your camera"
+        case .microphone:
+            requiredKinds = [.microphone]
+            mediaLabel = "your microphone"
+        case .cameraAndMicrophone:
+            requiredKinds = [.camera, .microphone]
+            mediaLabel = "your camera and microphone"
+        @unknown default:
+            requiredKinds = [.camera, .microphone]
+            mediaLabel = "your camera or microphone"
+        }
+
+        let host = origin.host
+        if let store {
+            let decisions = requiredKinds.map { store.sitePermission(forHost: host, kind: $0) }
+            if decisions.contains(.deny) {
+                decisionHandler(.deny)
+                return
+            }
+            if decisions.allSatisfy({ $0 == .allow }) {
+                decisionHandler(.grant)
+                return
+            }
+        }
+
+        guard let win = webView.window else {
+            decisionHandler(.deny)
+            return
+        }
         let alert = NSAlert()
-        alert.messageText = "Allow media access for \(origin.host)?"
-        alert.informativeText = "This site is requesting access to your camera or microphone."
+        alert.messageText = "Allow media access for \(host)?"
+        alert.informativeText = "This site is requesting access to \(mediaLabel). You can reset this permission anytime from the lock icon."
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
-        if let win = webView.window {
-            alert.beginSheetModal(for: win) { resp in
-                decisionHandler(resp == .alertSecondButtonReturn ? .grant : .deny)
+        alert.beginSheetModal(for: win) { [weak self] resp in
+            let granted = resp == .alertSecondButtonReturn
+            let decision: SitePermissionDecision = granted ? .allow : .deny
+            for kind in requiredKinds {
+                self?.store?.setSitePermission(decision, forHost: host, kind: kind)
             }
-        } else {
-            decisionHandler(.deny)
+            decisionHandler(granted ? .grant : .deny)
         }
     }
+
+    // Note on macOS public WKUIDelegate API boundaries:
+    // - `webView(_:requestDeviceOrientationAndMotionPermissionFor:initiatedByFrame:decisionHandler:)`
+    //   is marked `API_UNAVAILABLE(macos)` in the macOS 15.4 SDK.
+    // - Geolocation authorization has no public `WKUIDelegate` method on macOS (private selectors
+    //   are prohibited); WebKit delegates it to CoreLocation using NSLocationWhenInUseUsageDescription
+    //   in Resources/Info.plist.
 
     // MARK: - Lightweight DevTools Bridge (isolated `kestrel-devtools` content world)
 
@@ -791,6 +1339,7 @@ protocol TabHostActionDelegate: AnyObject {
     func tabProgressChanged(tabID: UUID, progress: Double)
     func requestOpenNewTab(url: String)
     func requestOpenChildTab(url: String, parentID: UUID)
+    func requestOpenBackgroundTab(url: String, parentID: UUID)
     func requestCreatePopupWebView(configuration: WKWebViewConfiguration, url: String, parentID: UUID) -> WKWebView?
     func requestPeek(url: URL)
     func requestEditSpaceIdentity(space: SpaceModel)
@@ -811,4 +1360,5 @@ protocol TabHostActionDelegate: AnyObject {
     func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState)
     func requestChooseDownloadFolder(completion: @escaping @MainActor (URL?) -> Void)
     func requestRetryDownload(id: UUID)
+    func requestExportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void)
 }

@@ -1,5 +1,13 @@
 import AppKit
 
+/// Minimal NSButton showing a pointing hand cursor on hover for clickable omnibox badges.
+private final class SecurityIconButton: NSButton {
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+}
+
 /// Precision Omnibox combining protocol/security glyph, host-vs-path visual hierarchy,
 /// inline loading progress hairline, Shield toggle pill, and Export/Capture trigger.
 @MainActor
@@ -25,16 +33,32 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return URLParts(scheme: scheme, host: String(afterScheme), rest: "")
     }
 
-    private let securityIcon = NSImageView()
+    nonisolated static func formattedZoomLabel(_ zoom: Double) -> String? {
+        let clamped = BrowserStore.clampedZoom(zoom)
+        guard abs(clamped - 1.0) >= 0.01 else { return nil }
+        return "\(Int((clamped * 100.0).rounded()))%"
+    }
+
+    private let securityIcon = SecurityIconButton()
     let textField = NSTextField()
+    private let zoomBtn = NSButton()
+    private let starBtn = NSButton()
     private let shieldBtn = NSButton()
     private let exportBtn = NSButton()
     private let progressLayer = CALayer()
     private var currentRawURL = ""
+    private var currentZoomLabel: String?
     private var isEditing = false
 
     var onSubmit: ((String) -> Void)?
     var onCancel: (() -> Void)?
+    var onQueryChanged: ((String) -> Void)?
+    var onMoveSelection: ((Int) -> Bool)?
+    var onAcceptSelection: (() -> Bool)?
+    var onEndEditing: (() -> Void)?
+    var onSecurityIconClicked: ((NSView) -> Void)?
+    var onZoomResetClicked: (() -> Void)?
+    var onBookmarkClicked: ((NSView) -> Void)?
     var onShieldClicked: (() -> Void)?
     var onExportClicked: ((NSView) -> Void)?
 
@@ -71,11 +95,17 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         progressLayer.frame = CGRect(x: 0, y: 0, width: 0, height: 2)
         layer?.addSublayer(progressLayer)
 
+        securityIcon.isBordered = false
+        securityIcon.imagePosition = .imageOnly
+        securityIcon.imageScaling = .scaleProportionallyDown
         securityIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         securityIcon.contentTintColor = KestrelTheme.inkMuted
+        securityIcon.toolTip = "Site information & security"
+        securityIcon.target = self
+        securityIcon.action = #selector(securityIconTapped)
         securityIcon.translatesAutoresizingMaskIntoConstraints = false
-        securityIcon.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        securityIcon.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        securityIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        securityIcon.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
         textField.placeholderString = "Search or enter website"
         textField.font = KestrelTheme.uiFont(size: 13)
@@ -88,6 +118,31 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         textField.lineBreakMode = .byTruncatingMiddle
         textField.delegate = self
         textField.translatesAutoresizingMaskIntoConstraints = false
+
+        zoomBtn.bezelStyle = .recessed
+        zoomBtn.isBordered = false
+        zoomBtn.wantsLayer = true
+        zoomBtn.layer?.cornerRadius = 5
+        zoomBtn.layer?.borderWidth = 0.5
+        zoomBtn.font = KestrelTheme.monoFont(size: 10.5, weight: .medium)
+        zoomBtn.contentTintColor = KestrelTheme.inkMuted
+        zoomBtn.toolTip = "Reset zoom to 100% (⌘0)"
+        zoomBtn.target = self
+        zoomBtn.action = #selector(zoomResetTapped)
+        zoomBtn.setContentHuggingPriority(.required, for: .horizontal)
+        zoomBtn.isHidden = true
+        zoomBtn.translatesAutoresizingMaskIntoConstraints = false
+        zoomBtn.heightAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
+
+        starBtn.image = NSImage(systemSymbolName: "star", accessibilityDescription: "Bookmark page")
+        starBtn.isBordered = false
+        starBtn.contentTintColor = KestrelTheme.inkMuted
+        starBtn.toolTip = "Bookmark this page (⌘⌥D)"
+        starBtn.target = self
+        starBtn.action = #selector(bookmarkTapped)
+        starBtn.translatesAutoresizingMaskIntoConstraints = false
+        starBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        starBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
         shieldBtn.image = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: "Shield status")
         shieldBtn.imagePosition = .imageLeading
@@ -114,7 +169,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         exportBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
         exportBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let trailStack = NSStackView(views: [shieldBtn, exportBtn])
+        let trailStack = NSStackView(views: [zoomBtn, starBtn, shieldBtn, exportBtn])
         trailStack.orientation = .horizontal
         trailStack.spacing = 6
         trailStack.alignment = .centerY
@@ -127,10 +182,10 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 30),
 
-            securityIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            securityIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             securityIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            textField.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 7),
+            textField.leadingAnchor.constraint(equalTo: securityIcon.trailingAnchor, constant: 4),
             textField.trailingAnchor.constraint(equalTo: trailStack.leadingAnchor, constant: -8),
             textField.centerYAnchor.constraint(equalTo: centerYAnchor),
 
@@ -144,23 +199,62 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         layer?.backgroundColor = KestrelTheme.surface.cgColor
         layer?.borderColor = (isEditing ? KestrelTheme.accent : KestrelTheme.hairline).cgColor
         progressLayer.backgroundColor = KestrelTheme.accent.cgColor
+        zoomBtn.contentTintColor = KestrelTheme.inkMuted
+        zoomBtn.layer?.backgroundColor = KestrelTheme.ground.cgColor
+        zoomBtn.layer?.borderColor = KestrelTheme.hairline.cgColor
+        applyZoomButtonTitle(currentZoomLabel)
     }
 
-    func setURL(_ urlString: String, isInternal: Bool) {
+    private func applyZoomButtonTitle(_ label: String?) {
+        guard let label else {
+            zoomBtn.attributedTitle = NSAttributedString(string: "")
+            return
+        }
+        zoomBtn.attributedTitle = NSAttributedString(
+            string: " \(label) ",
+            attributes: [
+                .font: KestrelTheme.monoFont(size: 10.5, weight: .medium),
+                .foregroundColor: KestrelTheme.inkMuted
+            ]
+        )
+    }
+
+    func setZoomLevel(_ zoom: Double, isInternal: Bool) {
+        guard !isInternal, let label = Self.formattedZoomLabel(zoom) else {
+            currentZoomLabel = nil
+            zoomBtn.isHidden = true
+            applyZoomButtonTitle(nil)
+            return
+        }
+        currentZoomLabel = label
+        applyZoomButtonTitle(label)
+        zoomBtn.setAccessibilityLabel("Zoom \(label), click to reset")
+        zoomBtn.isHidden = false
+    }
+
+    func setURL(_ urlString: String, isInternal: Bool, isTLSError: Bool = false) {
         currentRawURL = urlString
         let lower = urlString.lowercased()
         if isInternal {
             securityIcon.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Internal page")
             securityIcon.contentTintColor = KestrelTheme.accent
+            securityIcon.toolTip = "Internal Kestrel page"
+        } else if isTLSError {
+            securityIcon.image = NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: "Certificate not trusted")
+            securityIcon.contentTintColor = KestrelTheme.danger
+            securityIcon.toolTip = "Certificate not trusted — click for details"
         } else if lower.hasPrefix("https://") {
             securityIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Secure HTTPS")
             securityIcon.contentTintColor = KestrelTheme.accent
+            securityIcon.toolTip = "Connection is secure — click for site info"
         } else if lower.hasPrefix("http://") {
             securityIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Insecure HTTP")
             securityIcon.contentTintColor = KestrelTheme.warn
+            securityIcon.toolTip = "Not secure (HTTP) — click for site info"
         } else {
             securityIcon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Address")
             securityIcon.contentTintColor = KestrelTheme.inkMuted
+            securityIcon.toolTip = "Site information"
         }
         guard !isEditing else { return }
         applyFormattedURL(urlString)
@@ -180,6 +274,20 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         }
         textField.attributedStringValue = attr
     }
+
+    func setBookmarked(_ bookmarked: Bool, isInternal: Bool) {
+        starBtn.isHidden = isInternal
+        starBtn.isEnabled = !isInternal
+        guard !isInternal else { return }
+        starBtn.image = NSImage(
+            systemSymbolName: bookmarked ? "star.fill" : "star",
+            accessibilityDescription: bookmarked ? "Edit bookmark" : "Bookmark page"
+        )
+        starBtn.contentTintColor = bookmarked ? KestrelTheme.accent : KestrelTheme.inkMuted
+        starBtn.toolTip = bookmarked ? "Edit bookmark (⌘⌥D)" : "Bookmark this page (⌘⌥D)"
+    }
+
+    var bookmarkAnchorView: NSView { starBtn }
 
     func setShieldState(enabled: Bool, blockedCount: UInt64, isInternal: Bool) {
         shieldBtn.isEnabled = !isInternal
@@ -229,14 +337,30 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         textField.stringValue = currentRawURL
     }
 
+    func controlTextDidChange(_ obj: Notification) {
+        onQueryChanged?(textField.stringValue)
+    }
+
     func controlTextDidEndEditing(_ obj: Notification) {
         isEditing = false
         updateColors()
         applyFormattedURL(currentRawURL)
+        onEndEditing?()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.moveDown(_:)) {
+            return onMoveSelection?(1) == true
+        }
+        if commandSelector == #selector(NSResponder.moveUp(_:)) {
+            return onMoveSelection?(-1) == true
+        }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if onAcceptSelection?() == true {
+                isEditing = false
+                updateColors()
+                return true
+            }
             let val = textField.stringValue
             isEditing = false
             updateColors()
@@ -253,6 +377,109 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return false
     }
 
+    @objc private func securityIconTapped() { onSecurityIconClicked?(securityIcon) }
+    @objc private func zoomResetTapped() { onZoomResetClicked?() }
+    @objc private func bookmarkTapped() { onBookmarkClicked?(starBtn) }
     @objc private func shieldTapped() { onShieldClicked?() }
     @objc private func exportTapped() { onExportClicked?(exportBtn) }
+}
+
+/// Lightweight popover for editing or removing a bookmark directly from the omnibox star.
+@MainActor
+final class BookmarkPopoverController: NSViewController {
+    private let popover = NSPopover()
+    private let headingLabel = NSTextField(labelWithString: "Edit bookmark")
+    private let titleField = NSTextField()
+    private let folderCombo = NSComboBox()
+    private var currentItemID: UUID?
+
+    var onSave: ((UUID, String, String) -> Void)?
+    var onDelete: ((UUID) -> Void)?
+
+    override func loadView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 158))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = KestrelTheme.surface.cgColor
+
+        headingLabel.font = KestrelTheme.uiFont(size: 13, weight: .semibold)
+        headingLabel.textColor = KestrelTheme.ink
+
+        let titleLabel = NSTextField(labelWithString: "Title")
+        titleLabel.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
+        titleLabel.textColor = KestrelTheme.inkMuted
+
+        titleField.font = KestrelTheme.uiFont(size: 12.5)
+        titleField.placeholderString = "Bookmark title"
+        titleField.focusRingType = .default
+
+        let folderLabel = NSTextField(labelWithString: "Folder")
+        folderLabel.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
+        folderLabel.textColor = KestrelTheme.inkMuted
+
+        folderCombo.font = KestrelTheme.uiFont(size: 12.5)
+        folderCombo.isEditable = true
+        folderCombo.completes = true
+
+        let deleteBtn = NSButton(title: "Delete", target: self, action: #selector(deleteTapped))
+        deleteBtn.bezelStyle = .rounded
+        deleteBtn.contentTintColor = KestrelTheme.danger
+
+        let saveBtn = NSButton(title: "Save", target: self, action: #selector(saveTapped))
+        saveBtn.bezelStyle = .rounded
+        saveBtn.keyEquivalent = "\r"
+
+        let btnRow = NSStackView(views: [deleteBtn, NSView(), saveBtn])
+        btnRow.orientation = .horizontal
+        btnRow.alignment = .centerY
+
+        let stack = NSStackView(views: [headingLabel, titleLabel, titleField, folderLabel, folderCombo, btnRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.setCustomSpacing(10, after: folderCombo)
+
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+            titleField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            folderCombo.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            btnRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        self.view = container
+        popover.behavior = .transient
+        popover.contentViewController = self
+    }
+
+    func show(item: BookmarkItem, folders: [String], isNewlyAdded: Bool, relativeTo anchor: NSView) {
+        loadViewIfNeeded()
+        currentItemID = item.id
+        headingLabel.stringValue = isNewlyAdded ? "Bookmark added" : "Edit bookmark"
+        titleField.stringValue = item.title
+        folderCombo.removeAllItems()
+        let allFolders = Array(Set(folders + ["Bookmarks", item.folder])).sorted()
+        folderCombo.addItems(withObjectValues: allFolders)
+        folderCombo.stringValue = item.folder
+        view.layer?.backgroundColor = KestrelTheme.surface.cgColor
+        headingLabel.textColor = KestrelTheme.ink
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        view.window?.makeFirstResponder(titleField)
+        titleField.selectText(nil)
+    }
+
+    @objc private func saveTapped() {
+        guard let id = currentItemID else { return }
+        onSave?(id, titleField.stringValue, folderCombo.stringValue)
+        popover.performClose(nil)
+    }
+
+    @objc private func deleteTapped() {
+        guard let id = currentItemID else { return }
+        onDelete?(id)
+        popover.performClose(nil)
+    }
 }

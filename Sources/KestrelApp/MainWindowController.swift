@@ -39,7 +39,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private var isDrawerOpen = false
 
     private let omnibox = OmniboxView()
+    private let suggestionsController = OmniboxSuggestionsController()
     private let findBar = FindBarView()
+    private var findLastQuery = ""
+    private var findLastCaseSensitive = false
+    private var findLastTabID: UUID?
+    private var findMatchIndex = 0
+    private var findMatchTotal = 0
+    private var findMatchFound = false
+    private var findMatchCompleted = false
+    private var findQueryGeneration: UInt64 = 0
+    private var findStepGeneration: UInt64 = 0
     let webContainer = NSView()
     private let backBtn = HoverPillButton()
     private let fwdBtn = HoverPillButton()
@@ -48,6 +58,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let moreBtn = HoverPillButton()
     private let drawerBtn = NSButton()
     private var downloadsPopover: DownloadsPopoverController?
+    private var bookmarkPopover: BookmarkPopoverController?
+    private var siteInfoPopover: SiteInfoPopoverController?
     private var themeObserver: NSObjectProtocol?
     private var isActivePageLoading = false
     var devToolsView: DevToolsView?
@@ -105,6 +117,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     func windowWillClose(_ notification: Notification) {
+        suggestionsController.dismiss()
         if let themeObserver {
             NotificationCenter.default.removeObserver(themeObserver)
             self.themeObserver = nil
@@ -210,15 +223,40 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         configureIconButton(reloadBtn, symbol: "arrow.clockwise", tip: "Reload (⌘R)", action: #selector(reloadOrStop))
 
         omnibox.translatesAutoresizingMaskIntoConstraints = false
+        suggestionsController.faviconProvider = { [weak self] host in
+            self?.store.faviconService.cachedIcon(forHost: host)
+        }
+        suggestionsController.onAccept = { [weak self] suggestion in
+            self?.acceptOmniboxSuggestion(suggestion)
+        }
+        omnibox.onQueryChanged = { [weak self] query in
+            self?.updateOmniboxSuggestions(query: query)
+        }
+        omnibox.onMoveSelection = { [weak self] delta in
+            self?.suggestionsController.moveSelection(delta) ?? false
+        }
+        omnibox.onAcceptSelection = { [weak self] in
+            guard let self, let picked = self.suggestionsController.acceptSelection() else { return false }
+            self.acceptOmniboxSuggestion(picked)
+            return true
+        }
+        omnibox.onEndEditing = { [weak self] in
+            self?.suggestionsController.dismiss()
+        }
         omnibox.onSubmit = { [weak self] val in
             guard let self, let tab = self.store.activeTab else { return }
+            self.suggestionsController.dismiss()
             self.host(for: tab).load(urlString: val)
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
         omnibox.onCancel = { [weak self] in
             guard let self, let tab = self.store.activeTab else { return }
+            self.suggestionsController.dismiss()
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
+        omnibox.onSecurityIconClicked = { [weak self] anchor in self?.toggleSiteInfoPopover(relativeTo: anchor) }
+        omnibox.onZoomResetClicked = { [weak self] in self?.resetZoom() }
+        omnibox.onBookmarkClicked = { [weak self] anchor in self?.toggleBookmarkPopover(relativeTo: anchor) }
         omnibox.onShieldClicked = { [weak self] in self?.toggleSiteShield() }
         omnibox.onExportClicked = { [weak self] anchor in self?.showExportMenu(relativeTo: anchor) }
 
@@ -272,17 +310,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         findBar.isHidden = true
         findBar.translatesAutoresizingMaskIntoConstraints = false
         findBar.onQueryChanged = { [weak self] query, forward, caseSens in
-            guard let self, let wv = self.activeWebView() else { return }
-            let cfg = WKFindConfiguration()
-            cfg.backwards = !forward
-            cfg.caseSensitive = caseSens
-            cfg.wraps = true
-            wv.find(query, configuration: cfg) { res in
-                self.findBar.updateStatus(res.matchFound ? "Match" : "No match")
-            }
+            self?.handleFindQueryChanged(query: query, forward: forward, caseSensitive: caseSens)
         }
         findBar.onDismiss = { [weak self] in
             guard let self else { return }
+            self.resetFindState()
             self.findBar.isHidden = true
             if let tab = self.store.activeTab {
                 self.window?.makeFirstResponder(self.host(for: tab).webView)
@@ -441,6 +473,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         sidebar.onCloseTab = { [weak self] id in
             self?.store.closeTab(id: id)
         }
+        sidebar.onMoveTab = { [weak self] id, destIdx in
+            self?.store.moveTab(id: id, toIndexInActiveSpace: destIdx)
+        }
+        sidebar.onToggleMute = { [weak self] id in
+            guard let self else { return }
+            let muted = self.store.toggleTabMute(id: id)
+            self.hosts[id]?.setMediaMuted(muted)
+        }
+        sidebar.onPauseAllMedia = { [weak self] id in
+            self?.hosts[id]?.pauseAllMedia()
+        }
         sidebar.onNewTab = { [weak self] in
             self?.store.openTab(urlString: "kestrel://start")
             self?.focusAddressBar()
@@ -491,6 +534,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private func handleStoreDirty(_ flags: StoreDirtyFlags) {
         if flags.contains(.tabs) || flags.contains(.space) {
             refreshAll()
+            if flags.contains(.bookmarks) {
+                updateBookmarkIndicator()
+                for host in hosts.values { host.pushBookmarksToInternalPage() }
+            }
+            if flags.contains(.history) {
+                for host in hosts.values { host.pushHistoryToInternalPage() }
+            }
             return
         }
         if flags.contains(.shield) || flags.contains(.agents) {
@@ -507,6 +557,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             updateDownloadsIndicator()
             downloadsPopover?.reload()
             for host in hosts.values { host.pushDownloadsToInternalPage() }
+        }
+        if flags.contains(.bookmarks) {
+            updateBookmarkIndicator()
+            for host in hosts.values { host.pushBookmarksToInternalPage() }
+        }
+        if flags.contains(.history) {
+            for host in hosts.values { host.pushHistoryToInternalPage() }
         }
         if flags.contains(.data) {
             for host in hosts.values { host.pushStorageUsageToInternalPage() }
@@ -527,10 +584,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     func applyThemeUpdate() {
         refreshAppearance()
-        sidebar.reload()
+        sidebar.refreshTheme()
         sidebarResizeHandle.refreshTheme()
         findBar.refreshTheme()
-        omnibox.setURL(store.activeTab?.urlString ?? "kestrel://start", isInternal: store.activeTab?.urlString.hasPrefix("kestrel://") ?? true)
+        suggestionsController.refreshTheme()
+        omnibox.setURL(
+            store.activeTab?.urlString ?? "kestrel://start",
+            isInternal: store.activeTab?.urlString.hasPrefix("kestrel://") ?? true,
+            isTLSError: isActiveTabTLSError()
+        )
         updateToolbarBadges()
         updateDownloadsIndicator()
         downloadsPopover?.refreshTheme()
@@ -577,6 +639,47 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
     }
 
+    private func updateBookmarkIndicator() {
+        if let tab = store.activeTab {
+            let isInternal = tab.urlString.hasPrefix("kestrel://")
+            let scheme = URL(string: tab.urlString)?.scheme?.lowercased()
+            let canBookmark = !isInternal && (scheme == "http" || scheme == "https")
+            omnibox.setBookmarked(canBookmark && store.bookmarksStore.isBookmarked(url: tab.urlString), isInternal: !canBookmark)
+        } else {
+            omnibox.setBookmarked(false, isInternal: true)
+        }
+    }
+
+    @objc func toggleBookmarkOnActiveTab() {
+        toggleBookmarkPopover(relativeTo: omnibox.bookmarkAnchorView)
+    }
+
+    private func toggleBookmarkPopover(relativeTo anchor: NSView) {
+        guard let tab = store.activeTab,
+              let scheme = URL(string: tab.urlString)?.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
+
+        let existing = store.bookmarksStore.bookmark(forURL: tab.urlString)
+        let isNew = existing == nil
+        guard let item = existing ?? store.bookmarksStore.add(title: tab.title, url: tab.urlString, folder: "Bookmarks") else { return }
+        if isNew {
+            store.markDirty(.bookmarks)
+        }
+        if bookmarkPopover == nil {
+            let pop = BookmarkPopoverController()
+            pop.onSave = { [weak self] id, title, folder in
+                self?.store.bookmarksStore.update(id: id, title: title, folder: folder)
+                self?.store.markDirty(.bookmarks)
+            }
+            pop.onDelete = { [weak self] id in
+                self?.store.bookmarksStore.remove(id: id)
+                self?.store.markDirty(.bookmarks)
+            }
+            bookmarkPopover = pop
+        }
+        bookmarkPopover?.show(item: item, folders: store.bookmarksStore.folders, isNewlyAdded: isNew, relativeTo: anchor)
+    }
+
     private func updateToolbarBadges() {
         if let tab = store.activeTab {
             let isInternal = tab.urlString.hasPrefix("kestrel://")
@@ -584,6 +687,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             let enabled = store.isShieldEnabled(for: hostName)
             omnibox.setShieldState(enabled: enabled, blockedCount: store.latestShieldStats.blocked_requests, isInternal: isInternal)
         }
+        updateBookmarkIndicator()
         let activeAgents = store.isPrivate ? 0 : agentEngine.activeTaskCount
         let blocked = store.isPrivate ? 0 : store.agentEvents.filter { $0.status == "blocked" }.count
         let showAgentControl = !store.isPrivate && (isDrawerOpen || activeAgents > 0 || blocked > 0)
@@ -670,11 +774,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if let tab = store.activeTab {
             let isInternal = tab.urlString.hasPrefix("kestrel://")
             if !omnibox.isFocused {
-                omnibox.setURL(tab.urlString, isInternal: isInternal)
+                omnibox.setURL(tab.urlString, isInternal: isInternal, isTLSError: isActiveTabTLSError())
+            }
+            let zoomHost = hosts[tab.id]?.webView.url?.host ?? URL(string: tab.urlString)?.host
+            let zoom = isInternal ? 1.0 : store.zoomLevel(forHost: zoomHost)
+            omnibox.setZoomLevel(zoom, isInternal: isInternal)
+            if let tabHost = hosts[tab.id], !isInternal, abs(tabHost.webView.pageZoom - zoom) >= 0.005 {
+                tabHost.webView.pageZoom = zoom
             }
             moreBtn.contentTintColor = tab.isLockdown ? KestrelTheme.danger : KestrelTheme.inkMuted
             syncNavigationControls(for: hosts[tab.id]?.webView)
         } else {
+            omnibox.setZoomLevel(1.0, isInternal: true)
             backBtn.isEnabled = false
             fwdBtn.isEnabled = false
             updateLoadingIndicator(progress: 0)
@@ -796,20 +907,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     @objc func navigateBack() { if let tab = store.activeTab { hosts[tab.id]?.webView.goBack() } }
     @objc func navigateForward() { if let tab = store.activeTab { hosts[tab.id]?.webView.goForward() } }
     @objc func reloadActivePage(force: Bool = false) {
-        if let tab = store.activeTab {
-            if force { hosts[tab.id]?.webView.reloadFromOrigin() }
-            else { hosts[tab.id]?.webView.reload() }
+        guard let tab = store.activeTab, let host = hosts[tab.id] else { return }
+        let currentURL = host.webView.url?.absoluteString
+        if let failed = host.lastFailedURL, currentURL == nil || currentURL == "about:blank" {
+            host.load(urlString: failed)
+            return
         }
+        if force { host.webView.reloadFromOrigin() }
+        else { host.webView.reload() }
     }
     @objc private func goBack() { navigateBack() }
     @objc private func goForward() { navigateForward() }
     @objc private func reloadOrStop() {
-        guard let tab = store.activeTab, let wv = hosts[tab.id]?.webView else { return }
+        guard let tab = store.activeTab, let host = hosts[tab.id] else { return }
         if isActivePageLoading {
-            wv.stopLoading()
+            host.webView.stopLoading()
             updateLoadingIndicator(progress: 1.0)
         } else {
-            wv.reload()
+            let currentURL = host.webView.url?.absoluteString
+            if let failed = host.lastFailedURL, currentURL == nil || currentURL == "about:blank" {
+                host.load(urlString: failed)
+            } else {
+                host.webView.reload()
+            }
         }
     }
 
@@ -830,6 +950,104 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         reloadBtn.toolTip = loading ? "Stop loading (Esc)" : "Reload (⌘R)"
     }
     @objc func toggleZapper() { if let tab = store.activeTab { hosts[tab.id]?.webView.evaluateJavaScript(KestrelWebScripts.elementZapperJS) } }
+
+    private func isActiveTabTLSError() -> Bool {
+        guard let tab = store.activeTab,
+              let url = URL(string: tab.urlString),
+              url.scheme?.lowercased() == "https",
+              let cert = hosts[tab.id]?.certificateSummary(forHost: url.host) else {
+            return false
+        }
+        return !cert.isTrusted
+    }
+
+    private func buildActiveSiteInfoSnapshot() -> SiteInfoSnapshot {
+        guard let tab = store.activeTab else {
+            return SiteInfoSnapshot.build(
+                urlString: "",
+                isShieldEnabled: true,
+                isLockdown: false,
+                certificateSummary: nil,
+                permissions: [:]
+            )
+        }
+        let hostName = hosts[tab.id]?.webView.url?.host ?? URL(string: tab.urlString)?.host
+        return SiteInfoSnapshot.build(
+            urlString: tab.urlString,
+            isShieldEnabled: store.isShieldEnabled(for: hostName),
+            isLockdown: tab.isLockdown,
+            certificateSummary: hosts[tab.id]?.certificateSummary(forHost: hostName),
+            permissions: store.sitePermissions(forHost: hostName)
+        )
+    }
+
+    private func toggleSiteInfoPopover(relativeTo anchor: NSView) {
+        if let existing = siteInfoPopover, existing.isShown {
+            existing.close()
+            return
+        }
+        if siteInfoPopover == nil {
+            let pop = SiteInfoPopoverController()
+            pop.onToggleShield = { [weak self] in
+                guard let self else { return }
+                self.toggleSiteShield()
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+            }
+            pop.onToggleLockdown = { [weak self] in
+                guard let self else { return }
+                self.toggleLockdown()
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+            }
+            pop.onResetPermissions = { [weak self] host in
+                guard let self else { return }
+                self.store.resetSitePermissions(forHost: host)
+                self.store.recordEvent(actor: "privacy", action: "reset_permissions", target: host, status: "ok", detail: "Cleared saved site permissions", tokens: 0, owasp: nil)
+                self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                self.siteInfoPopover?.setFeedback("Permissions reset for \(host).")
+            }
+            pop.onClearSiteData = { [weak self] host in
+                self?.clearCookiesAndSiteData(forHost: host)
+            }
+            siteInfoPopover = pop
+        }
+        siteInfoPopover?.show(snapshot: buildActiveSiteInfoSnapshot(), relativeTo: anchor)
+    }
+
+    private func clearCookiesAndSiteData(forHost host: String) {
+        let dataStore = store.dataStore(for: store.activeSpace)
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        dataStore.fetchDataRecords(ofTypes: types) { [weak self] records in
+            let matching = records.filter {
+                SiteInfoSnapshot.matchesHost(recordDisplayName: $0.displayName, targetHost: host)
+            }
+            guard !matching.isEmpty else {
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                    self.siteInfoPopover?.setFeedback("No saved data found for \(host).")
+                }
+                return
+            }
+            dataStore.removeData(ofTypes: types, for: matching) { [weak self] in
+                let count = matching.count
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.store.recordEvent(
+                        actor: "privacy",
+                        action: "clear_site_data",
+                        target: host,
+                        status: "ok",
+                        detail: "Removed \(count) website data record(s)",
+                        tokens: 0,
+                        owasp: nil
+                    )
+                    self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
+                    let noun = count == 1 ? "record" : "records"
+                    self.siteInfoPopover?.setFeedback("Cleared \(count) data \(noun) for \(host).")
+                }
+            }
+        }
+    }
 
     @objc private func toggleSiteShield() {
         guard let tab = store.activeTab,
@@ -897,6 +1115,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             menu.addItem(NSMenuItem(title: "View Page Source", action: #selector(menuViewPageSource), keyEquivalent: ""))
         }
         menu.addItem(.separator())
+        if !isInternal {
+            let bmItem = NSMenuItem(
+                title: store.bookmarksStore.isBookmarked(url: store.activeTab?.urlString ?? "") ? "Edit Bookmark…" : "Bookmark This Page…",
+                action: #selector(menuToggleBookmark),
+                keyEquivalent: ""
+            )
+            menu.addItem(bmItem)
+        }
+        menu.addItem(NSMenuItem(title: "Bookmarks", action: #selector(menuOpenBookmarks), keyEquivalent: ""))
+        if !store.isPrivate {
+            menu.addItem(NSMenuItem(title: "History", action: #selector(menuOpenHistory), keyEquivalent: ""))
+        }
         menu.addItem(NSMenuItem(title: "Downloads", action: #selector(menuOpenDownloads), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Privacy & Shields", action: #selector(menuOpenShields), keyEquivalent: ""))
         if !store.isPrivate {
@@ -910,6 +1140,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     @objc private func menuNewTab() { store.openTab(urlString: "kestrel://start"); focusAddressBar() }
     @objc private func menuNewPrivateWindow() { onNewPrivateWindow?() }
+    @objc private func menuToggleBookmark() { toggleBookmarkOnActiveTab() }
+    @objc private func menuOpenBookmarks() { openOrFocusDashboard(url: "kestrel://start#bookmarks") }
+    @objc private func menuOpenHistory() { openOrFocusDashboard(url: "kestrel://start#history") }
     @objc private func menuOpenDownloads() { openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func menuOpenShields() { openOrFocusDashboard(url: "kestrel://start#shields") }
     @objc private func menuOpenImport() { openOrFocusDashboard(url: "kestrel://start#import") }
@@ -920,7 +1153,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     @objc private func cycleSplitView() { store.cycleSplitLayout() }
 
+    func windowDidResignKey(_ notification: Notification) {
+        suggestionsController.dismiss()
+    }
+
     func windowDidResize(_ notification: Notification) {
+        suggestionsController.dismiss()
         guard !fullscreenState.isElementFullscreenActive else { return }
         guard isSidebarOpen, let winW = window?.contentView?.bounds.width else { return }
         let reserved: CGFloat = isDrawerOpen ? drawerWidthConstraint.constant : 0
@@ -1017,12 +1255,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     func adjustZoom(delta: CGFloat) {
-        guard let wv = activeWebView() else { return }
-        wv.pageZoom = min(3.0, max(0.5, wv.pageZoom + delta))
+        guard let tab = store.activeTab,
+              !tab.urlString.hasPrefix("kestrel://"),
+              let wv = activeWebView() else { return }
+        let rawNext = BrowserStore.clampedZoom(Double(wv.pageZoom + delta))
+        let next = abs(rawNext - 1.0) < 0.01 ? 1.0 : rawNext
+        wv.pageZoom = next
+        let host = wv.url?.host ?? URL(string: tab.urlString)?.host
+        store.setZoomLevel(next, forHost: host)
+        omnibox.setZoomLevel(next, isInternal: false)
     }
 
     func resetZoom() {
-        activeWebView()?.pageZoom = 1.0
+        guard let tab = store.activeTab else { return }
+        if let wv = activeWebView() {
+            wv.pageZoom = 1.0
+        }
+        let isInternal = tab.urlString.hasPrefix("kestrel://")
+        let host = activeWebView()?.url?.host ?? URL(string: tab.urlString)?.host
+        if !isInternal {
+            store.setZoomLevel(1.0, forHost: host)
+        }
+        omnibox.setZoomLevel(1.0, isInternal: isInternal)
     }
 
     func promptFindInPage() {
@@ -1030,8 +1284,143 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         findBar.focusInput()
     }
 
+    private func resetFindState() {
+        findQueryGeneration &+= 1
+        findStepGeneration &+= 1
+        findLastQuery = ""
+        findLastCaseSensitive = false
+        findLastTabID = nil
+        findMatchIndex = 0
+        findMatchTotal = 0
+        findMatchFound = false
+        findMatchCompleted = false
+        findBar.updateStatus("")
+    }
+
+    private func handleFindQueryChanged(query: String, forward: Bool, caseSensitive: Bool) {
+        guard !query.isEmpty else {
+            resetFindState()
+            return
+        }
+        guard let tabID = store.activeTabID, let wv = activeWebView() else { return }
+        let isNewQuery = (query != findLastQuery) || (caseSensitive != findLastCaseSensitive) || (tabID != findLastTabID)
+        if isNewQuery {
+            findQueryGeneration &+= 1
+            findLastQuery = query
+            findLastCaseSensitive = caseSensitive
+            findLastTabID = tabID
+            findMatchIndex = 0
+            findMatchTotal = 0
+            findMatchFound = false
+            findMatchCompleted = false
+
+            let queryGen = findQueryGeneration
+            let countJS = KestrelWebScripts.countFindMatchesJS(query: query, caseSensitive: caseSensitive)
+            wv.evaluateJavaScript(countJS) { [weak self] val, _ in
+                Task { @MainActor in
+                    guard let self, queryGen == self.findQueryGeneration else { return }
+                    let rawCount = (val as? Int) ?? ((val as? NSNumber)?.intValue ?? 0)
+                    self.findMatchTotal = min(1000, max(0, rawCount))
+                    if self.findMatchCompleted {
+                        self.findBar.updateStatus(
+                            FindBarView.formatMatchStatus(
+                                found: self.findMatchFound,
+                                current: self.findMatchIndex,
+                                total: self.findMatchTotal
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        findStepGeneration &+= 1
+        let stepGen = findStepGeneration
+        let cfg = WKFindConfiguration()
+        cfg.backwards = !forward
+        cfg.caseSensitive = caseSensitive
+        cfg.wraps = true
+        wv.find(query, configuration: cfg) { [weak self] res in
+            Task { @MainActor in
+                guard let self, stepGen == self.findStepGeneration else { return }
+                self.findMatchFound = res.matchFound
+                self.findMatchCompleted = true
+                if res.matchFound {
+                    if isNewQuery {
+                        self.findMatchIndex = 1
+                    } else {
+                        let effectiveTotal = self.findMatchTotal > 999 ? 999 : self.findMatchTotal
+                        if effectiveTotal > 0 {
+                            if forward {
+                                self.findMatchIndex = (self.findMatchIndex % effectiveTotal) + 1
+                            } else {
+                                self.findMatchIndex = self.findMatchIndex <= 1 ? effectiveTotal : self.findMatchIndex - 1
+                            }
+                        } else {
+                            self.findMatchIndex = 1
+                        }
+                    }
+                } else {
+                    self.findMatchIndex = 0
+                }
+                self.findBar.updateStatus(
+                    FindBarView.formatMatchStatus(
+                        found: self.findMatchFound,
+                        current: self.findMatchIndex,
+                        total: self.findMatchTotal
+                    )
+                )
+            }
+        }
+    }
+
+    @objc func printActivePage() {
+        guard let wv = activeWebView(), let window else { return }
+        let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo.shared
+        printInfo.horizontalPagination = .fit
+        printInfo.verticalPagination = .automatic
+        printInfo.isHorizontallyCentered = true
+        let printOp = wv.printOperation(with: printInfo)
+        // CRITICAL macOS WebKit quirk: without setting view frame to webView.bounds
+        // and running modally, printOp.run() yields blank pages.
+        printOp.view?.frame = wv.bounds
+        printOp.showsPrintPanel = true
+        printOp.showsProgressPanel = true
+        printOp.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+    }
+
     func focusAddressBar() {
         omnibox.focusAndSelectAll()
+    }
+
+    private func updateOmniboxSuggestions(query: String) {
+        let ranked = OmniboxSuggestionRanker.build(
+            query: query,
+            tabs: store.tabs,
+            activeTabID: store.activeTabID,
+            bookmarks: store.bookmarksStore.items,
+            history: store.isPrivate ? [] : store.historyStore.items,
+            maxTotal: 8,
+            searchEngine: store.searchEngine
+        )
+        suggestionsController.update(suggestions: ranked, anchorView: omnibox)
+    }
+
+    private func acceptOmniboxSuggestion(_ suggestion: OmniboxSuggestion) {
+        suggestionsController.dismiss()
+        if let tabID = suggestion.targetTabID,
+           let targetTab = store.tabs.first(where: { $0.id == tabID }) {
+            if store.activeSpaceID != targetTab.spaceID {
+                store.switchSpace(id: targetTab.spaceID)
+            }
+            store.activeTabID = targetTab.id
+            refreshAll()
+            window?.makeFirstResponder(host(for: targetTab).webView)
+            return
+        }
+        guard let tab = store.activeTab else { return }
+        host(for: tab).load(urlString: suggestion.url)
+        window?.makeFirstResponder(host(for: tab).webView)
     }
 
     func closeActiveTab() {
@@ -1053,6 +1442,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
     func requestOpenNewTab(url: String) { store.openTab(urlString: url) }
     func requestOpenChildTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID) }
+    func requestOpenBackgroundTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID, activate: false) }
     func requestCreatePopupWebView(configuration: WKWebViewConfiguration, url: String, parentID: UUID) -> WKWebView? {
         let tab = store.openTab(urlString: url, parentID: parentID)
         let space = store.spaces.first(where: { $0.id == tab.spaceID }) ?? store.activeSpace
@@ -1258,6 +1648,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         if fullscreenState.owningTabID == tabID {
             requestExitElementFullscreen(tabID: tabID)
         }
+        hosts[tabID]?.resetActiveMediaFrames()
+        store.setTabMediaState(id: tabID, isPlaying: false)
     }
 
     func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState) {

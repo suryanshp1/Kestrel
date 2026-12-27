@@ -2,11 +2,138 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    enum ExternalURLDecision: Equatable, Sendable {
+        case open(normalizedURL: String)
+        case reject(reason: String)
+    }
+
+    private nonisolated static let allowedInternalHosts: Set<String> = ["start", "webmcp-demo"]
+    private nonisolated static let allowedStartFragments: Set<String> = [
+        "home", "shields", "bookmarks", "history", "downloads", "profiles",
+        "spaces", "data", "privacy", "storage", "extensions", "import",
+        "automation", "agents", "settings"
+    ]
+
+    nonisolated static func containsControlCharacters(_ string: String) -> Bool {
+        string.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    nonisolated static func classifyExternalOpenURL(_ url: URL) -> ExternalURLDecision {
+        let untrimmed = url.absoluteString
+        guard !containsControlCharacters(untrimmed) else {
+            return .reject(reason: "Control characters are not allowed in external URLs")
+        }
+        let raw = untrimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            return .reject(reason: "Empty external URL")
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else {
+            return .reject(reason: "Malformed external URL")
+        }
+        if components.user != nil || components.password != nil || url.user != nil || url.password != nil {
+            return .reject(reason: "Blocked userinfo@ authority component")
+        }
+        if let schemeRange = raw.range(of: "://") {
+            let afterScheme = raw[schemeRange.upperBound...]
+            let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+            if afterScheme[..<authorityEnd].contains("@") {
+                return .reject(reason: "Blocked userinfo@ authority component")
+            }
+        }
+
+        switch scheme {
+        case "http", "https":
+            guard let validated = BookmarksStore.validateHTTPURL(raw) else {
+                return .reject(reason: "Invalid HTTP(S) URL or empty host")
+            }
+            let guardResult = KestrelCoreBridge.validateURL(validated.normalized, profile: "human")
+            guard guardResult.allowed, let normalized = guardResult.normalized_url,
+                  !containsControlCharacters(normalized) else {
+                return .reject(reason: guardResult.reason ?? "Rejected by URL guard")
+            }
+            return .open(normalizedURL: normalized)
+
+        case "kestrel":
+            guard let host = components.host?.lowercased(), Self.allowedInternalHosts.contains(host) else {
+                return .reject(reason: "Unknown internal kestrel:// route")
+            }
+            guard components.port == nil,
+                  components.path.isEmpty || components.path == "/",
+                  components.query == nil else {
+                return .reject(reason: "Invalid internal kestrel:// path or query")
+            }
+            let candidate: String
+            if let fragment = components.fragment, !fragment.isEmpty {
+                let lowerFragment = fragment.lowercased()
+                guard host == "start", Self.allowedStartFragments.contains(lowerFragment) else {
+                    return .reject(reason: "Unknown internal kestrel:// fragment")
+                }
+                candidate = "kestrel://start#\(lowerFragment)"
+            } else {
+                candidate = "kestrel://\(host)"
+            }
+            let guardResult = KestrelCoreBridge.validateURL(candidate, profile: "human")
+            guard guardResult.allowed, let normalized = guardResult.normalized_url else {
+                return .reject(reason: guardResult.reason ?? "Rejected by URL guard")
+            }
+            return .open(normalizedURL: normalized)
+
+        default:
+            return .reject(reason: "Unsupported URL scheme '\(scheme)'")
+        }
+    }
+
+    nonisolated static func matchesBundleURL(_ handlerURL: URL?, bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+        guard let handlerURL else { return false }
+        let lhs = handlerURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let rhs = bundleURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return lhs == rhs
+    }
+
+    static func isDefaultBrowser() -> Bool {
+        guard let httpProbe = URL(string: "http://example.com"),
+              let httpsProbe = URL(string: "https://example.com") else { return false }
+        let ws = NSWorkspace.shared
+        return matchesBundleURL(ws.urlForApplication(toOpen: httpProbe))
+            && matchesBundleURL(ws.urlForApplication(toOpen: httpsProbe))
+    }
+
+    static func setDefaultBrowser(completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        let appURL = Bundle.main.bundleURL
+        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "http") { httpError in
+            if let httpError {
+                Task { @MainActor in completion(.failure(httpError)) }
+                return
+            }
+            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "https") { httpsError in
+                Task { @MainActor in
+                    if let httpsError {
+                        completion(.failure(httpsError))
+                    } else {
+                        completion(.success(()))
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated static func tabCycleDelta(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags) -> Int? {
+        guard keyCode == 48 else { return nil }
+        let mods = modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.control),
+              !mods.contains(.command),
+              !mods.contains(.option) else { return nil }
+        return mods.contains(.shift) ? -1 : 1
+    }
+
     private var store: BrowserStore!
     private var agentEngine: AgentEngine!
     private var mainWindow: MainWindowController!
     private var privateWindows: [MainWindowController] = []
+    private var pendingOpenURLs: [URL] = []
     private var statusItem: NSStatusItem?
+    private var keyEventMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let t0 = DispatchTime.now()
@@ -20,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agentEngine.attach(windowController: mainWindow)
         setupMenuBar()
         setupStatusBarIndicator()
+        installKeyEventMonitor()
         agentEngine.onActiveTaskCountChanged = { [weak self] count in
             self?.updateStatusBarIndicator(activeCount: count)
             self?.mainWindow.refreshAll()
@@ -27,6 +155,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         mainWindow.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if !pendingOpenURLs.isEmpty {
+            let queued = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            handleOpenURLs(queued)
+        }
         mainWindow.presentGuidedTourIfNeeded()
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000.0
@@ -35,6 +168,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             status: "ok", detail: String(format: "Interactive window ready in %.1f ms (zero telemetry)", elapsedMs),
             tokens: 0, owasp: nil
         )
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard mainWindow != nil else {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+        handleOpenURLs(urls)
+    }
+
+    private func handleOpenURLs(_ urls: [URL]) {
+        guard let mainWindow, let store else { return }
+        var openedAny = false
+        for url in urls {
+            switch Self.classifyExternalOpenURL(url) {
+            case .open(let normalizedURL):
+                _ = store.openTab(urlString: normalizedURL)
+                openedAny = true
+                store.recordEvent(
+                    actor: "system",
+                    action: "external_open",
+                    target: normalizedURL,
+                    status: "ok",
+                    detail: "Opened external link in new tab",
+                    tokens: 0,
+                    owasp: nil
+                )
+            case .reject(let reason):
+                store.recordEvent(
+                    actor: "security",
+                    action: "external_open_blocked",
+                    target: String(url.absoluteString.prefix(240)),
+                    status: "blocked",
+                    detail: reason,
+                    tokens: 0,
+                    owasp: "ASI05"
+                )
+            }
+        }
+        if openedAny {
+            mainWindow.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -46,6 +223,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = keyEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyEventMonitor = nil
+        }
         for pw in privateWindows { pw.store.shutdown() }
         privateWindows.removeAll()
         store.shutdown()
@@ -94,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "About Kestrel", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: ""))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Hide Kestrel", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -137,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reopen.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(reopen)
         fileMenu.addItem(NSMenuItem(title: "Focus Address Bar", action: #selector(focusURL), keyEquivalent: "l"))
+        fileMenu.addItem(NSMenuItem(title: "Print…", action: #selector(printPage), keyEquivalent: "p"))
         fileMenu.addItem(NSMenuItem(title: "Close Tab", action: #selector(closeTab), keyEquivalent: "w"))
         fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(NSMenuItem(title: "Back", action: #selector(goBack), keyEquivalent: "["))
@@ -170,7 +353,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(NSMenuItem(title: "Cycle Split View (1 / 2 / 4)", action: #selector(cycleSplit), keyEquivalent: "d"))
         viewMenu.addItem(NSMenuItem.separator())
-        viewMenu.addItem(NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+"))
+        let zoomInItem = NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "+")
+        zoomInItem.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(zoomInItem)
+        let zoomInEquals = NSMenuItem(title: "Zoom In", action: #selector(zoomIn), keyEquivalent: "=")
+        zoomInEquals.keyEquivalentModifierMask = [.command]
+        zoomInEquals.isHidden = true
+        zoomInEquals.allowsKeyEquivalentWhenHidden = true
+        viewMenu.addItem(zoomInEquals)
         viewMenu.addItem(NSMenuItem(title: "Zoom Out", action: #selector(zoomOut), keyEquivalent: "-"))
         viewMenu.addItem(NSMenuItem(title: "Actual Size", action: #selector(zoomReset), keyEquivalent: "0"))
         viewMenu.addItem(NSMenuItem.separator())
@@ -192,6 +382,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(sourceItem)
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
+
+        // Bookmarks Menu (keeps ⌘D bound to Cycle Split View)
+        let bookmarksItem = NSMenuItem()
+        let bookmarksMenu = NSMenu(title: "Bookmarks")
+        let addBmItem = NSMenuItem(title: "Bookmark This Page…", action: #selector(toggleBookmark), keyEquivalent: "d")
+        addBmItem.keyEquivalentModifierMask = [.command, .option]
+        bookmarksMenu.addItem(addBmItem)
+        let showBmItem = NSMenuItem(title: "Show Bookmarks", action: #selector(openBookmarks), keyEquivalent: "b")
+        showBmItem.keyEquivalentModifierMask = [.command, .shift]
+        bookmarksMenu.addItem(showBmItem)
+        bookmarksMenu.addItem(NSMenuItem.separator())
+        bookmarksMenu.addItem(NSMenuItem(title: "Export Bookmarks (HTML)…", action: #selector(exportBookmarksHTML), keyEquivalent: ""))
+        bookmarksItem.submenu = bookmarksMenu
+        mainMenu.addItem(bookmarksItem)
+
+        // History Menu
+        let historyItem = NSMenuItem()
+        let historyMenu = NSMenu(title: "History")
+        let showHistoryItem = NSMenuItem(title: "Show History", action: #selector(openHistory), keyEquivalent: "y")
+        historyMenu.addItem(showHistoryItem)
+        historyMenu.addItem(NSMenuItem.separator())
+        historyMenu.addItem(NSMenuItem(title: "Clear Browsing Data…", action: #selector(openDataPrivacy), keyEquivalent: ""))
+        historyItem.submenu = historyMenu
+        mainMenu.addItem(historyItem)
 
         // Agents Menu
         let agentItem = NSMenuItem()
@@ -233,12 +447,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private var targetWindow: MainWindowController {
-        if let key = NSApp.keyWindow,
-           let match = privateWindows.first(where: { $0.window === key }) {
-            return match
+    private func installKeyEventMonitor() {
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handleTabCycleKeyDown(event)
         }
-        return mainWindow
+    }
+
+    private func handleTabCycleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard let delta = Self.tabCycleDelta(keyCode: event.keyCode, modifierFlags: event.modifierFlags) else {
+            return event
+        }
+        guard let keyWindow = NSApp.keyWindow,
+              event.window === keyWindow,
+              let controller = windowController(for: keyWindow) else {
+            return event
+        }
+        controller.store.cycleTab(delta: delta)
+        return nil
+    }
+
+    private func windowController(for window: NSWindow?) -> MainWindowController? {
+        guard let window else { return nil }
+        if mainWindow?.window === window { return mainWindow }
+        return privateWindows.first(where: { $0.window === window })
+    }
+
+    private var targetWindow: MainWindowController {
+        windowController(for: NSApp.keyWindow) ?? mainWindow
     }
 
     @objc private func showMain() { mainWindow.showWindow(nil); NSApp.activate(ignoringOtherApps: true) }
@@ -267,6 +503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         targetWindow.store.reopenLastClosed()
     }
     @objc private func focusURL() { targetWindow.focusAddressBar() }
+    @objc private func printPage() { targetWindow.printActivePage() }
     @objc private func closeTab() { targetWindow.closeActiveTab() }
     @objc private func goBack() { targetWindow.navigateBack() }
     @objc private func goForward() { targetWindow.navigateForward() }
@@ -296,7 +533,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         targetWindow.toggleAgentDrawer()
     }
     @objc private func openWebMCP() { mainWindow.openOrFocusDashboard(url: "kestrel://webmcp-demo") }
+    @objc private func toggleBookmark() { targetWindow.toggleBookmarkOnActiveTab() }
+    @objc private func openBookmarks() { targetWindow.openOrFocusDashboard(url: "kestrel://start#bookmarks") }
+    @objc private func openHistory() {
+        guard !targetWindow.store.isPrivate else { return }
+        targetWindow.openOrFocusDashboard(url: "kestrel://start#history")
+    }
+    @objc private func openDataPrivacy() { targetWindow.openOrFocusDashboard(url: "kestrel://start#data") }
+    @objc private func exportBookmarksHTML() { targetWindow.exportBookmarksHTML() }
     @objc private func openDownloads() { targetWindow.openOrFocusDashboard(url: "kestrel://start#downloads") }
+    @objc private func checkForUpdates() {
+        UpdateChecker.shared.checkForUpdates(attachedTo: targetWindow.window)
+    }
     @objc private func showGuidedTour() {
         mainWindow.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)

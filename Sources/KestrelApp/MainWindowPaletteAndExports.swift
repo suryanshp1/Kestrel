@@ -129,6 +129,9 @@ extension MainWindowController {
             .init(title: "Save Screenshot (PNG)", subtitle: "Capture current viewport", shortcut: "", category: "Export", symbolName: "camera", run: { [weak self] in self?.exportScreenshotPNG() }),
             .init(title: "Toggle sidebar", subtitle: "Show or hide vertical tab bar", shortcut: "⌘⇧S", category: "View", symbolName: "sidebar.left", run: { [weak self] in self?.toggleSidebar() }),
             .init(title: "Reset sidebar width", subtitle: "Restore default \(Int(SidebarResizePolicy.defaultWidth))pt rail width", shortcut: "", category: "View", symbolName: "arrow.left.and.right", run: { [weak self] in self?.resetSidebarWidth() }),
+            .init(title: "Bookmark this page", subtitle: "Add or edit bookmark for the active tab", shortcut: "⌘⌥D", category: "Bookmarks", symbolName: "star", run: { [weak self] in self?.toggleBookmarkOnActiveTab() }),
+            .init(title: "Bookmarks", subtitle: "View, search & manage saved bookmarks", shortcut: "⌘⇧B", category: "Bookmarks", symbolName: "book", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#bookmarks") }),
+            .init(title: "Export Bookmarks (HTML)", subtitle: "Save Netscape-format bookmarks file", shortcut: "", category: "Bookmarks", symbolName: "square.and.arrow.up", run: { [weak self] in self?.exportBookmarksHTML() }),
             .init(title: "Downloads", subtitle: "View & manage downloaded files", shortcut: "⌥⌘L", category: "Files", symbolName: "arrow.down.circle", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#downloads") }),
             .init(title: "Data & Storage Retention", subtitle: "Delete caches/history & set auto-clean days", shortcut: "", category: "Privacy", symbolName: "internaldrive", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#data") }),
             .init(title: "Privacy & Shields", subtitle: "Filter lists, exceptions & adblock", shortcut: "", category: "Shield", symbolName: "shield.lefthalf.filled", run: { [weak self] in self?.openOrFocusDashboard(url: "kestrel://start#shields") }),
@@ -204,6 +207,45 @@ extension MainWindowController {
             detail: v.valid ? "SHA-256 chain valid" : "Chain broken at \(v.broken_at_id ?? "unknown")",
             tokens: 0, owasp: "ASI10"
         )
+    }
+
+    @objc func exportBookmarksHTML() {
+        requestExportBookmarks { [weak self] msg, ok in
+            self?.store.recordEvent(
+                actor: "bookmarks",
+                action: "export_html",
+                target: "kestrel-bookmarks.html",
+                status: ok ? "ok" : "cancelled",
+                detail: msg,
+                tokens: 0,
+                owasp: nil
+            )
+        }
+    }
+
+    func requestExportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void) {
+        guard let window else {
+            completion("No active window for save dialog.", false)
+            return
+        }
+        let html = store.bookmarksStore.exportNetscapeHTML()
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "kestrel-bookmarks.html"
+        panel.allowedContentTypes = [.html]
+        panel.beginSheetModal(for: window) { response in
+            Task { @MainActor in
+                guard response == .OK, let dest = panel.url else {
+                    completion("Bookmarks export cancelled.", false)
+                    return
+                }
+                do {
+                    try html.write(to: dest, atomically: true, encoding: .utf8)
+                    completion("Exported Netscape bookmarks to \(dest.lastPathComponent).", true)
+                } catch {
+                    completion("Bookmarks export failed: \(error.localizedDescription)", false)
+                }
+            }
+        }
     }
 
     func exportAuditLog() {

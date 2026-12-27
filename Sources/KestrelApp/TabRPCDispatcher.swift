@@ -40,7 +40,7 @@ extension TabWebViewHost {
         // Gate privileged native RPC handlers strictly to kestrel:// main frames (blocks website/iframe escalation).
         let webPageAllowedTypes: Set<String> = [
             "consoleLog", "networkEvent", "devtoolsPickCoords", "devtoolsPickerCancelled",
-            "zapRule", "enterElementFullscreen", "exitElementFullscreen"
+            "zapRule", "enterElementFullscreen", "exitElementFullscreen", "mediaState"
         ]
         if !webPageAllowedTypes.contains(type) && !Self.isTrustedInternalMessage(message) {
             store?.recordEvent(
@@ -96,6 +96,62 @@ extension TabWebViewHost {
                 store?.setHibernationMinutes(mins)
                 sendFeedback(id: "omni-feedback", message: "Auto-hibernation set to \(mins) minutes.", kind: "ok")
             }
+        case "setSearchEngine":
+            guard let store, !store.isPrivate else {
+                sendFeedback(id: "search-engine-feedback", message: "Switch to a normal window to change the search engine.", kind: "warn")
+                return
+            }
+            guard let presetRaw = body["preset"] as? String,
+                  let preset = SearchEnginePreset(rawValue: presetRaw) else {
+                sendFeedback(id: "search-engine-feedback", message: "Choose a valid search engine preset.", kind: "err")
+                return
+            }
+            let customTemplate = (body["customTemplate"] as? String) ?? ""
+            let nextConfig = SearchEngineConfig(preset: preset, customTemplate: customTemplate)
+            guard store.setSearchEngine(nextConfig) else {
+                sendFeedback(id: "search-engine-feedback", message: "Custom template must use https://, have a valid host, contain no userinfo@, and include %s in the path or query.", kind: "err")
+                return
+            }
+            pushSearchEngineToInternalPage()
+            sendFeedback(id: "search-engine-feedback", message: "Search engine set to \(store.searchEngine.activeDisplayName).", kind: "ok")
+        case "isDefaultBrowser":
+            pushDefaultBrowserToInternalPage()
+        case "setDefaultBrowser":
+            guard let store, !store.isPrivate else {
+                sendFeedback(id: "default-browser-feedback", message: "Switch to a normal window to change the default browser.", kind: "warn")
+                return
+            }
+            sendFeedback(id: "default-browser-feedback", message: "Confirm the macOS prompt to set Kestrel as your default browser…", kind: "warn")
+            AppDelegate.setDefaultBrowser { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.store?.recordEvent(
+                        actor: "system",
+                        action: "default_browser_set",
+                        target: "http/https",
+                        status: "ok",
+                        detail: "Requested Kestrel as default browser for http and https",
+                        tokens: 0,
+                        owasp: nil
+                    )
+                    self.pushDefaultBrowserToInternalPage()
+                    let isDefault = AppDelegate.isDefaultBrowser()
+                    self.sendFeedback(
+                        id: "default-browser-feedback",
+                        message: isDefault
+                            ? "Kestrel is now your default browser."
+                            : "Default browser request sent. Confirm in the macOS prompt if shown.",
+                        kind: isDefault ? "ok" : "warn"
+                    )
+                case .failure(let error):
+                    self.sendFeedback(
+                        id: "default-browser-feedback",
+                        message: "Could not set default browser: \(error.localizedDescription)",
+                        kind: "err"
+                    )
+                }
+            }
         case "setTheme":
             let accentHex = body["accentHex"] as? String
             let appearance = (body["appearance"] as? String).flatMap(ThemeAppearance.init(rawValue:))
@@ -128,6 +184,83 @@ extension TabWebViewHost {
             default: break
             }
             pushDownloadsToInternalPage()
+        case "bookmarkAction":
+            guard let bm = store?.bookmarksStore, let action = body["action"] as? String else { return }
+            let uuid = (body["id"] as? String).flatMap(UUID.init(uuidString:))
+            switch action {
+            case "add":
+                let url = (body["url"] as? String) ?? ""
+                let title = (body["title"] as? String) ?? ""
+                let folder = (body["folder"] as? String) ?? "Bookmarks"
+                if bm.add(title: title, url: url, folder: folder) == nil {
+                    sendFeedback(id: "bookmarks-feedback", message: "Enter a valid http:// or https:// URL.", kind: "err")
+                    return
+                }
+                sendFeedback(id: "bookmarks-feedback", message: "Bookmark saved.", kind: "ok")
+            case "update":
+                guard let uuid else { return }
+                let title = (body["title"] as? String) ?? ""
+                let folder = (body["folder"] as? String) ?? "Bookmarks"
+                bm.update(id: uuid, title: title, folder: folder)
+                sendFeedback(id: "bookmarks-feedback", message: "Bookmark updated.", kind: "ok")
+            case "remove":
+                let removed: Bool
+                if let uuid {
+                    removed = bm.remove(id: uuid)
+                } else if let url = body["url"] as? String {
+                    removed = bm.remove(url: url)
+                } else {
+                    removed = false
+                }
+                guard removed else { return }
+            case "open":
+                guard let url = body["url"] as? String,
+                      let validated = BookmarksStore.validateHTTPURL(url),
+                      KestrelCoreBridge.validateURL(validated.normalized, profile: "human").allowed else {
+                    sendFeedback(id: "bookmarks-feedback", message: "Blocked invalid bookmark URL.", kind: "err")
+                    return
+                }
+                actionHandler?.requestOpenNewTab(url: validated.normalized)
+                return
+            case "exportHTML":
+                actionHandler?.requestExportBookmarks { [weak self] msg, ok in
+                    self?.sendFeedback(id: "bookmarks-feedback", message: msg, kind: ok ? "ok" : "warn")
+                }
+                return
+            default:
+                break
+            }
+            store?.markDirty(.bookmarks)
+            pushBookmarksToInternalPage()
+        case "historyAction":
+            guard let store, !store.isPrivate, let action = body["action"] as? String else { return }
+            let uuid = (body["id"] as? String).flatMap(UUID.init(uuidString:))
+            switch action {
+            case "open":
+                guard let url = body["url"] as? String,
+                      let validated = BookmarksStore.validateHTTPURL(url),
+                      KestrelCoreBridge.validateURL(validated.normalized, profile: "human").allowed else {
+                    sendFeedback(id: "history-feedback", message: "Blocked invalid history URL.", kind: "err")
+                    return
+                }
+                actionHandler?.requestOpenNewTab(url: validated.normalized)
+                return
+            case "remove":
+                guard let uuid, store.historyStore.remove(id: uuid) else { return }
+            case "clear":
+                let range = (body["range"] as? String).flatMap(ClearTimeRange.init(rawValue:)) ?? .allTime
+                let cutoff: Date? = range == .allTime ? nil : range.cutoffDate()
+                let removed = store.historyStore.clear(since: cutoff)
+                sendFeedback(
+                    id: "history-feedback",
+                    message: removed > 0 ? "Cleared \(removed) history entr\(removed == 1 ? "y" : "ies")." : "History is already clear for that range.",
+                    kind: "ok"
+                )
+            default:
+                return
+            }
+            store.markDirty(.history)
+            pushHistoryToInternalPage()
         case "getStorageUsage":
             pushStorageUsageToInternalPage()
         case "setRetentionPolicy":
@@ -144,6 +277,7 @@ extension TabWebViewHost {
             if let v = (body["auditMaxBytes"] as? NSNumber)?.uint64Value { next.auditMaxBytes = v }
             if let v = (body["idleSiteDataDays"] as? NSNumber)?.intValue { next.idleSiteDataDays = v }
             if let v = body["clearLogsOnQuit"] as? Bool { next.clearLogsOnQuit = v }
+            if let v = (body["historyRetentionDays"] as? NSNumber)?.intValue { next.historyRetentionDays = v }
             store.dataMaintenance.updatePolicy(next)
             sendFeedback(id: "data-feedback", message: "Saved retention policy.", kind: "ok")
             pushStorageUsageToInternalPage()
@@ -170,7 +304,8 @@ extension TabWebViewHost {
                 downloadHistory: (body["downloadHistory"] as? Bool) ?? false,
                 siteDataAndCookies: (body["siteDataAndCookies"] as? Bool) ?? false,
                 auditLog: (body["auditLog"] as? Bool) ?? false,
-                downloadedFilters: (body["downloadedFilters"] as? Bool) ?? false
+                downloadedFilters: (body["downloadedFilters"] as? Bool) ?? false,
+                history: (body["history"] as? Bool) ?? false
             )
             sendFeedback(id: "data-feedback", message: "Deleting selected browsing data…", kind: "warn")
             Task { @MainActor [weak self] in
@@ -339,6 +474,15 @@ extension TabWebViewHost {
         case "exitElementFullscreen":
             guard message.frameInfo.isMainFrame else { return }
             actionHandler?.requestExitElementFullscreen(tabID: tabID)
+        case "mediaState":
+            guard let state = Self.parseMediaStatePayload(body) else { return }
+            let prefix = message.frameInfo.isMainFrame ? "main" : "sub"
+            let sec = message.frameInfo.securityOrigin
+            let safeID = state.frameID ?? (message.frameInfo.isMainFrame ? "main" : "unknown")
+            let frameKey = "\(prefix):\(sec.protocol)://\(sec.host):\(sec.port):\(safeID)"
+            let anyPlaying = recordMediaFrameState(key: frameKey, playing: state.playing, frameInfo: message.frameInfo)
+            applyMuteIfNeeded(to: message.frameInfo)
+            scheduleMediaStateCommit(anyPlaying: anyPlaying)
         case "networkEvent":
             guard message.frameInfo.isMainFrame,
                   let normalized = Self.normalizeNetworkEvent(body) else { return }
@@ -375,6 +519,31 @@ extension TabWebViewHost {
         default:
             break
         }
+    }
+
+    /// Strictly validates `mediaState` RPC payloads so integers/strings cannot spoof booleans,
+    /// and sanitizes optional `frameId` to ASCII `[A-Za-z0-9-]` (max 40 chars).
+    nonisolated static func parseMediaStatePayload(_ body: [String: Any]) -> (playing: Bool, muted: Bool, frameID: String?)? {
+        guard let rawPlaying = body["playing"], let rawMuted = body["muted"],
+              CFGetTypeID(rawPlaying as CFTypeRef) == CFBooleanGetTypeID(),
+              CFGetTypeID(rawMuted as CFTypeRef) == CFBooleanGetTypeID(),
+              let playing = rawPlaying as? Bool,
+              let muted = rawMuted as? Bool else {
+            return nil
+        }
+        let sanitizedID: String?
+        if let rawID = body["frameId"] as? String {
+            let filtered = String(rawID.unicodeScalars.filter {
+                ($0.value >= 48 && $0.value <= 57) ||
+                ($0.value >= 65 && $0.value <= 90) ||
+                ($0.value >= 97 && $0.value <= 122) ||
+                $0.value == 45
+            }.prefix(40))
+            sanitizedID = filtered.isEmpty ? nil : filtered
+        } else {
+            sanitizedID = nil
+        }
+        return (playing: playing, muted: muted, frameID: sanitizedID)
     }
 
     /// Validates and sanitizes status-only fetch/XHR events from the page before storing them.

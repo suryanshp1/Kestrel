@@ -38,7 +38,17 @@ final class BrowserStore {
 
     var activeHandoff: HandoffState?
     var currentRunAccess = RunDataAccessSummary()
+    nonisolated static let minSiteZoom: Double = 0.5
+    nonisolated static let maxSiteZoom: Double = 3.0
+    nonisolated static let maxSiteZoomHosts: Int = 500
+    nonisolated static let maxSitePermissionHosts: Int = 500
+
     var disabledShieldHosts: Set<String> = []
+    private(set) var siteZoomLevels: [String: Double] = [:]
+    private var siteZoomOrder: [String] = []
+    private(set) var sitePermissions: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
+    private var sitePermissionOrder: [String] = []
+    private(set) var searchEngine: SearchEngineConfig = SearchEngineConfig()
     var importedBookmarks: [ImportBookmarkDTO] = []
     var hibernationMinutes: Int
     var hasCompletedOnboarding: Bool
@@ -46,6 +56,9 @@ final class BrowserStore {
     var themeAppearance: ThemeAppearance
     let downloadManager: DownloadManager
     let dataMaintenance: DataMaintenanceService
+    let faviconService: FaviconService
+    let bookmarksStore: BookmarksStore
+    let historyStore: HistoryStore
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -98,6 +111,9 @@ final class BrowserStore {
         let hasCompletedOnboarding: Bool?
         let themeAccentHex: String?
         let themeAppearance: String?
+        let siteZoomLevels: [String: Double]?
+        let sitePermissions: [String: [String: String]]?
+        let searchEngine: SearchEngineConfig?
     }
     private static var stateURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -120,6 +136,9 @@ final class BrowserStore {
         self.themeAppearance = KestrelTheme.currentAppearance
         self.downloadManager = DownloadManager(isPrivate: isPrivate)
         self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate, mdm: mdmPolicy)
+        self.faviconService = FaviconService(isPrivate: isPrivate)
+        self.bookmarksStore = BookmarksStore(isPrivate: isPrivate)
+        self.historyStore = HistoryStore(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -173,6 +192,19 @@ final class BrowserStore {
             }
             self.activeSpaceID = self.spaces.contains(where: { $0.id == saved.activeSpaceID }) ? saved.activeSpaceID : self.spaces[0].id
             self.disabledShieldHosts = Set(saved.disabledShieldHosts)
+            if let savedZooms = saved.siteZoomLevels {
+                let sanitized = Self.sanitizeZoomLevels(savedZooms)
+                self.siteZoomLevels = sanitized
+                self.siteZoomOrder = sanitized.keys.sorted()
+            }
+            if let savedPerms = saved.sitePermissions {
+                let sanitized = Self.sanitizeSitePermissions(savedPerms)
+                self.sitePermissions = sanitized
+                self.sitePermissionOrder = sanitized.keys.sorted()
+            }
+            if let savedEngine = saved.searchEngine {
+                self.searchEngine = savedEngine.sanitized()
+            }
             self.hibernationMinutes = max(1, saved.hibernationMinutes)
             self.hasCompletedOnboarding = saved.hasCompletedOnboarding ?? false
             if let savedHex = saved.themeAccentHex, KestrelTheme.normalizeHex(savedHex) != nil {
@@ -231,6 +263,8 @@ final class BrowserStore {
             return
         }
         dataMaintenance.runQuitCleanupIfNeeded()
+        bookmarksStore.flush()
+        historyStore.flush()
         saveState(sync: true)
     }
 
@@ -327,6 +361,12 @@ final class BrowserStore {
         } else {
             validActiveID = persistedTabs.first(where: { $0.spaceID == activeSpaceID })?.id ?? persistedTabs.first?.id
         }
+        let encodedPerms: [String: [String: String]] = sitePermissions.reduce(into: [:]) { acc, pair in
+            guard !pair.value.isEmpty else { return }
+            acc[pair.key] = pair.value.reduce(into: [:]) { inner, entry in
+                inner[entry.key.rawValue] = entry.value.rawValue
+            }
+        }
         let persisted = PersistedState(
             schemaVersion: 1,
             spaces: spaces,
@@ -337,7 +377,10 @@ final class BrowserStore {
             hibernationMinutes: hibernationMinutes,
             hasCompletedOnboarding: hasCompletedOnboarding,
             themeAccentHex: themeAccentHex,
-            themeAppearance: themeAppearance.rawValue
+            themeAppearance: themeAppearance.rawValue,
+            siteZoomLevels: siteZoomLevels.isEmpty ? nil : siteZoomLevels,
+            sitePermissions: encodedPerms.isEmpty ? nil : encodedPerms,
+            searchEngine: searchEngine
         )
         let targetURL = Self.stateURL
         let encodedData = try? Self.stateEncoder.encode(persisted)
@@ -364,6 +407,132 @@ final class BrowserStore {
         scheduleSave()
     }
 
+    @discardableResult
+    func setSearchEngine(_ config: SearchEngineConfig) -> Bool {
+        if config.preset == .custom {
+            guard let valid = SearchEngineConfig.validateCustomTemplate(config.customTemplate) else {
+                return false
+            }
+            searchEngine = SearchEngineConfig(preset: .custom, customTemplate: valid)
+        } else {
+            let validCustom = SearchEngineConfig.validateCustomTemplate(config.customTemplate) ?? ""
+            searchEngine = SearchEngineConfig(preset: config.preset, customTemplate: validCustom)
+        }
+        scheduleSave()
+        recordEvent(
+            actor: "user",
+            action: "search_engine_change",
+            target: searchEngine.activeDisplayName,
+            status: "ok",
+            detail: "Default search engine set to \(searchEngine.activeDisplayName)",
+            tokens: 0,
+            owasp: nil
+        )
+        markDirty(.data)
+        return true
+    }
+
+    nonisolated static func clampedZoom(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return min(maxSiteZoom, max(minSiteZoom, value))
+    }
+
+    nonisolated private static func normalizeZoomHost(_ host: String?) -> String? {
+        guard let trimmed = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    nonisolated static func sanitizeZoomLevels(_ raw: [String: Double]) -> [String: Double] {
+        var out: [String: Double] = [:]
+        for key in raw.keys.sorted() {
+            guard let normKey = normalizeZoomHost(key), let val = raw[key] else { continue }
+            let clamped = clampedZoom(val)
+            guard abs(clamped - 1.0) >= 0.01 else { continue }
+            out[normKey] = clamped
+            if out.count >= maxSiteZoomHosts { break }
+        }
+        return out
+    }
+
+    func zoomLevel(forHost host: String?) -> Double {
+        guard let key = Self.normalizeZoomHost(host),
+              let stored = siteZoomLevels[key] else { return 1.0 }
+        return Self.clampedZoom(stored)
+    }
+
+    func setZoomLevel(_ zoom: Double, forHost host: String?) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        let clamped = Self.clampedZoom(zoom)
+        if abs(clamped - 1.0) < 0.01 {
+            guard siteZoomLevels.removeValue(forKey: key) != nil else { return }
+            siteZoomOrder.removeAll { $0 == key }
+        } else {
+            siteZoomOrder.removeAll { $0 == key }
+            siteZoomLevels[key] = clamped
+            siteZoomOrder.append(key)
+            while siteZoomLevels.count > Self.maxSiteZoomHosts, let oldest = siteZoomOrder.first {
+                siteZoomOrder.removeFirst()
+                siteZoomLevels.removeValue(forKey: oldest)
+            }
+            if siteZoomLevels.count > Self.maxSiteZoomHosts {
+                let excess = siteZoomLevels.count - Self.maxSiteZoomHosts
+                for k in siteZoomLevels.keys.sorted().prefix(excess) {
+                    siteZoomLevels.removeValue(forKey: k)
+                }
+            }
+        }
+        scheduleSave()
+    }
+
+    nonisolated static func sanitizeSitePermissions(_ raw: [String: [String: String]]) -> [String: [SitePermissionKind: SitePermissionDecision]] {
+        var out: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
+        for key in raw.keys.sorted() {
+            guard let normKey = normalizeZoomHost(key), let entries = raw[key] else { continue }
+            var parsed: [SitePermissionKind: SitePermissionDecision] = [:]
+            for (kRaw, vRaw) in entries {
+                guard let kind = SitePermissionKind(rawValue: kRaw),
+                      let decision = SitePermissionDecision(rawValue: vRaw) else { continue }
+                parsed[kind] = decision
+            }
+            guard !parsed.isEmpty else { continue }
+            out[normKey] = parsed
+            if out.count >= maxSitePermissionHosts { break }
+        }
+        return out
+    }
+
+    func sitePermission(forHost host: String?, kind: SitePermissionKind) -> SitePermissionDecision? {
+        guard let key = Self.normalizeZoomHost(host) else { return nil }
+        return sitePermissions[key]?[kind]
+    }
+
+    func sitePermissions(forHost host: String?) -> [SitePermissionKind: SitePermissionDecision] {
+        guard let key = Self.normalizeZoomHost(host) else { return [:] }
+        return sitePermissions[key] ?? [:]
+    }
+
+    func setSitePermission(_ decision: SitePermissionDecision, forHost host: String?, kind: SitePermissionKind) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        var map = sitePermissions[key] ?? [:]
+        map[kind] = decision
+        sitePermissions[key] = map
+        sitePermissionOrder.removeAll { $0 == key }
+        sitePermissionOrder.append(key)
+        while sitePermissions.count > Self.maxSitePermissionHosts, let oldest = sitePermissionOrder.first {
+            sitePermissionOrder.removeFirst()
+            sitePermissions.removeValue(forKey: oldest)
+        }
+        scheduleSave()
+    }
+
+    func resetSitePermissions(forHost host: String?) {
+        guard let key = Self.normalizeZoomHost(host) else { return }
+        guard sitePermissions.removeValue(forKey: key) != nil else { return }
+        sitePermissionOrder.removeAll { $0 == key }
+        scheduleSave()
+    }
+
     func setTheme(accentHex: String? = nil, appearance: ThemeAppearance? = nil) {
         if let accentHex, let norm = KestrelTheme.normalizeHex(accentHex) {
             themeAccentHex = norm
@@ -387,6 +556,56 @@ final class BrowserStore {
         for id in children { closeTab(id: id) }
     }
 
+    @discardableResult
+    func duplicateTab(id: UUID) -> BrowserTabModel? {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let source = tabs[idx]
+        let copy = BrowserTabModel(
+            id: UUID(),
+            spaceID: source.spaceID,
+            title: source.title,
+            urlString: source.urlString,
+            isPinned: false,
+            isHibernated: false,
+            isLockdown: source.isLockdown,
+            isAgentOwned: false,
+            parentTabID: source.parentTabID,
+            lastActiveAt: Date(),
+            blockedCount: 0,
+            scrollY: 0,
+            webMCPTools: []
+        )
+        tabs.insert(copy, at: idx + 1)
+        if source.spaceID == activeSpaceID {
+            activeTabID = copy.id
+        }
+        scheduleSave()
+        onChange?()
+        return copy
+    }
+
+    func closeOtherTabs(keeping id: UUID) {
+        guard let kept = tabs.first(where: { $0.id == id }) else { return }
+        let toClose = tabs.filter { $0.spaceID == kept.spaceID && $0.id != id && !$0.isPinned }.map(\.id)
+        guard !toClose.isEmpty else { return }
+        if let current = activeTabID, toClose.contains(current) {
+            activeTabID = id
+        }
+        for tabID in toClose { closeTab(id: tabID) }
+    }
+
+    func closeTabsBelow(id: UUID) {
+        guard let target = tabs.first(where: { $0.id == id }) else { return }
+        let spaceTabs = tabs.filter { $0.spaceID == target.spaceID }
+        guard let pos = spaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let toClose = spaceTabs[(pos + 1)...].filter { !$0.isPinned }.map(\.id)
+        guard !toClose.isEmpty else { return }
+        if let current = activeTabID, toClose.contains(current) {
+            activeTabID = id
+        }
+        for tabID in toClose { closeTab(id: tabID) }
+    }
+
     func hibernateTab(id: UUID, scrollY: Double = 0) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         tabs[idx].scrollY = scrollY
@@ -401,6 +620,40 @@ final class BrowserStore {
         guard idx >= 0 && idx < list.count else { return }
         activeTabID = list[idx].id
         scheduleSave(); onChange?()
+    }
+
+    func moveTab(id: UUID, toIndexInActiveSpace destinationIndex: Int) {
+        let spaceIndices = tabs.indices.filter { tabs[$0].spaceID == activeSpaceID }
+        guard spaceIndices.count > 1 else { return }
+        var spaceTabs = spaceIndices.map { tabs[$0] }
+        guard let sourceIdx = spaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = max(0, min(spaceTabs.count - 1, destinationIndex))
+        guard clamped != sourceIdx else { return }
+        let moved = spaceTabs.remove(at: sourceIdx)
+        spaceTabs.insert(moved, at: clamped)
+        for (slot, globalIdx) in spaceIndices.enumerated() {
+            tabs[globalIdx] = spaceTabs[slot]
+        }
+        scheduleSave()
+        markDirty(.tabs)
+    }
+
+    func cycleTab(delta: Int) {
+        let list = tabsInActiveSpace
+        guard list.count > 1 else { return }
+        guard let currentID = activeTabID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            activeTabID = list[0].id
+            scheduleSave()
+            markDirty(.tabs)
+            return
+        }
+        let step = delta % list.count
+        let nextIdx = (idx + step + list.count) % list.count
+        guard list[nextIdx].id != currentID else { return }
+        activeTabID = list[nextIdx].id
+        scheduleSave()
+        markDirty(.tabs)
     }
 
     var shouldShowOnboardingOnLaunch: Bool {
@@ -742,11 +995,11 @@ final class BrowserStore {
     }
 
     @discardableResult
-    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false) -> BrowserTabModel {
+    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false, activate: Bool = true) -> BrowserTabModel {
         let sid = spaceID ?? activeSpaceID
         let tab = makeTab(spaceID: sid, title: title ?? displayTitle(for: urlString), url: urlString, pinned: pinned, parentID: parentID, agentOwned: agentOwned)
         tabs.append(tab)
-        if sid == activeSpaceID {
+        if sid == activeSpaceID && activate {
             activeTabID = tab.id
         }
         scheduleSave()
@@ -892,19 +1145,26 @@ final class BrowserStore {
         if importedBookmarks.count > 200 {
             importedBookmarks = Array(importedBookmarks.prefix(200))
         }
+        bookmarksStore.addBatch(result.bookmarks.map { ($0.title, $0.url, $0.folder) })
         for spName in result.spaces.prefix(3) where !spaces.contains(where: { $0.name.lowercased() == spName.lowercased() }) {
             let sid = UUID()
             spaces.append(SpaceModel(id: sid, name: spName, dataStoreID: sid, policy: .readonly, isEphemeral: false, shieldEnabled: true))
         }
         scheduleSave()
         recordEvent(actor: "importer", action: "import_offline", target: result.browser_id, status: "ok", detail: result.note, tokens: 0, owasp: nil)
-        onChange?()
+        markDirty([.space, .bookmarks])
     }
 
     func exportVaultPayloadJSON() -> String {
+        let exportedBookmarks: [[String: String]]
+        if !bookmarksStore.items.isEmpty {
+            exportedBookmarks = bookmarksStore.items.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] }
+        } else {
+            exportedBookmarks = importedBookmarks.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] }
+        }
         let obj: [String: Any] = [
             "spaces": spaces.map { ["name": $0.name, "policy": $0.policy.rawValue, "ephemeral": $0.isEphemeral] },
-            "bookmarks": importedBookmarks.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] },
+            "bookmarks": exportedBookmarks,
             "disabledShieldHosts": Array(disabledShieldHosts)
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
@@ -939,6 +1199,38 @@ final class BrowserStore {
         if !dirty.isEmpty {
             markDirty(dirty)
         }
+    }
+
+    func setTabLoading(id: UUID, isLoading: Bool) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        guard tabs[idx].isLoading != isLoading else { return }
+        tabs[idx].isLoading = isLoading
+        markDirty(.tabs)
+    }
+
+    func setTabMediaState(id: UUID, isPlaying: Bool? = nil, isMuted: Bool? = nil) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        var changed = false
+        if let isPlaying, tabs[idx].isPlayingAudio != isPlaying {
+            tabs[idx].isPlayingAudio = isPlaying
+            changed = true
+        }
+        if let isMuted, tabs[idx].isMuted != isMuted {
+            tabs[idx].isMuted = isMuted
+            changed = true
+        }
+        if changed {
+            markDirty(.tabs)
+        }
+    }
+
+    @discardableResult
+    func toggleTabMute(id: UUID) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        let next = !tabs[idx].isMuted
+        tabs[idx].isMuted = next
+        markDirty(.tabs)
+        return next
     }
 
     func updateActiveTab(url: String? = nil, title: String? = nil, incrementBlocked: Int = 0) {
@@ -1022,6 +1314,8 @@ final class BrowserStore {
         switch hash {
         case "shields": return "Shields"
         case "downloads": return "Downloads"
+        case "bookmarks": return "Bookmarks"
+        case "history": return "History"
         case "data", "privacy", "storage": return "Data & Privacy"
         case "profiles", "spaces", "settings": return "Profiles"
         case "extensions": return "Extensions"

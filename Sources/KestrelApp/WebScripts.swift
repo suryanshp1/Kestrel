@@ -306,6 +306,33 @@ enum KestrelWebScripts {
     })();
     """#
 
+    /// Extracts the highest-priority raster favicon URL from the loaded document.
+    static let extractFaviconURLJS = #"""
+    (() => {
+      const links = Array.from(document.querySelectorAll('link[rel]')).filter((el) => {
+        const rel = (el.getAttribute('rel') || '').toLowerCase();
+        return rel.split(/\s+/).includes('icon') || rel === 'apple-touch-icon';
+      });
+      const scored = links.map((el) => {
+        const href = el.getAttribute('href') || '';
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        const rel = (el.getAttribute('rel') || '').toLowerCase();
+        const sizes = (el.getAttribute('sizes') || '').toLowerCase();
+        if (!href || type.includes('svg')) return null;
+        let score = rel.includes('icon') ? 10 : 5;
+        if (sizes.includes('32x32') || sizes.includes('64x64')) score += 5;
+        if (type.includes('png')) score += 2;
+        try {
+          const resolved = new URL(href, location.href);
+          if (resolved.pathname.toLowerCase().endsWith('.svg')) return null;
+          return { url: resolved.href, score };
+        } catch (_) { return null; }
+      }).filter(Boolean).sort((a, b) => b.score - a.score);
+      if (scored.length) return scored[0].url;
+      try { return new URL('/favicon.ico', location.origin).href; } catch (_) { return ''; }
+    })();
+    """#
+
     /// Extracts visible links (deduplicated) for Obscura-style --dump links / MCP inspection.
     static let extractLinksJS = #"""
     (() => {
@@ -426,12 +453,206 @@ enum KestrelWebScripts {
     })();
     """#
 
+    /// Public-API HTML5 media playback observer forwarding throttled state to the tab row indicator.
+    /// Runs in all frames (skips `kestrel:` internal pages) and checks `paused === false && !ended`.
+    static let mediaObserverJS = #"""
+    (() => {
+      'use strict';
+      if (location.protocol === 'kestrel:' || window.__kestrelMediaObserverInstalled) return;
+      window.__kestrelMediaObserverInstalled = true;
+
+      let timer = null;
+      let lastKey = '';
+      const frameId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+      const isMedia = (el) => el && (el.tagName === 'AUDIO' || el.tagName === 'VIDEO');
+
+      const snapshot = () => {
+        const forceMuted = window.__kestrelMuted === true;
+        const nodes = document.querySelectorAll('audio, video');
+        let playing = false;
+        let activeCount = 0;
+        let mutedCount = 0;
+        for (const el of nodes) {
+          if (el.paused === false && !el.ended) {
+            const isElMuted = el.muted || el.volume === 0;
+            activeCount += 1;
+            if (isElMuted) mutedCount += 1;
+            if (forceMuted || !isElMuted) {
+              playing = true;
+            }
+          }
+        }
+        const muted = forceMuted || (activeCount > 0 && mutedCount === activeCount);
+        return { playing, muted };
+      };
+
+      const emit = () => {
+        timer = null;
+        try {
+          const st = snapshot();
+          const key = (st.playing ? '1' : '0') + ':' + (st.muted ? '1' : '0');
+          if (key === lastKey) return;
+          lastKey = key;
+          window.webkit?.messageHandlers?.kestrel?.postMessage({
+            type: 'mediaState',
+            playing: st.playing,
+            muted: st.muted,
+            frameId
+          });
+        } catch (_) {}
+      };
+
+      const scheduleEmit = () => {
+        if (timer !== null) return;
+        timer = setTimeout(emit, 120);
+      };
+
+      ['play', 'playing', 'pause', 'ended', 'volumechange'].forEach((evt) => {
+        document.addEventListener(evt, (e) => {
+          const el = e.target;
+          if (!isMedia(el)) return;
+          if (evt === 'volumechange' && window.__kestrelMuted === true && !el.muted) {
+            if (el.dataset.__kestrelWasMuted === undefined) {
+              el.dataset.__kestrelWasMuted = '0';
+            }
+            el.muted = true;
+          }
+          scheduleEmit();
+        }, true);
+      });
+      window.addEventListener('pagehide', () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (lastKey.startsWith('1:')) {
+          lastKey = '0:0';
+          try {
+            window.webkit?.messageHandlers?.kestrel?.postMessage({
+              type: 'mediaState',
+              playing: false,
+              muted: window.__kestrelMuted === true,
+              frameId
+            });
+          } catch (_) {}
+        }
+      });
+    })();
+    """#
+
+    /// Best-effort public-API HTML5 mute helper. Saves prior muted state in `dataset.__kestrelWasMuted`
+    /// and watches newly inserted `<audio>`/`<video>` elements via `MutationObserver` while muted.
+    static func setMediaMutedJS(_ muted: Bool) -> String {
+        if muted {
+            return #"""
+            (() => {
+              'use strict';
+              window.__kestrelMuted = true;
+              const applyMute = (el) => {
+                if (!el || (el.tagName !== 'AUDIO' && el.tagName !== 'VIDEO')) return;
+                if (el.dataset.__kestrelWasMuted === undefined) {
+                  el.dataset.__kestrelWasMuted = el.muted ? '1' : '0';
+                }
+                el.muted = true;
+              };
+              document.querySelectorAll('audio, video').forEach(applyMute);
+              if (!window.__kestrelMuteObserver && typeof MutationObserver === 'function') {
+                const obs = new MutationObserver((mutations) => {
+                  if (window.__kestrelMuted !== true) return;
+                  for (const m of mutations) {
+                    for (const node of m.addedNodes) {
+                      if (!node || node.nodeType !== 1) continue;
+                      if (node.tagName === 'AUDIO' || node.tagName === 'VIDEO') {
+                        applyMute(node);
+                      } else if (typeof node.querySelectorAll === 'function') {
+                        node.querySelectorAll('audio, video').forEach(applyMute);
+                      }
+                    }
+                  }
+                });
+                const root = document.documentElement || document;
+                if (root) obs.observe(root, { childList: true, subtree: true });
+                window.__kestrelMuteObserver = obs;
+              }
+            })();
+            """#
+        }
+        return #"""
+        (() => {
+          'use strict';
+          window.__kestrelMuted = false;
+          if (window.__kestrelMuteObserver) {
+            try { window.__kestrelMuteObserver.disconnect(); } catch (_) {}
+            window.__kestrelMuteObserver = null;
+          }
+          document.querySelectorAll('audio, video').forEach((el) => {
+            if (el.dataset.__kestrelWasMuted !== undefined) {
+              el.muted = (el.dataset.__kestrelWasMuted === '1');
+              delete el.dataset.__kestrelWasMuted;
+            }
+          });
+        })();
+        """#
+    }
+
     static func jsonLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let arr = String(data: data, encoding: .utf8) else {
             return "\"\""
         }
         return "\(arr)[0]"
+    }
+
+    /// Counts visible text-node matches in `document.body` (capped at 1000 so `> 999` renders as `"999+"`).
+    /// Skips non-content tags (`SCRIPT`, `STYLE`, `NOSCRIPT`, `TEXTAREA`, `INPUT`).
+    static func countFindMatchesJS(query: String, caseSensitive: Bool) -> String {
+        let qExpr = jsonLiteral(query)
+        let csExpr = caseSensitive ? "true" : "false"
+        return """
+        (() => {
+          const rawQuery = \(qExpr);
+          if (!rawQuery || !document.body) return 0;
+          const caseSens = \(csExpr);
+          const needle = caseSens ? rawQuery : rawQuery.toLowerCase();
+          const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT']);
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+              const p = node.parentElement;
+              if (!p || skip.has(p.tagName)) return NodeFilter.FILTER_REJECT;
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          });
+          let count = 0;
+          let node;
+          while ((node = walker.nextNode()) !== null) {
+            const text = node.nodeValue || '';
+            if (!text) continue;
+            const hay = caseSens ? text : text.toLowerCase();
+            let pos = 0;
+            let idx;
+            while ((idx = hay.indexOf(needle, pos)) !== -1) {
+              count += 1;
+              if (count >= 1000) return 1000;
+              pos = idx + needle.length;
+            }
+          }
+          return count;
+        })();
+        """
+    }
+
+    /// Resolves the `href` of the nearest `a[href]` element at CSS viewport coordinates `(x, y)`.
+    static func linkURLAtPointJS(x: Int, y: Int) -> String {
+        """
+        (() => {
+          const el = document.elementFromPoint(\(x), \(y));
+          if (!el || typeof el.closest !== 'function') return '';
+          const anchor = el.closest('a[href]');
+          return anchor ? String(anchor.href || '') : '';
+        })();
+        """
     }
 
     /// Chrome/Brave-style single-window HTML5 Fullscreen API bridge.

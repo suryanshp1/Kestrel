@@ -6,6 +6,7 @@ import WebKit
 /// Uses zero private APIs (pure `NSView.willOpenMenu(_:with:)`).
 @MainActor
 final class KestrelWebView: WKWebView {
+    var onCopyCleanLink: ((_ x: Int, _ y: Int) -> Void)?
     var onInspectElementAtPoint: ((_ x: Int, _ y: Int) -> Void)?
     var onHideElement: (() -> Void)?
     var onViewPageSource: (() -> Void)?
@@ -16,6 +17,15 @@ final class KestrelWebView: WKWebView {
         let local = convert(event.locationInWindow, from: nil)
         let cssY = isFlipped ? local.y : (bounds.height - local.y)
         lastMenuPoint = NSPoint(x: max(0, local.x), y: max(0, cssY))
+
+        if let copyLinkIdx = menu.items.firstIndex(where: {
+            $0.identifier?.rawValue == "WKMenuItemIdentifierCopyLink" ||
+                $0.title.localizedCaseInsensitiveContains("Copy Link")
+        }) {
+            let cleanItem = NSMenuItem(title: "Copy Clean Link", action: #selector(handleCopyCleanLink), keyEquivalent: "")
+            cleanItem.target = self
+            menu.insertItem(cleanItem, at: copyLinkIdx + 1)
+        }
 
         if !menu.items.isEmpty {
             menu.addItem(.separator())
@@ -34,6 +44,10 @@ final class KestrelWebView: WKWebView {
         menu.addItem(sourceItem)
 
         super.willOpenMenu(menu, with: event)
+    }
+
+    @objc private func handleCopyCleanLink() {
+        onCopyCleanLink?(Int(lastMenuPoint.x.rounded()), Int(lastMenuPoint.y.rounded()))
     }
 
     @objc private func handleInspectElement() {
