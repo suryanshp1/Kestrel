@@ -49,6 +49,7 @@
     <footer class="ntp-footer">
       <span class="ntp-privacy" id="ntp-privacy-summary">Ad &amp; tracker blocking is on · Private on this Mac</span>
       <nav class="ntp-links" aria-label="Quick settings">
+        <button type="button" class="ntp-link" data-goto="bookmarks">Bookmarks</button>
         <button type="button" class="ntp-link" data-goto="shields">Shields</button>
         <button type="button" class="ntp-link" data-goto="downloads">Downloads</button>
         <button type="button" class="ntp-link" data-goto="profiles">Profiles</button>
@@ -79,6 +80,7 @@
     <div class="work">
       <nav class="k-nav" role="tablist" aria-label="Settings sections">
         <button type="button" class="k-tab" role="tab" id="tab-shields" aria-controls="panel-shields" aria-selected="true" data-view="shields">Shields</button>
+        <button type="button" class="k-tab" role="tab" id="tab-bookmarks" aria-controls="panel-bookmarks" aria-selected="false" data-view="bookmarks">Bookmarks</button>
         <button type="button" class="k-tab" role="tab" id="tab-downloads" aria-controls="panel-downloads" aria-selected="false" data-view="downloads">Downloads</button>
         <button type="button" class="k-tab" role="tab" id="tab-profiles" aria-controls="panel-profiles" aria-selected="false" data-view="profiles">Profiles</button>
         <button type="button" class="k-tab" role="tab" id="tab-data" aria-controls="panel-data" aria-selected="false" data-view="data">Data</button>
@@ -160,6 +162,46 @@
             </div>
           </div>
         </details>
+      </section>
+
+      <!-- PANEL 1A: Bookmarks -->
+      <section class="k-panel" id="panel-bookmarks" role="tabpanel" aria-labelledby="tab-bookmarks" hidden>
+        <div class="k-facts" aria-label="Bookmarks summary">
+          <div class="k-fact">
+            <span class="k-fact-label">Bookmarks</span>
+            <span class="k-fact-val" id="bm-fact-total">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Folders</span>
+            <span class="k-fact-val" id="bm-fact-folders">0</span>
+          </div>
+          <div class="k-fact">
+            <span class="k-fact-label">Storage</span>
+            <span class="k-fact-val" id="bm-fact-storage">Local</span>
+          </div>
+        </div>
+
+        <div id="bookmarks-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-form-row">
+          <input id="bm-search" class="k-input k-input-grow" type="search" placeholder="Search bookmarks…" aria-label="Search bookmarks">
+          <button type="button" class="k-btn" id="btn-bm-toggle-add">Add bookmark</button>
+          <button type="button" class="k-btn" id="btn-bm-export">Export HTML…</button>
+        </div>
+
+        <form class="k-form-row" id="bm-add-form" hidden>
+          <input id="bm-add-title" class="k-input" type="text" placeholder="Title" aria-label="Bookmark title" maxlength="160">
+          <input id="bm-add-url" class="k-input k-input-grow" type="text" placeholder="https://example.com" aria-label="Bookmark URL">
+          <input id="bm-add-folder" class="k-input" type="text" placeholder="Folder" value="Bookmarks" aria-label="Bookmark folder" maxlength="64" style="width:9rem">
+          <button type="submit" class="k-btn k-btn-primary">Save</button>
+          <button type="button" class="k-btn" id="btn-bm-cancel-add">Cancel</button>
+        </form>
+
+        <div class="k-section-head">
+          <h2>Saved bookmarks</h2>
+          <p class="k-note">Press ⌘⌥D on any page to bookmark it, or click the star in the address bar.</p>
+        </div>
+        <div class="k-list" id="bookmarks-list" aria-label="Saved bookmarks"></div>
       </section>
 
       <!-- PANEL 1B: Downloads -->

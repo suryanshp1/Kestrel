@@ -128,6 +128,46 @@ extension TabWebViewHost {
             default: break
             }
             pushDownloadsToInternalPage()
+        case "bookmarkAction":
+            guard let bm = store?.bookmarksStore, let action = body["action"] as? String else { return }
+            let uuid = (body["id"] as? String).flatMap(UUID.init(uuidString:))
+            switch action {
+            case "add":
+                let url = (body["url"] as? String) ?? ""
+                let title = (body["title"] as? String) ?? ""
+                let folder = (body["folder"] as? String) ?? "Bookmarks"
+                if bm.add(title: title, url: url, folder: folder) == nil {
+                    sendFeedback(id: "bookmarks-feedback", message: "Enter a valid http:// or https:// URL.", kind: "err")
+                    return
+                }
+                sendFeedback(id: "bookmarks-feedback", message: "Bookmark saved.", kind: "ok")
+            case "update":
+                guard let uuid else { return }
+                let title = (body["title"] as? String) ?? ""
+                let folder = (body["folder"] as? String) ?? "Bookmarks"
+                bm.update(id: uuid, title: title, folder: folder)
+                sendFeedback(id: "bookmarks-feedback", message: "Bookmark updated.", kind: "ok")
+            case "remove":
+                if let uuid {
+                    bm.remove(id: uuid)
+                } else if let url = body["url"] as? String {
+                    bm.remove(url: url)
+                }
+            case "open":
+                if let url = body["url"] as? String {
+                    actionHandler?.requestOpenNewTab(url: url)
+                }
+                return
+            case "exportHTML":
+                actionHandler?.requestExportBookmarks { [weak self] msg, ok in
+                    self?.sendFeedback(id: "bookmarks-feedback", message: msg, kind: ok ? "ok" : "warn")
+                }
+                return
+            default:
+                break
+            }
+            store?.markDirty(.bookmarks)
+            pushBookmarksToInternalPage()
         case "getStorageUsage":
             pushStorageUsageToInternalPage()
         case "setRetentionPolicy":

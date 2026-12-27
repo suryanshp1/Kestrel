@@ -47,6 +47,7 @@ final class BrowserStore {
     let downloadManager: DownloadManager
     let dataMaintenance: DataMaintenanceService
     let faviconService: FaviconService
+    let bookmarksStore: BookmarksStore
     var mdm: MDMPolicy
     var onChange: (() -> Void)?
     var onDirty: ((StoreDirtyFlags) -> Void)?
@@ -122,6 +123,7 @@ final class BrowserStore {
         self.downloadManager = DownloadManager(isPrivate: isPrivate)
         self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate, mdm: mdmPolicy)
         self.faviconService = FaviconService(isPrivate: isPrivate)
+        self.bookmarksStore = BookmarksStore(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -233,6 +235,7 @@ final class BrowserStore {
             return
         }
         dataMaintenance.runQuitCleanupIfNeeded()
+        bookmarksStore.flush()
         saveState(sync: true)
     }
 
@@ -894,19 +897,28 @@ final class BrowserStore {
         if importedBookmarks.count > 200 {
             importedBookmarks = Array(importedBookmarks.prefix(200))
         }
+        for bm in result.bookmarks.reversed() {
+            bookmarksStore.add(title: bm.title, url: bm.url, folder: bm.folder)
+        }
         for spName in result.spaces.prefix(3) where !spaces.contains(where: { $0.name.lowercased() == spName.lowercased() }) {
             let sid = UUID()
             spaces.append(SpaceModel(id: sid, name: spName, dataStoreID: sid, policy: .readonly, isEphemeral: false, shieldEnabled: true))
         }
         scheduleSave()
         recordEvent(actor: "importer", action: "import_offline", target: result.browser_id, status: "ok", detail: result.note, tokens: 0, owasp: nil)
-        onChange?()
+        markDirty([.space, .bookmarks])
     }
 
     func exportVaultPayloadJSON() -> String {
+        let exportedBookmarks: [[String: String]]
+        if !bookmarksStore.items.isEmpty {
+            exportedBookmarks = bookmarksStore.items.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] }
+        } else {
+            exportedBookmarks = importedBookmarks.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] }
+        }
         let obj: [String: Any] = [
             "spaces": spaces.map { ["name": $0.name, "policy": $0.policy.rawValue, "ephemeral": $0.isEphemeral] },
-            "bookmarks": importedBookmarks.prefix(100).map { ["title": $0.title, "url": $0.url, "folder": $0.folder] },
+            "bookmarks": exportedBookmarks,
             "disabledShieldHosts": Array(disabledShieldHosts)
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
@@ -1031,6 +1043,7 @@ final class BrowserStore {
         switch hash {
         case "shields": return "Shields"
         case "downloads": return "Downloads"
+        case "bookmarks": return "Bookmarks"
         case "data", "privacy", "storage": return "Data & Privacy"
         case "profiles", "spaces", "settings": return "Profiles"
         case "extensions": return "Extensions"

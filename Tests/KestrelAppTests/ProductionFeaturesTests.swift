@@ -91,4 +91,111 @@ struct ProductionFeaturesTests {
         privateSvc.clearCache()
         #expect(FileManager.default.fileExists(atPath: seededURL.path))
     }
+
+    @MainActor
+    @Test func bookmarksCRUDDedupAndNetscapeExport() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-bm-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = BookmarksStore(isPrivate: false, storageURL: tmp)
+        let a = store.add(title: "Example", url: "https://example.com", folder: "Reading")
+        let dup = store.add(title: "Example 2", url: "https://example.com/", folder: "Reading")
+        let dupCase = store.add(title: "Example 3", url: "HTTPS://EXAMPLE.COM/", folder: "Other")
+        #expect(a != nil && dup?.id == a?.id)
+        #expect(dupCase?.id == a?.id)
+        #expect(store.items.count == 1)
+        #expect(store.isBookmarked(url: "https://example.com"))
+        #expect(store.isBookmarked(url: "https://example.com/"))
+        #expect(store.search(query: "exam").count == 1)
+        #expect(store.search(query: "read").count == 1)
+
+        if let id = a?.id {
+            store.update(id: id, title: "Updated Example", folder: "Work")
+            #expect(store.items.first?.title == "Updated Example")
+            #expect(store.items.first?.folder == "Work")
+        }
+
+        let html = store.exportNetscapeHTML()
+        #expect(html.contains("<!DOCTYPE NETSCAPE-Bookmark-file-1>"))
+        #expect(html.contains("https://example.com"))
+        #expect(html.contains("Updated Example"))
+        #expect(html.contains("Work"))
+
+        store.flush()
+        let attrs = try FileManager.default.attributesOfItem(atPath: tmp.path)
+        let posix = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(posix == 0o600)
+
+        let reloaded = BookmarksStore(isPrivate: false, storageURL: tmp)
+        #expect(reloaded.items.count == 1)
+        #expect(reloaded.items.first?.title == "Updated Example")
+
+        store.remove(url: "https://example.com/")
+        #expect(store.items.isEmpty)
+        #expect(!store.isBookmarked(url: "https://example.com"))
+
+        if let b = store.add(title: "Docs", url: "https://developer.apple.com", folder: "Dev") {
+            store.remove(id: b.id)
+            #expect(store.items.isEmpty)
+        }
+    }
+
+    @MainActor
+    @Test func bookmarksRejectsUnsafeSchemesAndEscapesHTML() {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-bm-sec-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = BookmarksStore(isPrivate: false, storageURL: tmp)
+
+        #expect(store.add(title: "Empty", url: "") == nil)
+        #expect(store.add(title: "JS", url: "javascript:alert(1)") == nil)
+        #expect(store.add(title: "File", url: "file:///etc/passwd") == nil)
+        #expect(store.add(title: "Data", url: "data:text/html,<h1>x</h1>") == nil)
+        #expect(store.add(title: "Internal", url: "kestrel://start") == nil)
+        #expect(store.items.isEmpty)
+
+        let added = store.add(
+            title: "Tom & Jerry <\"Show\">",
+            url: "https://example.com/search?a=1&b=2",
+            folder: "Fun & <Games>"
+        )
+        #expect(added != nil)
+        let html = store.exportNetscapeHTML()
+        #expect(html.contains("Tom &amp; Jerry &lt;&quot;Show&quot;&gt;"))
+        #expect(html.contains("https://example.com/search?a=1&amp;b=2"))
+        #expect(html.contains("Fun &amp; &lt;Games&gt;"))
+        #expect(!html.contains("<Games>"))
+    }
+
+    @MainActor
+    @Test func bookmarksPrivateStoreDoesNotReadOrPersistToDisk() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-bm-priv-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let normal = BookmarksStore(isPrivate: false, storageURL: tmp)
+        #expect(normal.add(title: "Seeded", url: "https://seeded.example", folder: "Bookmarks") != nil)
+        normal.flush()
+        let originalBytes = try Data(contentsOf: tmp)
+
+        let priv = BookmarksStore(isPrivate: true, storageURL: tmp)
+        #expect(priv.isPrivate)
+        #expect(priv.items.isEmpty)
+        #expect(!priv.isBookmarked(url: "https://seeded.example"))
+
+        let privItem = priv.add(title: "Secret", url: "https://secret.example", folder: "Hidden")
+        #expect(privItem != nil)
+        #expect(priv.isBookmarked(url: "https://secret.example"))
+        if let privItem {
+            priv.update(id: privItem.id, title: "Updated Secret", folder: "Temp")
+            priv.remove(id: privItem.id)
+        }
+        priv.flush()
+        let afterBytes = try Data(contentsOf: tmp)
+        #expect(afterBytes == originalBytes)
+
+        let freshTmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-bm-priv-fresh-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: freshTmp) }
+        let privFresh = BookmarksStore(isPrivate: true, storageURL: freshTmp)
+        _ = privFresh.add(title: "NoWrite", url: "https://nowrite.example")
+        privFresh.flush()
+        #expect(!FileManager.default.fileExists(atPath: freshTmp.path))
+    }
 }

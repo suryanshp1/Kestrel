@@ -69,6 +69,7 @@
     disabledShieldHosts: [],
     shieldBlockLog: [],
     workerRuns: [],
+    bookmarks: [],
     downloads: {
       items: [],
       activeCount: 0,
@@ -153,13 +154,14 @@
     if (v === 'agents') return 'automation';
     if (v === 'settings') return 'profiles';
     if (v === 'privacy' || v === 'storage') return 'data';
-    if (['home', 'shields', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
+    if (['home', 'shields', 'bookmarks', 'downloads', 'profiles', 'data', 'extensions', 'import', 'automation'].includes(v)) return v;
     return 'home';
   }
 
   const VIEW_TITLES = {
     home: 'New Tab',
     shields: 'Shields',
+    bookmarks: 'Bookmarks',
     downloads: 'Downloads',
     profiles: 'Profiles',
     data: 'Data & Privacy',
@@ -170,6 +172,7 @@
 
   const VIEW_SCOPES = {
     shields: 'Blocks ads and trackers privately on this Mac.',
+    bookmarks: 'Saved locally on this Mac with zero sync telemetry. Export anytime as Netscape HTML.',
     downloads: 'Track active downloads, open saved files, or choose your save folder.',
     profiles: 'Customize appearance and keep logins, cookies, and history separate.',
     data: 'Delete caches, logs, and browsing data, or set automatic retention to stay light.',
@@ -198,6 +201,7 @@
     if (Array.isArray(incoming.disabledShieldHosts)) state.disabledShieldHosts = incoming.disabledShieldHosts;
     if (Array.isArray(incoming.shieldBlockLog)) state.shieldBlockLog = incoming.shieldBlockLog;
     if (Array.isArray(incoming.workerRuns)) state.workerRuns = incoming.workerRuns;
+    if (Array.isArray(incoming.bookmarks)) state.bookmarks = incoming.bookmarks;
     if (incoming.theme && typeof incoming.theme === 'object') {
       state.theme = { ...state.theme, ...incoming.theme };
       applyThemeCSS(state.theme);
@@ -230,6 +234,12 @@
     if (!incomingDownloads || typeof incomingDownloads !== 'object') return;
     state.downloads = { ...state.downloads, ...incomingDownloads };
     renderDownloads();
+  };
+
+  window.__kestrelUpdateBookmarks = (incomingBookmarks) => {
+    if (!Array.isArray(incomingBookmarks)) return;
+    state.bookmarks = incomingBookmarks;
+    renderBookmarks();
   };
 
   window.__kestrelUpdateStorage = (incomingStorage) => {
@@ -958,10 +968,92 @@
     setTxt('ret-status-note', noteParts.length ? noteParts.join(' · ') : 'No automatic cleanup recorded yet.');
   }
 
+  function renderBookmarks() {
+    const items = Array.isArray(state.bookmarks) ? state.bookmarks : [];
+    const totalEl = document.getElementById('bm-fact-total');
+    const foldersEl = document.getElementById('bm-fact-folders');
+    const storageEl = document.getElementById('bm-fact-storage');
+    const list = document.getElementById('bookmarks-list');
+
+    const folders = new Set(items.map((i) => i.folder || 'Bookmarks'));
+    if (totalEl) totalEl.textContent = String(items.length);
+    if (foldersEl) foldersEl.textContent = String(items.length ? folders.size : 0);
+    if (storageEl) storageEl.textContent = state.isPrivate ? 'Memory only' : 'Local';
+    if (!list) return;
+
+    const query = (document.getElementById('bm-search')?.value || '').trim().toLowerCase();
+    const filtered = query
+      ? items.filter((i) =>
+          String(i.title || '').toLowerCase().includes(query) ||
+          String(i.url || '').toLowerCase().includes(query) ||
+          String(i.folder || '').toLowerCase().includes(query))
+      : items;
+
+    list.innerHTML = '';
+    if (!filtered.length) {
+      list.appendChild(el('div', {
+        className: 'k-empty',
+        textContent: query ? 'No bookmarks match "' + query + '".' : 'No bookmarks saved yet. Press ⌘⌥D or click the star in the address bar.'
+      }));
+      return;
+    }
+
+    for (const bm of filtered) {
+      const editTitle = el('input', { className: 'k-input', type: 'text', value: bm.title || '', 'aria-label': 'Edit title', maxlength: '160' });
+      const editFolder = el('input', { className: 'k-input', type: 'text', value: bm.folder || 'Bookmarks', 'aria-label': 'Edit folder', maxlength: '64', style: 'width:10rem' });
+      const saveBtn = el('button', { type: 'button', className: 'k-btn k-btn-primary', textContent: 'Save' });
+      const delBtn = el('button', { type: 'button', className: 'k-btn k-btn-danger', textContent: 'Delete' });
+      const detail = el('div', { className: 'k-row-detail', hidden: '' }, [
+        el('div', { className: 'k-form-row' }, [editTitle, editFolder, saveBtn, delBtn])
+      ]);
+
+      saveBtn.addEventListener('click', () => {
+        const nextTitle = editTitle.value.trim() || bm.title;
+        const nextFolder = editFolder.value.trim() || 'Bookmarks';
+        if (hasNativeBridge) {
+          postNative('bookmarkAction', { action: 'update', id: bm.id, title: nextTitle, folder: nextFolder });
+        } else {
+          bm.title = nextTitle;
+          bm.folder = nextFolder;
+          renderBookmarks();
+        }
+      });
+      delBtn.addEventListener('click', () => {
+        if (hasNativeBridge) {
+          postNative('bookmarkAction', { action: 'remove', id: bm.id });
+        } else {
+          state.bookmarks = state.bookmarks.filter((x) => x.id !== bm.id);
+          renderBookmarks();
+        }
+      });
+
+      const editToggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': 'false', textContent: 'Edit' });
+      wireRowToggle(editToggle, detail);
+
+      const openBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Open' });
+      openBtn.addEventListener('click', () => {
+        if (hasNativeBridge) postNative('bookmarkAction', { action: 'open', url: bm.url });
+        else window.open(bm.url, '_blank', 'noopener');
+      });
+
+      const actions = el('div', { className: 'k-dl-actions' }, [openBtn, editToggle]);
+      list.appendChild(el('div', { className: 'k-row' }, [
+        el('div', { className: 'k-row-head' }, [
+          el('div', { className: 'k-row-title', textContent: bm.title || bm.url, title: bm.url }),
+          el('div', { className: 'k-row-sub k-mono', textContent: bm.url, title: bm.url }),
+          el('div', { className: 'k-state k-state-muted', textContent: bm.folder || 'Bookmarks' }),
+          actions
+        ]),
+        detail
+      ]));
+    }
+  }
+
   function renderAll() {
     renderNTP();
     renderFacts();
     renderTheme();
+    renderBookmarks();
     renderDownloads();
     renderStorage();
     renderSpaces();
@@ -1217,6 +1309,45 @@
       }
     });
   }
+
+  // Bookmarks controls
+  document.getElementById('bm-search')?.addEventListener('input', () => renderBookmarks());
+  document.getElementById('btn-bm-toggle-add')?.addEventListener('click', () => {
+    const form = document.getElementById('bm-add-form');
+    if (!form) return;
+    form.hidden = !form.hidden;
+    if (!form.hidden) document.getElementById('bm-add-url')?.focus();
+  });
+  document.getElementById('btn-bm-cancel-add')?.addEventListener('click', () => {
+    const form = document.getElementById('bm-add-form');
+    if (form) form.hidden = true;
+  });
+  document.getElementById('bm-add-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const titleInput = document.getElementById('bm-add-title');
+    const urlInput = document.getElementById('bm-add-url');
+    const folderInput = document.getElementById('bm-add-folder');
+    const rawUrl = (urlInput?.value || '').trim();
+    if (!rawUrl) return;
+    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : 'https://' + rawUrl;
+    const title = (titleInput?.value || '').trim();
+    const folder = (folderInput?.value || '').trim() || 'Bookmarks';
+    if (hasNativeBridge) {
+      postNative('bookmarkAction', { action: 'add', title, url, folder });
+    } else {
+      state.bookmarks.unshift({ id: String(Date.now()), title: title || url, url, folder, createdAt: new Date().toISOString() });
+      renderBookmarks();
+      window.__kestrelFeedback('bookmarks-feedback', 'Preview: bookmark added.', 'ok');
+    }
+    if (titleInput) titleInput.value = '';
+    if (urlInput) urlInput.value = '';
+    const form = document.getElementById('bm-add-form');
+    if (form) form.hidden = true;
+  });
+  document.getElementById('btn-bm-export')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('bookmarkAction', { action: 'exportHTML' });
+    else window.__kestrelFeedback('bookmarks-feedback', 'Preview mode: exports Netscape HTML inside Kestrel.app.', 'warn');
+  });
 
   // Downloads controls
   document.getElementById('dl-search')?.addEventListener('input', () => renderDownloads());

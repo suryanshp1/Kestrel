@@ -48,6 +48,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private let moreBtn = HoverPillButton()
     private let drawerBtn = NSButton()
     private var downloadsPopover: DownloadsPopoverController?
+    private var bookmarkPopover: BookmarkPopoverController?
     private var themeObserver: NSObjectProtocol?
     private var isActivePageLoading = false
     var devToolsView: DevToolsView?
@@ -219,6 +220,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             guard let self, let tab = self.store.activeTab else { return }
             self.window?.makeFirstResponder(self.host(for: tab).webView)
         }
+        omnibox.onBookmarkClicked = { [weak self] anchor in self?.toggleBookmarkPopover(relativeTo: anchor) }
         omnibox.onShieldClicked = { [weak self] in self?.toggleSiteShield() }
         omnibox.onExportClicked = { [weak self] anchor in self?.showExportMenu(relativeTo: anchor) }
 
@@ -508,6 +510,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             downloadsPopover?.reload()
             for host in hosts.values { host.pushDownloadsToInternalPage() }
         }
+        if flags.contains(.bookmarks) {
+            updateBookmarkIndicator()
+            for host in hosts.values { host.pushBookmarksToInternalPage() }
+        }
         if flags.contains(.data) {
             for host in hosts.values { host.pushStorageUsageToInternalPage() }
         }
@@ -577,6 +583,47 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
     }
 
+    private func updateBookmarkIndicator() {
+        if let tab = store.activeTab {
+            let isInternal = tab.urlString.hasPrefix("kestrel://")
+            let scheme = URL(string: tab.urlString)?.scheme?.lowercased()
+            let canBookmark = !isInternal && (scheme == "http" || scheme == "https")
+            omnibox.setBookmarked(canBookmark && store.bookmarksStore.isBookmarked(url: tab.urlString), isInternal: !canBookmark)
+        } else {
+            omnibox.setBookmarked(false, isInternal: true)
+        }
+    }
+
+    @objc func toggleBookmarkOnActiveTab() {
+        toggleBookmarkPopover(relativeTo: omnibox.bookmarkAnchorView)
+    }
+
+    private func toggleBookmarkPopover(relativeTo anchor: NSView) {
+        guard let tab = store.activeTab,
+              let scheme = URL(string: tab.urlString)?.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
+
+        let existing = store.bookmarksStore.bookmark(forURL: tab.urlString)
+        let isNew = existing == nil
+        guard let item = existing ?? store.bookmarksStore.add(title: tab.title, url: tab.urlString, folder: "Bookmarks") else { return }
+        if isNew {
+            store.markDirty(.bookmarks)
+        }
+        if bookmarkPopover == nil {
+            let pop = BookmarkPopoverController()
+            pop.onSave = { [weak self] id, title, folder in
+                self?.store.bookmarksStore.update(id: id, title: title, folder: folder)
+                self?.store.markDirty(.bookmarks)
+            }
+            pop.onDelete = { [weak self] id in
+                self?.store.bookmarksStore.remove(id: id)
+                self?.store.markDirty(.bookmarks)
+            }
+            bookmarkPopover = pop
+        }
+        bookmarkPopover?.show(item: item, folders: store.bookmarksStore.folders, isNewlyAdded: isNew, relativeTo: anchor)
+    }
+
     private func updateToolbarBadges() {
         if let tab = store.activeTab {
             let isInternal = tab.urlString.hasPrefix("kestrel://")
@@ -584,6 +631,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             let enabled = store.isShieldEnabled(for: hostName)
             omnibox.setShieldState(enabled: enabled, blockedCount: store.latestShieldStats.blocked_requests, isInternal: isInternal)
         }
+        updateBookmarkIndicator()
         let activeAgents = store.isPrivate ? 0 : agentEngine.activeTaskCount
         let blocked = store.isPrivate ? 0 : store.agentEvents.filter { $0.status == "blocked" }.count
         let showAgentControl = !store.isPrivate && (isDrawerOpen || activeAgents > 0 || blocked > 0)
@@ -897,6 +945,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             menu.addItem(NSMenuItem(title: "View Page Source", action: #selector(menuViewPageSource), keyEquivalent: ""))
         }
         menu.addItem(.separator())
+        if !isInternal {
+            let bmItem = NSMenuItem(
+                title: store.bookmarksStore.isBookmarked(url: store.activeTab?.urlString ?? "") ? "Edit Bookmark…" : "Bookmark This Page…",
+                action: #selector(menuToggleBookmark),
+                keyEquivalent: ""
+            )
+            menu.addItem(bmItem)
+        }
+        menu.addItem(NSMenuItem(title: "Bookmarks", action: #selector(menuOpenBookmarks), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Downloads", action: #selector(menuOpenDownloads), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Privacy & Shields", action: #selector(menuOpenShields), keyEquivalent: ""))
         if !store.isPrivate {
@@ -910,6 +967,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     @objc private func menuNewTab() { store.openTab(urlString: "kestrel://start"); focusAddressBar() }
     @objc private func menuNewPrivateWindow() { onNewPrivateWindow?() }
+    @objc private func menuToggleBookmark() { toggleBookmarkOnActiveTab() }
+    @objc private func menuOpenBookmarks() { openOrFocusDashboard(url: "kestrel://start#bookmarks") }
     @objc private func menuOpenDownloads() { openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func menuOpenShields() { openOrFocusDashboard(url: "kestrel://start#shields") }
     @objc private func menuOpenImport() { openOrFocusDashboard(url: "kestrel://start#import") }

@@ -193,6 +193,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
+        // Bookmarks Menu (keeps ⌘D bound to Cycle Split View)
+        let bookmarksItem = NSMenuItem()
+        let bookmarksMenu = NSMenu(title: "Bookmarks")
+        let addBmItem = NSMenuItem(title: "Bookmark This Page…", action: #selector(toggleBookmark), keyEquivalent: "d")
+        addBmItem.keyEquivalentModifierMask = [.command, .option]
+        bookmarksMenu.addItem(addBmItem)
+        let showBmItem = NSMenuItem(title: "Show Bookmarks", action: #selector(openBookmarks), keyEquivalent: "b")
+        showBmItem.keyEquivalentModifierMask = [.command, .shift]
+        bookmarksMenu.addItem(showBmItem)
+        bookmarksMenu.addItem(NSMenuItem.separator())
+        bookmarksMenu.addItem(NSMenuItem(title: "Export Bookmarks (HTML)…", action: #selector(exportBookmarksHTML), keyEquivalent: ""))
+        bookmarksItem.submenu = bookmarksMenu
+        mainMenu.addItem(bookmarksItem)
+
         // Agents Menu
         let agentItem = NSMenuItem()
         let agentMenu = NSMenu(title: "Agents")
@@ -296,6 +310,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         targetWindow.toggleAgentDrawer()
     }
     @objc private func openWebMCP() { mainWindow.openOrFocusDashboard(url: "kestrel://webmcp-demo") }
+    @objc private func toggleBookmark() { targetWindow.toggleBookmarkOnActiveTab() }
+    @objc private func openBookmarks() { targetWindow.openOrFocusDashboard(url: "kestrel://start#bookmarks") }
+    @objc private func exportBookmarksHTML() { targetWindow.exportBookmarksHTML() }
     @objc private func openDownloads() { targetWindow.openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func showGuidedTour() {
         mainWindow.showWindow(nil)

@@ -27,6 +27,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
 
     private let securityIcon = NSImageView()
     let textField = NSTextField()
+    private let starBtn = NSButton()
     private let shieldBtn = NSButton()
     private let exportBtn = NSButton()
     private let progressLayer = CALayer()
@@ -35,6 +36,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
 
     var onSubmit: ((String) -> Void)?
     var onCancel: (() -> Void)?
+    var onBookmarkClicked: ((NSView) -> Void)?
     var onShieldClicked: (() -> Void)?
     var onExportClicked: ((NSView) -> Void)?
 
@@ -89,6 +91,16 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         textField.delegate = self
         textField.translatesAutoresizingMaskIntoConstraints = false
 
+        starBtn.image = NSImage(systemSymbolName: "star", accessibilityDescription: "Bookmark page")
+        starBtn.isBordered = false
+        starBtn.contentTintColor = KestrelTheme.inkMuted
+        starBtn.toolTip = "Bookmark this page (⌘⌥D)"
+        starBtn.target = self
+        starBtn.action = #selector(bookmarkTapped)
+        starBtn.translatesAutoresizingMaskIntoConstraints = false
+        starBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        starBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
         shieldBtn.image = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: "Shield status")
         shieldBtn.imagePosition = .imageLeading
         shieldBtn.title = "0"
@@ -114,7 +126,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         exportBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
         exportBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let trailStack = NSStackView(views: [shieldBtn, exportBtn])
+        let trailStack = NSStackView(views: [starBtn, shieldBtn, exportBtn])
         trailStack.orientation = .horizontal
         trailStack.spacing = 6
         trailStack.alignment = .centerY
@@ -180,6 +192,20 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         }
         textField.attributedStringValue = attr
     }
+
+    func setBookmarked(_ bookmarked: Bool, isInternal: Bool) {
+        starBtn.isHidden = isInternal
+        starBtn.isEnabled = !isInternal
+        guard !isInternal else { return }
+        starBtn.image = NSImage(
+            systemSymbolName: bookmarked ? "star.fill" : "star",
+            accessibilityDescription: bookmarked ? "Edit bookmark" : "Bookmark page"
+        )
+        starBtn.contentTintColor = bookmarked ? KestrelTheme.accent : KestrelTheme.inkMuted
+        starBtn.toolTip = bookmarked ? "Edit bookmark (⌘⌥D)" : "Bookmark this page (⌘⌥D)"
+    }
+
+    var bookmarkAnchorView: NSView { starBtn }
 
     func setShieldState(enabled: Bool, blockedCount: UInt64, isInternal: Bool) {
         shieldBtn.isEnabled = !isInternal
@@ -253,6 +279,107 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         return false
     }
 
+    @objc private func bookmarkTapped() { onBookmarkClicked?(starBtn) }
     @objc private func shieldTapped() { onShieldClicked?() }
     @objc private func exportTapped() { onExportClicked?(exportBtn) }
+}
+
+/// Lightweight popover for editing or removing a bookmark directly from the omnibox star.
+@MainActor
+final class BookmarkPopoverController: NSViewController {
+    private let popover = NSPopover()
+    private let headingLabel = NSTextField(labelWithString: "Edit bookmark")
+    private let titleField = NSTextField()
+    private let folderCombo = NSComboBox()
+    private var currentItemID: UUID?
+
+    var onSave: ((UUID, String, String) -> Void)?
+    var onDelete: ((UUID) -> Void)?
+
+    override func loadView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 158))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = KestrelTheme.surface.cgColor
+
+        headingLabel.font = KestrelTheme.uiFont(size: 13, weight: .semibold)
+        headingLabel.textColor = KestrelTheme.ink
+
+        let titleLabel = NSTextField(labelWithString: "Title")
+        titleLabel.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
+        titleLabel.textColor = KestrelTheme.inkMuted
+
+        titleField.font = KestrelTheme.uiFont(size: 12.5)
+        titleField.placeholderString = "Bookmark title"
+        titleField.focusRingType = .default
+
+        let folderLabel = NSTextField(labelWithString: "Folder")
+        folderLabel.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
+        folderLabel.textColor = KestrelTheme.inkMuted
+
+        folderCombo.font = KestrelTheme.uiFont(size: 12.5)
+        folderCombo.isEditable = true
+        folderCombo.completes = true
+
+        let deleteBtn = NSButton(title: "Delete", target: self, action: #selector(deleteTapped))
+        deleteBtn.bezelStyle = .rounded
+        deleteBtn.contentTintColor = KestrelTheme.danger
+
+        let saveBtn = NSButton(title: "Save", target: self, action: #selector(saveTapped))
+        saveBtn.bezelStyle = .rounded
+        saveBtn.keyEquivalent = "\r"
+
+        let btnRow = NSStackView(views: [deleteBtn, NSView(), saveBtn])
+        btnRow.orientation = .horizontal
+        btnRow.alignment = .centerY
+
+        let stack = NSStackView(views: [headingLabel, titleLabel, titleField, folderLabel, folderCombo, btnRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.setCustomSpacing(10, after: folderCombo)
+
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+            titleField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            folderCombo.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            btnRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        self.view = container
+        popover.behavior = .transient
+        popover.contentViewController = self
+    }
+
+    func show(item: BookmarkItem, folders: [String], isNewlyAdded: Bool, relativeTo anchor: NSView) {
+        loadViewIfNeeded()
+        currentItemID = item.id
+        headingLabel.stringValue = isNewlyAdded ? "Bookmark added" : "Edit bookmark"
+        titleField.stringValue = item.title
+        folderCombo.removeAllItems()
+        let allFolders = Array(Set(folders + ["Bookmarks", item.folder])).sorted()
+        folderCombo.addItems(withObjectValues: allFolders)
+        folderCombo.stringValue = item.folder
+        view.layer?.backgroundColor = KestrelTheme.surface.cgColor
+        headingLabel.textColor = KestrelTheme.ink
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        view.window?.makeFirstResponder(titleField)
+        titleField.selectText(nil)
+    }
+
+    @objc private func saveTapped() {
+        guard let id = currentItemID else { return }
+        onSave?(id, titleField.stringValue, folderCombo.stringValue)
+        popover.performClose(nil)
+    }
+
+    @objc private func deleteTapped() {
+        guard let id = currentItemID else { return }
+        onDelete?(id)
+        popover.performClose(nil)
+    }
 }

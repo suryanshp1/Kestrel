@@ -58,7 +58,7 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeTask.didReceive(resp)
             urlSchemeTask.didFinish()
             return
-        } else if rel.isEmpty || ["start", "shields", "downloads", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
+        } else if rel.isEmpty || ["start", "shields", "downloads", "bookmarks", "data", "privacy", "storage", "profiles", "agents", "extensions", "import", "settings"].contains(rel) {
             rel = "index.html"
         }
         let fileURL = webRoot.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
@@ -436,6 +436,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let dm = self.store?.downloadManager {
                 payload["downloads"] = dm.payloadDictionary()
             }
+            if let bm = self.store?.bookmarksStore {
+                payload["bookmarks"] = bm.payloadList()
+            }
             if let s = self.store {
                 payload["storage"] = StorageUsageSnapshot(
                     downloadsMetaBytes: s.downloadManager.historyFileBytes,
@@ -490,6 +493,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard let data = try? JSONSerialization.data(withJSONObject: dm.payloadDictionary()),
               let json = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.__kestrelUpdateDownloads && window.__kestrelUpdateDownloads(\(json));")
+    }
+
+    func pushBookmarksToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let bm = store?.bookmarksStore else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: bm.payloadList()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateBookmarks && window.__kestrelUpdateBookmarks(\(json));")
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -848,4 +859,5 @@ protocol TabHostActionDelegate: AnyObject {
     func tabNativeFullscreenStateChanged(tabID: UUID, state: WKWebView.FullscreenState)
     func requestChooseDownloadFolder(completion: @escaping @MainActor (URL?) -> Void)
     func requestRetryDownload(id: UUID)
+    func requestExportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void)
 }

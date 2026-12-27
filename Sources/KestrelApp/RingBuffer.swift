@@ -91,6 +91,7 @@ struct StoreDirtyFlags: OptionSet, Sendable {
     static let downloads = Self(rawValue: 1 << 6)
     static let theme     = Self(rawValue: 1 << 7)
     static let data      = Self(rawValue: 1 << 8)
+    static let bookmarks = Self(rawValue: 1 << 9)
 
-    static let all: Self = [.tabs, .space, .shield, .agents, .logs, .handoff, .downloads, .theme, .data]
+    static let all: Self = [.tabs, .space, .shield, .agents, .logs, .handoff, .downloads, .theme, .data, .bookmarks]
 }
