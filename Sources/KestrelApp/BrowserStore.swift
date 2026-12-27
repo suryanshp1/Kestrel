@@ -897,9 +897,7 @@ final class BrowserStore {
         if importedBookmarks.count > 200 {
             importedBookmarks = Array(importedBookmarks.prefix(200))
         }
-        for bm in result.bookmarks.reversed() {
-            bookmarksStore.add(title: bm.title, url: bm.url, folder: bm.folder)
-        }
+        bookmarksStore.addBatch(result.bookmarks.map { ($0.title, $0.url, $0.folder) })
         for spName in result.spaces.prefix(3) where !spaces.contains(where: { $0.name.lowercased() == spName.lowercased() }) {
             let sid = UUID()
             spaces.append(SpaceModel(id: sid, name: spName, dataStoreID: sid, policy: .readonly, isEphemeral: false, shieldEnabled: true))

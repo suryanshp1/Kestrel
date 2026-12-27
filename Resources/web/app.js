@@ -1033,7 +1033,7 @@
       const openBtn = el('button', { type: 'button', className: 'k-row-btn', textContent: 'Open' });
       openBtn.addEventListener('click', () => {
         if (hasNativeBridge) postNative('bookmarkAction', { action: 'open', url: bm.url });
-        else window.open(bm.url, '_blank', 'noopener');
+        else if (/^https?:\/\//i.test(String(bm.url || ''))) window.open(bm.url, '_blank', 'noopener');
       });
 
       const actions = el('div', { className: 'k-dl-actions' }, [openBtn, editToggle]);

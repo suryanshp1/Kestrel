@@ -148,15 +148,23 @@ extension TabWebViewHost {
                 bm.update(id: uuid, title: title, folder: folder)
                 sendFeedback(id: "bookmarks-feedback", message: "Bookmark updated.", kind: "ok")
             case "remove":
+                let removed: Bool
                 if let uuid {
-                    bm.remove(id: uuid)
+                    removed = bm.remove(id: uuid)
                 } else if let url = body["url"] as? String {
-                    bm.remove(url: url)
+                    removed = bm.remove(url: url)
+                } else {
+                    removed = false
                 }
+                guard removed else { return }
             case "open":
-                if let url = body["url"] as? String {
-                    actionHandler?.requestOpenNewTab(url: url)
+                guard let url = body["url"] as? String,
+                      let validated = BookmarksStore.validateHTTPURL(url),
+                      KestrelCoreBridge.validateURL(validated.normalized, profile: "human").allowed else {
+                    sendFeedback(id: "bookmarks-feedback", message: "Blocked invalid bookmark URL.", kind: "err")
+                    return
                 }
+                actionHandler?.requestOpenNewTab(url: validated.normalized)
                 return
             case "exportHTML":
                 actionHandler?.requestExportBookmarks { [weak self] msg, ok in

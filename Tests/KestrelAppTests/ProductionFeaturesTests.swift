@@ -198,4 +198,53 @@ struct ProductionFeaturesTests {
         privFresh.flush()
         #expect(!FileManager.default.fileExists(atPath: freshTmp.path))
     }
+
+    @MainActor
+    @Test func bookmarksAddBatchDedupLoadFilteringAndEmptyHost() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-bm-batch-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let store = BookmarksStore(isPrivate: false, storageURL: tmp)
+        #expect(store.add(title: "NoHostHTTPS", url: "https://") == nil)
+        #expect(store.add(title: "NoHostHTTP", url: "http://") == nil)
+        #expect(store.add(title: "Existing", url: "https://existing.example", folder: "Core") != nil)
+
+        let inserted = store.addBatch([
+            ("DupExisting", "https://existing.example/", "Other"),
+            ("One", "https://one.example", "Line1\r\nLine2"),
+            ("DupOne", "HTTPS://ONE.EXAMPLE/", "Dup"),
+            ("Two", "http://two.example/path", "TwoFolder"),
+            ("BadJS", "javascript:alert(1)", "Bad"),
+            ("BadEmptyHost", "https://", "Bad")
+        ])
+        #expect(inserted == 2)
+        #expect(store.items.count == 3)
+        #expect(store.items[0].title == "One")
+        #expect(store.items[1].title == "Two")
+        #expect(store.items[2].title == "Existing")
+
+        let html = store.exportNetscapeHTML()
+        #expect(html.contains("Line1 Line2"))
+        #expect(!html.contains("Line1\r\nLine2"))
+
+        // Seed file directly with mixed valid and invalid schemes, verify load(from:) filters strictly.
+        let now = ISO8601DateFormatter().string(from: Date())
+        let seeded: [[String: String]] = [
+            ["id": UUID().uuidString, "title": "ValidHTTPS", "url": "https://valid.example", "folder": "OK", "createdAt": now],
+            ["id": UUID().uuidString, "title": "ValidHTTP", "url": "http://valid-http.example/a", "folder": "OK", "createdAt": now],
+            ["id": UUID().uuidString, "title": "BadJS", "url": "javascript:alert(1)", "folder": "Bad", "createdAt": now],
+            ["id": UUID().uuidString, "title": "BadFile", "url": "file:///etc/passwd", "folder": "Bad", "createdAt": now],
+            ["id": UUID().uuidString, "title": "BadData", "url": "data:text/html,x", "folder": "Bad", "createdAt": now],
+            ["id": UUID().uuidString, "title": "BadInternal", "url": "kestrel://start", "folder": "Bad", "createdAt": now],
+            ["id": UUID().uuidString, "title": "BadNoHost", "url": "https://", "folder": "Bad", "createdAt": now]
+        ]
+        let seededData = try JSONSerialization.data(withJSONObject: seeded)
+        try seededData.write(to: tmp, options: .atomic)
+
+        let reloaded = BookmarksStore(isPrivate: false, storageURL: tmp)
+        #expect(reloaded.items.count == 2)
+        #expect(reloaded.isBookmarked(url: "https://valid.example"))
+        #expect(reloaded.isBookmarked(url: "http://valid-http.example/a"))
+        #expect(!reloaded.isBookmarked(url: "javascript:alert(1)"))
+    }
 }

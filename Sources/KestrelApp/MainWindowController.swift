@@ -493,6 +493,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private func handleStoreDirty(_ flags: StoreDirtyFlags) {
         if flags.contains(.tabs) || flags.contains(.space) {
             refreshAll()
+            if flags.contains(.bookmarks) {
+                updateBookmarkIndicator()
+                for host in hosts.values { host.pushBookmarksToInternalPage() }
+            }
             return
         }
         if flags.contains(.shield) || flags.contains(.agents) {

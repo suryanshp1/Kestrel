@@ -23,7 +23,9 @@ final class BookmarksStore {
         } else {
             let dir = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/Kestrel")
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if !isPrivate {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
             self.storageURL = dir.appendingPathComponent("bookmarks.json")
         }
         if !isPrivate {
@@ -37,6 +39,16 @@ final class BookmarksStore {
             s.removeLast()
         }
         return s
+    }
+
+    nonisolated static func validateHTTPURL(_ raw: String) -> (normalized: String, host: String)? {
+        let norm = normalizeURL(raw)
+        guard !norm.isEmpty,
+              let parsed = URL(string: norm),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host, !host.isEmpty else { return nil }
+        return (norm, host)
     }
 
     func isBookmarked(url: String) -> Bool {
@@ -59,21 +71,17 @@ final class BookmarksStore {
 
     @discardableResult
     func add(title: String, url: String, folder: String = "Bookmarks") -> BookmarkItem? {
-        let norm = Self.normalizeURL(url)
-        guard !norm.isEmpty,
-              let parsed = URL(string: norm),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host, !host.isEmpty else { return nil }
-        if let existing = items.first(where: { Self.normalizeURL($0.url).lowercased() == norm.lowercased() }) {
+        guard let validated = Self.validateHTTPURL(url) else { return nil }
+        let normKey = validated.normalized.lowercased()
+        if let existing = items.first(where: { Self.normalizeURL($0.url).lowercased() == normKey }) {
             return existing
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
         let item = BookmarkItem(
             id: UUID(),
-            title: cleanTitle.isEmpty ? (URL(string: norm)?.host ?? norm) : String(cleanTitle.prefix(160)),
-            url: norm,
+            title: cleanTitle.isEmpty ? validated.host : String(cleanTitle.prefix(160)),
+            url: validated.normalized,
             folder: cleanFolder.isEmpty ? "Bookmarks" : String(cleanFolder.prefix(64)),
             createdAt: Date()
         )
@@ -83,21 +91,49 @@ final class BookmarksStore {
         return item
     }
 
-    func remove(id: UUID) {
-        let before = items.count
-        items.removeAll { $0.id == id }
-        if items.count != before {
-            persist()
+    @discardableResult
+    func addBatch(_ entries: [(title: String, url: String, folder: String)]) -> Int {
+        guard !entries.isEmpty else { return 0 }
+        var seen = Set(items.map { Self.normalizeURL($0.url).lowercased() })
+        var added: [BookmarkItem] = []
+        let now = Date()
+        for entry in entries {
+            guard let validated = Self.validateHTTPURL(entry.url) else { continue }
+            let key = validated.normalized.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            let cleanTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanFolder = entry.folder.trimmingCharacters(in: .whitespacesAndNewlines)
+            added.append(BookmarkItem(
+                id: UUID(),
+                title: cleanTitle.isEmpty ? validated.host : String(cleanTitle.prefix(160)),
+                url: validated.normalized,
+                folder: cleanFolder.isEmpty ? "Bookmarks" : String(cleanFolder.prefix(64)),
+                createdAt: now
+            ))
         }
+        guard !added.isEmpty else { return 0 }
+        items = Array((added + items).prefix(Self.maxItems))
+        persist()
+        return added.count
     }
 
-    func remove(url: String) {
+    @discardableResult
+    func remove(id: UUID) -> Bool {
+        let before = items.count
+        items.removeAll { $0.id == id }
+        guard items.count != before else { return false }
+        persist()
+        return true
+    }
+
+    @discardableResult
+    func remove(url: String) -> Bool {
         let norm = Self.normalizeURL(url).lowercased()
         let before = items.count
         items.removeAll { Self.normalizeURL($0.url).lowercased() == norm }
-        if items.count != before {
-            persist()
-        }
+        guard items.count != before else { return false }
+        persist()
+        return true
     }
 
     func update(id: UUID, title: String, folder: String) {
@@ -118,8 +154,14 @@ final class BookmarksStore {
     }
 
     func exportNetscapeHTML() -> String {
-        func esc(_ s: String) -> String {
-            s.replacingOccurrences(of: "&", with: "&amp;")
+        func esc(_ s: String, collapseNewlines: Bool = false) -> String {
+            var out = s
+            if collapseNewlines {
+                out = out.replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+            }
+            return out.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
                 .replacingOccurrences(of: "\"", with: "&quot;")
@@ -133,11 +175,11 @@ final class BookmarksStore {
         ]
         let grouped = Dictionary(grouping: items, by: \.folder)
         for folder in grouped.keys.sorted() {
-            lines.append("    <DT><H3>\(esc(folder))</H3>")
+            lines.append("    <DT><H3>\(esc(folder, collapseNewlines: true))</H3>")
             lines.append("    <DL><p>")
             for bm in grouped[folder] ?? [] {
                 let ts = Int(bm.createdAt.timeIntervalSince1970)
-                lines.append("        <DT><A HREF=\"\(esc(bm.url))\" ADD_DATE=\"\(ts)\">\(esc(bm.title))</A>")
+                lines.append("        <DT><A HREF=\"\(esc(bm.url))\" ADD_DATE=\"\(ts)\">\(esc(bm.title, collapseNewlines: true))</A>")
             }
             lines.append("    </DL><p>")
         }
@@ -181,6 +223,8 @@ final class BookmarksStore {
         guard let data = try? Data(contentsOf: url) else { return [] }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
-        return (try? dec.decode([BookmarkItem].self, from: data)) ?? []
+        guard let decoded = try? dec.decode([BookmarkItem].self, from: data) else { return [] }
+        let valid = decoded.filter { validateHTTPURL($0.url) != nil }
+        return Array(valid.prefix(maxItems))
     }
 }
