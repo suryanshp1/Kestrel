@@ -420,10 +420,13 @@ extension TabWebViewHost {
             actionHandler?.requestExitElementFullscreen(tabID: tabID)
         case "mediaState":
             guard let state = Self.parseMediaStatePayload(body) else { return }
+            let prefix = message.frameInfo.isMainFrame ? "main" : "sub"
             let sec = message.frameInfo.securityOrigin
-            let frameKey = "\(message.frameInfo.isMainFrame):\(sec.protocol)://\(sec.host):\(sec.port):\(message.frameInfo.request.url?.path ?? "")"
-            let anyPlaying = recordMediaFrameState(key: frameKey, playing: state.playing)
-            store?.setTabMediaState(id: tabID, isPlaying: anyPlaying)
+            let safeID = state.frameID ?? (message.frameInfo.isMainFrame ? "main" : "unknown")
+            let frameKey = "\(prefix):\(sec.protocol)://\(sec.host):\(sec.port):\(safeID)"
+            let anyPlaying = recordMediaFrameState(key: frameKey, playing: state.playing, frameInfo: message.frameInfo)
+            applyMuteIfNeeded(to: message.frameInfo)
+            scheduleMediaStateCommit(anyPlaying: anyPlaying)
         case "networkEvent":
             guard message.frameInfo.isMainFrame,
                   let normalized = Self.normalizeNetworkEvent(body) else { return }
@@ -462,8 +465,9 @@ extension TabWebViewHost {
         }
     }
 
-    /// Strictly validates `mediaState` RPC payloads so integers/strings cannot spoof booleans.
-    nonisolated static func parseMediaStatePayload(_ body: [String: Any]) -> (playing: Bool, muted: Bool)? {
+    /// Strictly validates `mediaState` RPC payloads so integers/strings cannot spoof booleans,
+    /// and sanitizes optional `frameId` to ASCII `[A-Za-z0-9-]` (max 40 chars).
+    nonisolated static func parseMediaStatePayload(_ body: [String: Any]) -> (playing: Bool, muted: Bool, frameID: String?)? {
         guard let rawPlaying = body["playing"], let rawMuted = body["muted"],
               CFGetTypeID(rawPlaying as CFTypeRef) == CFBooleanGetTypeID(),
               CFGetTypeID(rawMuted as CFTypeRef) == CFBooleanGetTypeID(),
@@ -471,7 +475,19 @@ extension TabWebViewHost {
               let muted = rawMuted as? Bool else {
             return nil
         }
-        return (playing: playing, muted: muted)
+        let sanitizedID: String?
+        if let rawID = body["frameId"] as? String {
+            let filtered = String(rawID.unicodeScalars.filter {
+                ($0.value >= 48 && $0.value <= 57) ||
+                ($0.value >= 65 && $0.value <= 90) ||
+                ($0.value >= 97 && $0.value <= 122) ||
+                $0.value == 45
+            }.prefix(40))
+            sanitizedID = filtered.isEmpty ? nil : filtered
+        } else {
+            sanitizedID = nil
+        }
+        return (playing: playing, muted: muted, frameID: sanitizedID)
     }
 
     /// Validates and sanitizes status-only fetch/XHR events from the page before storing them.

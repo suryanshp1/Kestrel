@@ -617,8 +617,13 @@ struct ProductionFeaturesTests {
         let observer = KestrelWebScripts.mediaObserverJS
         #expect(observer.contains("mediaState"))
         #expect(observer.contains("kestrel:"))
+        #expect(observer.contains("frameId"))
+        #expect(observer.contains("crypto.randomUUID"))
         #expect(observer.contains("volumechange"))
-        #expect(observer.contains("MutationObserver") || observer.contains("playing"))
+        #expect(observer.contains("__kestrelMuted === true"))
+        #expect(observer.contains("el.muted = true"))
+        #expect(observer.contains("__kestrelWasMuted"))
+        #expect(observer.contains("pagehide"))
 
         let muteJS = KestrelWebScripts.setMediaMutedJS(true)
         #expect(muteJS.contains("__kestrelMuted = true"))
@@ -631,10 +636,65 @@ struct ProductionFeaturesTests {
         #expect(unmuteJS.contains("__kestrelWasMuted === '1'"))
         #expect(unmuteJS.contains("disconnect"))
 
-        #expect(TabWebViewHost.parseMediaStatePayload(["playing": true, "muted": false])?.playing == true)
-        #expect(TabWebViewHost.parseMediaStatePayload(["playing": true, "muted": false])?.muted == false)
+        let valid = TabWebViewHost.parseMediaStatePayload(["playing": true, "muted": false, "frameId": "abc-123_!@#"])
+        #expect(valid?.playing == true)
+        #expect(valid?.muted == false)
+        #expect(valid?.frameID == "abc-123")
+
+        let overlong = TabWebViewHost.parseMediaStatePayload([
+            "playing": false,
+            "muted": true,
+            "frameId": String(repeating: "a", count: 60)
+        ])
+        #expect(overlong?.frameID?.count == 40)
+
+        let badID = TabWebViewHost.parseMediaStatePayload(["playing": true, "muted": false, "frameId": "$$$"])
+        #expect(badID?.frameID == nil)
+
         #expect(TabWebViewHost.parseMediaStatePayload(["playing": 1, "muted": 0]) == nil)
         #expect(TabWebViewHost.parseMediaStatePayload(["playing": "true", "muted": false]) == nil)
         #expect(TabWebViewHost.parseMediaStatePayload(["playing": true]) == nil)
+    }
+
+    @MainActor
+    @Test func mediaFrameTrackerFIFOOrderCapAndReset() {
+        var tracker = MediaFrameTracker()
+        #expect(!tracker.isAnyPlaying)
+
+        // Fill to capacity (16) with frame-0 playing, frames 1..15 silent.
+        let r0 = tracker.update(key: "frame-0", playing: true)
+        #expect(r0)
+        for i in 1..<MediaFrameTracker.maxFrames {
+            let ri = tracker.update(key: "frame-\(i)", playing: false)
+            #expect(ri)
+        }
+        #expect(tracker.entries.count == MediaFrameTracker.maxFrames)
+        #expect(tracker.entries.first?.key == "frame-0")
+
+        // Updating an existing entry does not evict anything or grow count.
+        let r2 = tracker.update(key: "frame-2", playing: true)
+        #expect(r2)
+        #expect(tracker.entries.count == MediaFrameTracker.maxFrames)
+        #expect(tracker.entries.first?.key == "frame-0")
+
+        // Adding a 17th frame deterministically evicts oldest (frame-0) in FIFO order.
+        let r16 = tracker.update(key: "frame-16", playing: false)
+        #expect(r16)
+        #expect(tracker.entries.count == MediaFrameTracker.maxFrames)
+        #expect(tracker.entries.first?.key == "frame-1")
+        #expect(tracker.entries.last?.key == "frame-16")
+        #expect(tracker.isAnyPlaying) // frame-2 is still playing
+
+        // Stopping frame-2 clears aggregate playback.
+        let rStop = tracker.update(key: "frame-2", playing: false)
+        #expect(!rStop)
+        #expect(!tracker.isAnyPlaying)
+
+        // Reset clears all entries.
+        let rRestart = tracker.update(key: "frame-16", playing: true)
+        #expect(rRestart)
+        tracker.removeAll()
+        #expect(tracker.entries.isEmpty)
+        #expect(!tracker.isAnyPlaying)
     }
 }

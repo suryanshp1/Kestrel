@@ -115,6 +115,47 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Bounded FIFO tracker for per-frame HTML5 media playback state and iframe references.
+@MainActor
+struct MediaFrameTracker {
+    nonisolated static let maxFrames = 16
+    struct Entry {
+        let key: String
+        var playing: Bool
+        var frameInfo: WKFrameInfo?
+    }
+
+    private(set) var entries: [Entry] = []
+
+    mutating func update(key: String, playing: Bool, frameInfo: WKFrameInfo? = nil) -> Bool {
+        if let idx = entries.firstIndex(where: { $0.key == key }) {
+            entries[idx].playing = playing
+            if let frameInfo { entries[idx].frameInfo = frameInfo }
+        } else {
+            if entries.count >= Self.maxFrames {
+                entries.removeFirst()
+            }
+            entries.append(Entry(key: key, playing: playing, frameInfo: frameInfo))
+        }
+        return isAnyPlaying
+    }
+
+    mutating func removeAll() {
+        entries.removeAll(keepingCapacity: true)
+    }
+
+    var isAnyPlaying: Bool {
+        entries.contains(where: \.playing)
+    }
+
+    var nonMainFrames: [WKFrameInfo] {
+        entries.compactMap { entry in
+            guard let info = entry.frameInfo, !info.isMainFrame else { return nil }
+            return info
+        }
+    }
+}
+
 /// Manages a single tab's WKWebView with 3-layer adblock, W3C WebMCP, Shift+Click Peek,
 /// Widevine native-app fallback, JS dialogs, file uploads, downloads, error pages, and Lockdown mode.
 @MainActor
@@ -137,7 +178,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var lastLoadSucceeded = false
     private var lastCrashAt: Date?
     private(set) var lastFailedURL: String?
-    private var activeMediaFrameKeys: Set<String> = []
+    static let mediaStateMinInterval: TimeInterval = 0.15
+    private var mediaFrameTracker = MediaFrameTracker()
+    private var lastMediaStateEmitAt: Date = .distantPast
+    private var pendingMediaPlaying: Bool?
+    private var mediaStateTrailingTask: Task<Void, Never>?
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
 
     nonisolated static func shouldAutoRetryCrash(
@@ -154,6 +199,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         progressObservation = nil
         fullscreenObservation?.invalidate()
         fullscreenObservation = nil
+        resetActiveMediaFrames()
         cancelPendingLoadWaiters()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -318,7 +364,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func setMediaMuted(_ muted: Bool) {
-        webView.evaluateJavaScript(KestrelWebScripts.setMediaMutedJS(muted))
+        let js = KestrelWebScripts.setMediaMutedJS(muted)
+        webView.evaluateJavaScript(js, in: nil, in: .page) { _ in }
+        for frameInfo in mediaFrameTracker.nonMainFrames {
+            webView.evaluateJavaScript(js, in: frameInfo, in: .page) { _ in }
+        }
+    }
+
+    func applyMuteIfNeeded(to frameInfo: WKFrameInfo) {
+        guard store?.tabs.first(where: { $0.id == tabID })?.isMuted == true else { return }
+        let target: WKFrameInfo? = frameInfo.isMainFrame ? nil : frameInfo
+        webView.evaluateJavaScript(KestrelWebScripts.setMediaMutedJS(true), in: target, in: .page) { _ in }
     }
 
     func pauseAllMedia() {
@@ -329,20 +385,41 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
     }
 
-    func recordMediaFrameState(key: String, playing: Bool) -> Bool {
-        if playing {
-            if activeMediaFrameKeys.count >= 32, !activeMediaFrameKeys.contains(key) {
-                activeMediaFrameKeys.removeFirst()
-            }
-            activeMediaFrameKeys.insert(key)
-        } else {
-            activeMediaFrameKeys.remove(key)
+    func recordMediaFrameState(key: String, playing: Bool, frameInfo: WKFrameInfo? = nil) -> Bool {
+        mediaFrameTracker.update(key: key, playing: playing, frameInfo: frameInfo)
+    }
+
+    func scheduleMediaStateCommit(anyPlaying: Bool) {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastMediaStateEmitAt)
+        if elapsed >= Self.mediaStateMinInterval {
+            mediaStateTrailingTask?.cancel()
+            mediaStateTrailingTask = nil
+            pendingMediaPlaying = nil
+            lastMediaStateEmitAt = now
+            store?.setTabMediaState(id: tabID, isPlaying: anyPlaying)
+            return
         }
-        return !activeMediaFrameKeys.isEmpty
+        pendingMediaPlaying = anyPlaying
+        guard mediaStateTrailingTask == nil else { return }
+        let remaining = max(0.01, Self.mediaStateMinInterval - elapsed)
+        mediaStateTrailingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.mediaStateTrailingTask = nil
+            if let finalPlaying = self.pendingMediaPlaying {
+                self.pendingMediaPlaying = nil
+                self.lastMediaStateEmitAt = Date()
+                self.store?.setTabMediaState(id: self.tabID, isPlaying: finalPlaying)
+            }
+        }
     }
 
     func resetActiveMediaFrames() {
-        activeMediaFrameKeys.removeAll(keepingCapacity: true)
+        mediaStateTrailingTask?.cancel()
+        mediaStateTrailingTask = nil
+        pendingMediaPlaying = nil
+        mediaFrameTracker.removeAll()
     }
 
     func exitElementFullscreenInJS() {
@@ -587,6 +664,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             let savedZoom = store.zoomLevel(forHost: webView.url?.host)
             if abs(webView.pageZoom - savedZoom) >= 0.005 {
                 webView.pageZoom = savedZoom
+            }
+            if store.tabs.first(where: { $0.id == tabID })?.isMuted == true {
+                setMediaMuted(true)
             }
         }
         guard store?.isShieldEnabled(for: webView.url?.host) == true else { return }

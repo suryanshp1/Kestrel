@@ -463,6 +463,9 @@ enum KestrelWebScripts {
 
       let timer = null;
       let lastKey = '';
+      const frameId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
       const isMedia = (el) => el && (el.tagName === 'AUDIO' || el.tagName === 'VIDEO');
 
       const snapshot = () => {
@@ -495,7 +498,8 @@ enum KestrelWebScripts {
           window.webkit?.messageHandlers?.kestrel?.postMessage({
             type: 'mediaState',
             playing: st.playing,
-            muted: st.muted
+            muted: st.muted,
+            frameId
           });
         } catch (_) {}
       };
@@ -507,7 +511,15 @@ enum KestrelWebScripts {
 
       ['play', 'playing', 'pause', 'ended', 'volumechange'].forEach((evt) => {
         document.addEventListener(evt, (e) => {
-          if (isMedia(e.target)) scheduleEmit();
+          const el = e.target;
+          if (!isMedia(el)) return;
+          if (evt === 'volumechange' && window.__kestrelMuted === true && !el.muted) {
+            if (el.dataset.__kestrelWasMuted === undefined) {
+              el.dataset.__kestrelWasMuted = '0';
+            }
+            el.muted = true;
+          }
+          scheduleEmit();
         }, true);
       });
       window.addEventListener('pagehide', () => {
@@ -521,7 +533,8 @@ enum KestrelWebScripts {
             window.webkit?.messageHandlers?.kestrel?.postMessage({
               type: 'mediaState',
               playing: false,
-              muted: window.__kestrelMuted === true
+              muted: window.__kestrelMuted === true,
+              frameId
             });
           } catch (_) {}
         }
