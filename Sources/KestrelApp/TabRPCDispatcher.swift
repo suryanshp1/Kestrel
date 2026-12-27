@@ -96,6 +96,42 @@ extension TabWebViewHost {
                 store?.setHibernationMinutes(mins)
                 sendFeedback(id: "omni-feedback", message: "Auto-hibernation set to \(mins) minutes.", kind: "ok")
             }
+        case "setDefaultBrowser":
+            guard let store, !store.isPrivate else {
+                sendFeedback(id: "default-browser-feedback", message: "Switch to a normal window to change the default browser.", kind: "warn")
+                return
+            }
+            sendFeedback(id: "default-browser-feedback", message: "Confirm the macOS prompt to set Kestrel as your default browser…", kind: "warn")
+            AppDelegate.setDefaultBrowser { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.store?.recordEvent(
+                        actor: "system",
+                        action: "default_browser_set",
+                        target: "http/https",
+                        status: "ok",
+                        detail: "Requested Kestrel as default browser for http and https",
+                        tokens: 0,
+                        owasp: nil
+                    )
+                    self.hydrateInternalDashboard()
+                    let isDefault = AppDelegate.isDefaultBrowser()
+                    self.sendFeedback(
+                        id: "default-browser-feedback",
+                        message: isDefault
+                            ? "Kestrel is now your default browser."
+                            : "Default browser request sent. Confirm in the macOS prompt if shown.",
+                        kind: isDefault ? "ok" : "warn"
+                    )
+                case .failure(let error):
+                    self.sendFeedback(
+                        id: "default-browser-feedback",
+                        message: "Could not set default browser: \(error.localizedDescription)",
+                        kind: "err"
+                    )
+                }
+            }
         case "setTheme":
             let accentHex = body["accentHex"] as? String
             let appearance = (body["appearance"] as? String).flatMap(ThemeAppearance.init(rawValue:))

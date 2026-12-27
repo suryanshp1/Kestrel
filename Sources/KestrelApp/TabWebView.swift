@@ -654,6 +654,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
             payload["activeSpace"] = activeSpaceName
             payload["isPrivate"] = self.store?.isPrivate ?? false
+            payload["isDefaultBrowser"] = AppDelegate.isDefaultBrowser()
             payload["policy"] = activePolicyRaw
             payload["activeAgents"] = self.actionHandler?.activeAgentCount() ?? 0
             payload["spaces"] = spacesPayload

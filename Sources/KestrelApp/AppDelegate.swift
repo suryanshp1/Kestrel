@@ -2,10 +2,123 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    enum ExternalURLDecision: Equatable, Sendable {
+        case open(normalizedURL: String)
+        case reject(reason: String)
+    }
+
+    private nonisolated static let allowedInternalHosts: Set<String> = ["start", "webmcp-demo"]
+    private nonisolated static let allowedStartFragments: Set<String> = [
+        "home", "shields", "bookmarks", "history", "downloads", "profiles",
+        "spaces", "data", "privacy", "storage", "extensions", "import",
+        "automation", "agents", "settings"
+    ]
+
+    nonisolated static func containsControlCharacters(_ string: String) -> Bool {
+        string.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    nonisolated static func classifyExternalOpenURL(_ url: URL) -> ExternalURLDecision {
+        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            return .reject(reason: "Empty external URL")
+        }
+        guard !containsControlCharacters(raw) else {
+            return .reject(reason: "Control characters are not allowed in external URLs")
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else {
+            return .reject(reason: "Malformed external URL")
+        }
+        if components.user != nil || components.password != nil || url.user != nil || url.password != nil {
+            return .reject(reason: "Blocked userinfo@ authority component")
+        }
+        if let schemeRange = raw.range(of: "://") {
+            let afterScheme = raw[schemeRange.upperBound...]
+            let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+            if afterScheme[..<authorityEnd].contains("@") {
+                return .reject(reason: "Blocked userinfo@ authority component")
+            }
+        }
+
+        switch scheme {
+        case "http", "https":
+            guard let validated = BookmarksStore.validateHTTPURL(raw) else {
+                return .reject(reason: "Invalid HTTP(S) URL or empty host")
+            }
+            let guardResult = KestrelCoreBridge.validateURL(validated.normalized, profile: "human")
+            guard guardResult.allowed, let normalized = guardResult.normalized_url,
+                  !containsControlCharacters(normalized) else {
+                return .reject(reason: guardResult.reason ?? "Rejected by URL guard")
+            }
+            return .open(normalizedURL: normalized)
+
+        case "kestrel":
+            guard let host = components.host?.lowercased(), Self.allowedInternalHosts.contains(host) else {
+                return .reject(reason: "Unknown internal kestrel:// route")
+            }
+            guard components.port == nil,
+                  components.path.isEmpty || components.path == "/",
+                  components.query == nil else {
+                return .reject(reason: "Invalid internal kestrel:// path or query")
+            }
+            let candidate: String
+            if let fragment = components.fragment, !fragment.isEmpty {
+                let lowerFragment = fragment.lowercased()
+                guard host == "start", Self.allowedStartFragments.contains(lowerFragment) else {
+                    return .reject(reason: "Unknown internal kestrel:// fragment")
+                }
+                candidate = "kestrel://start#\(lowerFragment)"
+            } else {
+                candidate = "kestrel://\(host)"
+            }
+            let guardResult = KestrelCoreBridge.validateURL(candidate, profile: "human")
+            guard guardResult.allowed, let normalized = guardResult.normalized_url else {
+                return .reject(reason: guardResult.reason ?? "Rejected by URL guard")
+            }
+            return .open(normalizedURL: normalized)
+
+        default:
+            return .reject(reason: "Unsupported URL scheme '\(scheme)'")
+        }
+    }
+
+    nonisolated static func matchesBundleURL(_ handlerURL: URL?, bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+        guard let handlerURL else { return false }
+        let lhs = handlerURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let rhs = bundleURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return lhs == rhs
+    }
+
+    static func isDefaultBrowser() -> Bool {
+        guard let probe = URL(string: "https://example.com") else { return false }
+        return matchesBundleURL(NSWorkspace.shared.urlForApplication(toOpen: probe))
+    }
+
+    static func setDefaultBrowser(completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        let appURL = Bundle.main.bundleURL
+        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "http") { httpError in
+            if let httpError {
+                Task { @MainActor in completion(.failure(httpError)) }
+                return
+            }
+            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "https") { httpsError in
+                Task { @MainActor in
+                    if let httpsError {
+                        completion(.failure(httpsError))
+                    } else {
+                        completion(.success(()))
+                    }
+                }
+            }
+        }
+    }
+
     private var store: BrowserStore!
     private var agentEngine: AgentEngine!
     private var mainWindow: MainWindowController!
     private var privateWindows: [MainWindowController] = []
+    private var pendingOpenURLs: [URL] = []
     private var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -27,6 +140,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         mainWindow.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if !pendingOpenURLs.isEmpty {
+            let queued = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            handleOpenURLs(queued)
+        }
         mainWindow.presentGuidedTourIfNeeded()
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000.0
@@ -35,6 +153,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             status: "ok", detail: String(format: "Interactive window ready in %.1f ms (zero telemetry)", elapsedMs),
             tokens: 0, owasp: nil
         )
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard mainWindow != nil else {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+        handleOpenURLs(urls)
+    }
+
+    private func handleOpenURLs(_ urls: [URL]) {
+        guard let mainWindow, let store else { return }
+        var openedAny = false
+        for url in urls {
+            switch Self.classifyExternalOpenURL(url) {
+            case .open(let normalizedURL):
+                _ = store.openTab(urlString: normalizedURL)
+                openedAny = true
+                store.recordEvent(
+                    actor: "system",
+                    action: "external_open",
+                    target: normalizedURL,
+                    status: "ok",
+                    detail: "Opened external link in new tab",
+                    tokens: 0,
+                    owasp: nil
+                )
+            case .reject(let reason):
+                store.recordEvent(
+                    actor: "security",
+                    action: "external_open_blocked",
+                    target: String(url.absoluteString.prefix(240)),
+                    status: "blocked",
+                    detail: reason,
+                    tokens: 0,
+                    owasp: "ASI05"
+                )
+            }
+        }
+        if openedAny {
+            mainWindow.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

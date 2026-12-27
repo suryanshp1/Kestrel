@@ -20,6 +20,7 @@
   const state = {
     view: 'home',
     isPrivate: false,
+    isDefaultBrowser: false,
     policy: 'readonly',
     activeSpace: 'Personal',
     activeAgents: 0,
@@ -190,6 +191,7 @@
     if (!incoming || typeof incoming !== 'object') return;
     if (incoming.activeSpace) state.activeSpace = incoming.activeSpace;
     if (typeof incoming.isPrivate === 'boolean') state.isPrivate = incoming.isPrivate;
+    if (typeof incoming.isDefaultBrowser === 'boolean') state.isDefaultBrowser = incoming.isDefaultBrowser;
     if (incoming.policy) {
       state.policy = incoming.policy;
       const sel = document.getElementById('policy-select');
@@ -770,6 +772,27 @@
     }
   }
 
+  function renderDefaultBrowser() {
+    const statusEl = document.getElementById('default-browser-status');
+    const btn = document.getElementById('btn-set-default-browser');
+    if (!statusEl || !btn) return;
+    if (state.isPrivate) {
+      statusEl.textContent = 'Unavailable in Private windows';
+      btn.disabled = true;
+      btn.textContent = 'Set as default browser';
+      return;
+    }
+    if (state.isDefaultBrowser) {
+      statusEl.textContent = 'Kestrel is your default browser';
+      btn.disabled = true;
+      btn.textContent = 'Default browser';
+    } else {
+      statusEl.textContent = 'Kestrel is not your default browser';
+      btn.disabled = false;
+      btn.textContent = 'Set as default browser';
+    }
+  }
+
   function renderTheme() {
     const t = state.theme || {};
     const selected = String(t.accentHex || '#1F4B43').toUpperCase();
@@ -1136,6 +1159,7 @@
     renderNTP();
     renderFacts();
     renderTheme();
+    renderDefaultBrowser();
     renderBookmarks();
     renderHistory();
     renderDownloads();
@@ -1340,6 +1364,20 @@
   document.getElementById('hib-minutes')?.addEventListener('change', (ev) => {
     const mins = Math.max(1, Number(ev.target.value || 15));
     postNative('setHibernationMinutes', { minutes: mins });
+  });
+
+  document.getElementById('btn-set-default-browser')?.addEventListener('click', () => {
+    if (state.isPrivate) {
+      window.__kestrelFeedback('default-browser-feedback', 'Switch to a normal window to change the default browser.', 'warn');
+      return;
+    }
+    if (hasNativeBridge) {
+      postNative('setDefaultBrowser');
+    } else {
+      state.isDefaultBrowser = true;
+      renderDefaultBrowser();
+      window.__kestrelFeedback('default-browser-feedback', 'Preview mode: requests macOS default browser prompt inside Kestrel.app.', 'ok');
+    }
   });
 
   // Theme controls

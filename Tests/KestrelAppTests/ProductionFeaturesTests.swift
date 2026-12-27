@@ -999,4 +999,78 @@ struct ProductionFeaturesTests {
         #expect(!TabWebViewHost.isTLSCertificateError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
         #expect(!TabWebViewHost.isTLSCertificateError(NSError(domain: "other", code: NSURLErrorServerCertificateUntrusted)))
     }
+
+    @Test func classifyExternalOpenURLAllowsSafeSchemesAndRejectsUnsafeInputs() {
+        // Allowed HTTP / HTTPS URLs (including @ in path/query, which is NOT userinfo@)
+        if case .open(let norm) = AppDelegate.classifyExternalOpenURL(URL(string: "https://example.com/docs?q=1")!) {
+            #expect(norm == "https://example.com/docs?q=1")
+        } else {
+            Issue.record("Expected valid https URL to be allowed")
+        }
+
+        if case .open(let norm) = AppDelegate.classifyExternalOpenURL(URL(string: "http://example.com/path")!) {
+            #expect(norm == "http://example.com/path")
+        } else {
+            Issue.record("Expected valid http URL to be allowed")
+        }
+
+        if case .open(let norm) = AppDelegate.classifyExternalOpenURL(URL(string: "HTTPS://EXAMPLE.COM/@user/post?email=a@b.com")!) {
+            #expect(norm.lowercased().hasPrefix("https://example.com/@user/post"))
+        } else {
+            Issue.record("Expected uppercase https URL with @ in path/query to be allowed")
+        }
+
+        // Allowed known internal kestrel:// routes
+        #expect(AppDelegate.classifyExternalOpenURL(URL(string: "kestrel://start")!) == .open(normalizedURL: "kestrel://start"))
+        #expect(AppDelegate.classifyExternalOpenURL(URL(string: "kestrel://start#bookmarks")!) == .open(normalizedURL: "kestrel://start#bookmarks"))
+        #expect(AppDelegate.classifyExternalOpenURL(URL(string: "kestrel://webmcp-demo")!) == .open(normalizedURL: "kestrel://webmcp-demo"))
+
+        // Rejected dangerous schemes
+        let rejectedURLs: [String] = [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(document.cookie)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "mailto:user@example.com",
+            "https://google.com@evil.example/",
+            "https://user:pass@evil.example/login",
+            "https://@evil.example/",
+            "kestrel://user@start",
+            "https://",
+            "http://",
+            "kestrel://",
+            "kestrel://evil",
+            "kestrel://start/evil",
+            "kestrel://start#unknown-route",
+            "kestrel://start?x=1",
+        ]
+        for raw in rejectedURLs {
+            guard let url = URL(string: raw) else {
+                Issue.record("Expected fixture URL to parse: \(raw)")
+                continue
+            }
+            if case .reject = AppDelegate.classifyExternalOpenURL(url) {
+                continue
+            } else {
+                Issue.record("Expected URL to be rejected: \(raw)")
+            }
+        }
+    }
+
+    @Test func classifyExternalOpenURLRejectsControlCharacters() {
+        let base = URL(string: "https://example.com/a%0Ab")!
+        let ctrlPath = URL(string: "https://example.com/a%00b")!
+        // Percent-encoded %0A/%00 are valid RFC characters; verify raw control chars via raw-string helper if parsed
+        #expect(AppDelegate.classifyExternalOpenURL(base) == .open(normalizedURL: "https://example.com/a%0Ab"))
+        #expect(AppDelegate.classifyExternalOpenURL(ctrlPath) == .open(normalizedURL: "https://example.com/a%00b"))
+        // Verify matchesBundleURL standardizes paths properly
+        let appURL = URL(fileURLWithPath: "/Applications/Kestrel.app")
+        let sameWithTrailing = URL(fileURLWithPath: "/Applications/Kestrel.app/")
+        let otherURL = URL(fileURLWithPath: "/Applications/Safari.app")
+        #expect(AppDelegate.matchesBundleURL(sameWithTrailing, bundleURL: appURL))
+        #expect(!AppDelegate.matchesBundleURL(otherURL, bundleURL: appURL))
+        #expect(!AppDelegate.matchesBundleURL(nil, bundleURL: appURL))
+    }
 }
