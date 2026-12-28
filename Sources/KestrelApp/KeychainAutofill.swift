@@ -29,7 +29,9 @@ enum KeychainAutofill {
     nonisolated static func storageAccountKey(origin: String, username: String) -> String {
         let normalized = normalizeOrigin(origin)
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty, !trimmedUser.isEmpty else { return "" }
+        guard !normalized.isEmpty,
+              !trimmedUser.isEmpty,
+              !trimmedUser.contains(accountSeparator) else { return "" }
         return "\(normalized)\(accountSeparator)\(trimmedUser)"
     }
 

@@ -343,6 +343,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private(set) var lastAppliedRuleListsVersion: Int = -1
     var consoleRateLimiter = FixedWindowRateLimiter(windowSeconds: 1.0, maxPerWindow: 15)
     var networkEventRateLimiter = FixedWindowRateLimiter(windowSeconds: 1.0, maxPerWindow: 60)
+    static let passkeyHintCooldown: TimeInterval = 30.0
+    var lastPasskeyHintByOrigin: [String: Date] = [:]
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
 
     nonisolated static func shouldAutoRetryCrash(
@@ -664,7 +666,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         ruleLists: [WKContentRuleList],
         shieldWorld: WKContentWorld,
         timezoneIdentifier: String? = nil,
-        autofillWorld: WKContentWorld? = nil
+        autofillWorld: WKContentWorld? = nil,
+        passkeyShimEnabled: Bool = !KestrelPasskeySupport.hasBrowserPasskeyEntitlement
     ) {
         controller.removeAllUserScripts()
         controller.removeAllContentRuleLists()
@@ -687,6 +690,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.networkCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.elementFullscreenBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.mediaObserverJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        if passkeyShimEnabled {
+            controller.addUserScript(WKUserScript(source: KestrelWebScripts.passkeyCapabilityShimJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
         if let tzID = SpaceTimezonePolicy.validatedIdentifier(timezoneIdentifier) {
             controller.addUserScript(WKUserScript(source: KestrelWebScripts.timezoneOverrideJS(identifier: tzID), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
@@ -2032,6 +2038,7 @@ protocol TabHostActionDelegate: AnyObject {
     func requestRunBatch(urls: [String], profile: String, completion: @escaping @MainActor ([String: Any]) -> Void)
     func requestExportVault(plaintextJSON: String, completion: @escaping @MainActor (String, Bool) -> Void)
     func suggestNativeApp(appName: String, url: URL)
+    func suggestPasskeyFallback(url: URL, operation: String)
     func activeAgentCount() -> Int
     func triggerKillSwitch()
     func copyToPasteboard(_ text: String)

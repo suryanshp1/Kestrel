@@ -73,7 +73,7 @@ extension TabWebViewHost {
         // Gate privileged native RPC handlers strictly to kestrel:// main frames (blocks website/iframe escalation).
         let webPageAllowedTypes: Set<String> = [
             "consoleLog", "networkEvent", "networkEventBatch", "devtoolsPickCoords", "devtoolsPickerCancelled",
-            "zapRule", "enterElementFullscreen", "exitElementFullscreen", "mediaState"
+            "zapRule", "enterElementFullscreen", "exitElementFullscreen", "mediaState", "passkeyUnavailable"
         ]
         if !webPageAllowedTypes.contains(type) && !Self.isTrustedInternalMessage(message) {
             store?.recordEvent(
@@ -650,6 +650,36 @@ extension TabWebViewHost {
                     tabID: tabID
                 )
             }
+        case "passkeyUnavailable":
+            guard !KestrelPasskeySupport.hasBrowserPasskeyEntitlement,
+                  let store,
+                  let tab = store.tabs.first(where: { $0.id == tabID }), !tab.isAgentOwned,
+                  let pageURL = webView.url,
+                  pageURL.scheme?.lowercased() == "https",
+                  message.frameInfo.securityOrigin.protocol.lowercased() == "https" else {
+                return
+            }
+            let sec = message.frameInfo.securityOrigin
+            guard !sec.host.isEmpty else { return }
+            let originKey = sec.port > 0 ? "https://\(sec.host.lowercased()):\(sec.port)" : "https://\(sec.host.lowercased())"
+            let now = Date()
+            if let last = lastPasskeyHintByOrigin[originKey],
+               now.timeIntervalSince(last) < Self.passkeyHintCooldown {
+                return
+            }
+            lastPasskeyHintByOrigin[originKey] = now
+            let op = (body["operation"] as? String) == "create" ? "create" : "get"
+            let errName = String(((body["errorName"] as? String) ?? "NotAllowedError").prefix(48))
+            store.recordEvent(
+                actor: "auth",
+                action: "passkey_unavailable",
+                target: originKey,
+                status: "blocked",
+                detail: "WebAuthn \(op) unavailable (\(errName)); missing browser passkey entitlement",
+                tokens: 0,
+                owasp: nil
+            )
+            actionHandler?.suggestPasskeyFallback(url: pageURL, operation: op)
         case "enableShieldHost":
             if let host = body["host"] as? String {
                 store?.enableShieldForHost(host)

@@ -732,26 +732,37 @@ fn sanitize_forward_args(name: &str, args: &Value, allow_private_network: bool) 
 }
 
 fn handle_tool_call(name: &str, args: &Value, allow_private_network: bool) -> Value {
+    handle_tool_call_inner(name, args, allow_private_network, true)
+}
+
+fn handle_tool_call_inner(
+    name: &str,
+    args: &Value,
+    allow_private_network: bool,
+    allow_live_socket: bool,
+) -> Value {
     if !is_allowed_mcp_tool(name) {
         return json!({
             "content": [{ "type": "text", "text": format!("Unknown or disallowed MCP tool: {name}") }],
             "isError": true
         });
     }
-    let session_id = args
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| default_mcp_session_id());
-    let forward_args = sanitize_forward_args(name, args, allow_private_network);
-    // Prefer live Kestrel GUI app over 0600 Unix socket if running.
-    match try_forward_to_app(json!({ "tool": name, "session_id": session_id, "arguments": forward_args })) {
-        ForwardResult::Response(live) => {
-            return format_live_tool_response(name, live);
+    if allow_live_socket {
+        let session_id = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_mcp_session_id());
+        let forward_args = sanitize_forward_args(name, args, allow_private_network);
+        // Prefer live Kestrel GUI app over 0600 Unix socket if running.
+        match try_forward_to_app(json!({ "tool": name, "session_id": session_id, "arguments": forward_args })) {
+            ForwardResult::Response(live) => {
+                return format_live_tool_response(name, live);
+            }
+            ForwardResult::TimedOut(msg) => return timeout_error_response(&msg),
+            ForwardResult::Failed(msg) => return protocol_error_response(&msg),
+            ForwardResult::NotRunning => {}
         }
-        ForwardResult::TimedOut(msg) => return timeout_error_response(&msg),
-        ForwardResult::Failed(msg) => return protocol_error_response(&msg),
-        ForwardResult::NotRunning => {}
     }
 
     // Standalone safe fallback backed directly by kestrel-core.
@@ -1300,40 +1311,53 @@ mod tests {
 
     #[test]
     fn mcp_private_network_opt_in_allows_loopback_keeps_imds_blocked() {
-        let default_res = handle_tool_call(
+        let default_res = handle_tool_call_inner(
             "navigate",
             &json!({ "url": "http://127.0.0.1:3000/" }),
+            false,
             false,
         );
         assert_eq!(default_res.get("isError").and_then(Value::as_bool), Some(true));
 
-        let opt_in_loopback = handle_tool_call(
+        let opt_in_loopback = handle_tool_call_inner(
             "navigate",
             &json!({ "url": "http://127.0.0.1:3000/" }),
             true,
+            false,
         );
         assert_eq!(opt_in_loopback.get("isError").and_then(Value::as_bool), Some(false));
 
-        let opt_in_imds = handle_tool_call(
+        let opt_in_imds = handle_tool_call_inner(
             "navigate",
             &json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
             true,
+            false,
         );
         assert_eq!(opt_in_imds.get("isError").and_then(Value::as_bool), Some(true));
         let txt = opt_in_imds["content"][0]["text"].as_str().unwrap_or("");
         assert!(txt.contains("IMDS"), "expected IMDS block, got: {txt}");
 
-        let opt_in_ax = handle_tool_call(
+        let nul_blocked = handle_tool_call_inner(
+            "navigate",
+            &json!({ "url": "https://example.com/\u{0000}foo", "profile": "lockdown" }),
+            false,
+            false,
+        );
+        assert_eq!(nul_blocked.get("isError").and_then(Value::as_bool), Some(true));
+
+        let opt_in_ax = handle_tool_call_inner(
             "ax_snapshot",
             &json!({ "url": "http://localhost:5173/", "html": "<h1>Dev</h1>" }),
             true,
+            false,
         );
         assert!(opt_in_ax.get("isError").is_none());
 
-        let opt_in_ax_imds = handle_tool_call(
+        let opt_in_ax_imds = handle_tool_call_inner(
             "ax_snapshot",
             &json!({ "url": "http://169.254.169.254/latest/meta-data/", "html": "<h1>Bad</h1>" }),
             true,
+            false,
         );
         assert_eq!(opt_in_ax_imds.get("isError").and_then(Value::as_bool), Some(true));
     }

@@ -176,6 +176,15 @@ pub mod url_guard {
     }
 
     pub fn validate_url(raw_url: &str, profile: &str) -> UrlGuardResult {
+        if raw_url.contains('\0') {
+            return UrlGuardResult {
+                allowed: false,
+                normalized_url: None,
+                reason: Some("Blocked NUL byte in URL".into()),
+                owasp_id: Some("ASI05".into()),
+                extra: serde_json::Map::new(),
+            };
+        }
         let u = cstr(raw_url);
         let p = cstr(profile);
         let raw = unsafe { take_string(kestrel_url_validate(u.as_ptr(), p.as_ptr())) };
@@ -187,6 +196,15 @@ pub mod url_guard {
         profile: &str,
         allow_private_network: bool,
     ) -> UrlGuardResult {
+        if raw_url.contains('\0') {
+            return UrlGuardResult {
+                allowed: false,
+                normalized_url: None,
+                reason: Some("Blocked NUL byte in URL".into()),
+                owasp_id: Some("ASI05".into()),
+                extra: serde_json::Map::new(),
+            };
+        }
         let u = cstr(raw_url);
         let p = cstr(profile);
         let raw = unsafe {
@@ -648,6 +666,9 @@ pub mod http_client {
     }
 
     pub fn fetch_checked(url: &str, opts: &HttpFetchOptions) -> Result<(u16, String, String), String> {
+        if url.contains('\0') || opts.profile.contains('\0') {
+            return Err("Blocked NUL byte in fetch request".to_string());
+        }
         let cu = cstr(url);
         let cp = cstr(&opts.profile);
         let raw = unsafe {

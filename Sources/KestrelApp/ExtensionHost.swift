@@ -21,6 +21,7 @@ struct PersistedExtensionEntry: Codable, Equatable, Sendable {
     let path: String
     var isEnabled: Bool
     var bookmarkData: Data?
+    var consentedPermissions: [String]? = nil
 }
 
 /// First-party Apple WKWebExtension (macOS 15.4+) host manager with upfront manifest.json auditing,
@@ -30,6 +31,8 @@ struct PersistedExtensionEntry: Codable, Equatable, Sendable {
 final class ExtensionHost: NSObject {
     private var _controller: AnyObject?
     private var loadedContexts: [String: AnyObject] = [:]
+    private var missingPersistedEntries: [PersistedExtensionEntry] = []
+    private var consentedPermissionsByPath: [String: [String]] = [:]
     private weak var hostWindow: NSWindow?
     private let persistenceURL: URL?
     private var hasLoadedPersisted = false
@@ -119,15 +122,31 @@ final class ExtensionHost: NSObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             var changed = false
+            var unresolved: [PersistedExtensionEntry] = []
             for entry in entries {
                 let folder = self.resolveFolderURL(for: entry)
+                let canonical = Self.canonicalPath(for: folder)
                 let manifestURL = folder.appendingPathComponent("manifest.json")
                 guard FileManager.default.fileExists(atPath: manifestURL.path),
                       let raw = try? String(contentsOf: manifestURL, encoding: .utf8),
                       let audit = KestrelCoreBridge.auditExtensionManifest(raw) else {
+                    unresolved.append(entry)
                     continue
                 }
-                var isEnabled = entry.isEnabled && audit.compatible
+                var warnings = audit.warnings
+                let permissionsExpanded = Self.hasExpandedPermissions(
+                    current: audit.permissions,
+                    consented: entry.consentedPermissions
+                )
+                if entry.consentedPermissions == nil {
+                    self.consentedPermissionsByPath[canonical] = audit.permissions.sorted()
+                } else if let consented = entry.consentedPermissions {
+                    self.consentedPermissionsByPath[canonical] = consented.sorted()
+                }
+                var isEnabled = entry.isEnabled && audit.compatible && !permissionsExpanded
+                if permissionsExpanded {
+                    warnings.append("Permissions expanded since last consent; disabled until re-approved.")
+                }
                 var resolvedVersion = entry.version
                 if isEnabled {
                     do {
@@ -146,13 +165,14 @@ final class ExtensionHost: NSObject {
                     manifestVersion: audit.manifest_version,
                     curatedVerified: audit.curated_verified,
                     compatible: audit.compatible,
-                    warnings: audit.warnings,
+                    warnings: warnings,
                     isEnabled: isEnabled,
                     bundleURL: folder
                 )
                 self.upsertRecord(rec)
                 changed = true
             }
+            self.missingPersistedEntries = unresolved
             if changed {
                 self.persistLoadedExtensions()
                 self.onExtensionsChanged?()
@@ -229,6 +249,11 @@ final class ExtensionHost: NSObject {
                         manifestVersion: audit.manifest_version, curatedVerified: audit.curated_verified,
                         compatible: audit.compatible, warnings: audit.warnings, isEnabled: true, bundleURL: folder
                     )
+                    if let self {
+                        let key = Self.canonicalPath(for: folder)
+                        self.consentedPermissionsByPath[key] = audit.permissions.sorted()
+                        self.missingPersistedEntries.removeAll { Self.canonicalPath(for: URL(fileURLWithPath: $0.path, isDirectory: true)) == key }
+                    }
                     self?.upsertRecord(rec)
                     self?.persistLoadedExtensions()
                     self?.onExtensionsChanged?()
@@ -271,6 +296,27 @@ final class ExtensionHost: NSObject {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let manifestURL = folder.appendingPathComponent("manifest.json")
+                if let raw = try? String(contentsOf: manifestURL, encoding: .utf8),
+                   let audit = KestrelCoreBridge.auditExtensionManifest(raw) {
+                    if !audit.compatible {
+                        completion("Cannot enable \(rec.name): incompatible manifest.", false)
+                        return
+                    }
+                    if Self.hasExpandedPermissions(current: audit.permissions, consented: self.consentedPermissionsByPath[canonical]) {
+                        let consent = NSAlert()
+                        consent.alertStyle = .informational
+                        consent.messageText = "Allow updated permissions for \(audit.name)?"
+                        consent.informativeText = "Requested permissions:\n• " + audit.permissions.joined(separator: "\n• ")
+                        consent.addButton(withTitle: "Allow & Enable")
+                        consent.addButton(withTitle: "Cancel")
+                        if consent.runModal() != .alertFirstButtonReturn {
+                            completion("Cancelled enabling \(rec.name) (updated permissions declined).", false)
+                            return
+                        }
+                        self.consentedPermissionsByPath[canonical] = audit.permissions.sorted()
+                    }
+                }
                 do {
                     let version = try await self.loadContext(from: folder)
                     if let curIdx = self.extensions.firstIndex(where: { $0.id == rec.id }) {
@@ -310,10 +356,17 @@ final class ExtensionHost: NSObject {
         }
         let name = extensions[idx].name
         unloadContext(forPath: canonical)
+        consentedPermissionsByPath.removeValue(forKey: canonical)
+        missingPersistedEntries.removeAll { Self.canonicalPath(for: URL(fileURLWithPath: $0.path, isDirectory: true)) == canonical }
         extensions.remove(at: idx)
         persistLoadedExtensions()
         onExtensionsChanged?()
         return ("Removed \(name).", true)
+    }
+
+    nonisolated static func hasExpandedPermissions(current: [String], consented: [String]?) -> Bool {
+        guard let consented else { return false }
+        return !Set(current).isSubset(of: Set(consented))
     }
 
     nonisolated static func statusLabel(compatible: Bool, isEnabled: Bool, hasBundle: Bool) -> String {
@@ -350,8 +403,9 @@ final class ExtensionHost: NSObject {
 
     private func persistLoadedExtensions() {
         guard let persistenceURL else { return }
-        let entries: [PersistedExtensionEntry] = extensions.compactMap { rec in
+        var entries: [PersistedExtensionEntry] = extensions.compactMap { rec in
             guard let url = rec.bundleURL else { return nil }
+            let canonical = Self.canonicalPath(for: url)
             let bookmark = try? url.bookmarkData(
                 options: [],
                 includingResourceValuesForKeys: nil,
@@ -361,10 +415,18 @@ final class ExtensionHost: NSObject {
                 name: rec.name,
                 version: rec.version,
                 manifestVersion: rec.manifestVersion,
-                path: Self.canonicalPath(for: url),
+                path: canonical,
                 isEnabled: rec.isEnabled,
-                bookmarkData: bookmark
+                bookmarkData: bookmark,
+                consentedPermissions: consentedPermissionsByPath[canonical]
             )
+        }
+        let presentPaths = Set(entries.map(\.path))
+        for missing in missingPersistedEntries {
+            let canonical = Self.canonicalPath(for: URL(fileURLWithPath: missing.path, isDirectory: true))
+            if !presentPaths.contains(canonical) {
+                entries.append(missing)
+            }
         }
         try? Self.savePersistedEntries(entries, to: persistenceURL)
     }

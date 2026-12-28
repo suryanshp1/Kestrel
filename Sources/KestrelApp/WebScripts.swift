@@ -1,4 +1,19 @@
 import Foundation
+import Security
+
+/// Runtime check for Apple's restricted `com.apple.developer.web-browser.public-key-credential`
+/// entitlement, which macOS requires for WKWebView passkey/WebAuthn ceremonies on arbitrary domains.
+enum KestrelPasskeySupport {
+    static let entitlementKey = "com.apple.developer.web-browser.public-key-credential"
+
+    nonisolated static var hasBrowserPasskeyEntitlement: Bool {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let raw = SecTaskCopyValueForEntitlement(task, entitlementKey as CFString, nil) else {
+            return false
+        }
+        return (raw as? Bool) == true
+    }
+}
 
 /// Injected scripts running inside isolated WKContentWorld where possible.
 enum KestrelWebScripts {
@@ -1734,4 +1749,79 @@ enum KestrelWebScripts {
         })();
         """
     }
+
+    /// Runtime-gated WebAuthn capability shim injected ONLY when the running binary lacks
+    /// Apple's restricted `com.apple.developer.web-browser.public-key-credential` entitlement.
+    ///
+    /// On macOS 15+, unentitled WKWebView reports `isUserVerifyingPlatformAuthenticatorAvailable() === false`
+    /// while `PublicKeyCredential.getClientCapabilities()` falsely reports `passkeyPlatformAuthenticator: true`,
+    /// causing sites like Google Sign-In to stall on "Your device will ask for your fingerprint...".
+    /// This shim aligns `getClientCapabilities()` with actual runtime support and notifies Kestrel UI
+    /// (without touching challenges/credentials) if a page still invokes `navigator.credentials.{get,create}`.
+    static let passkeyCapabilityShimJS = #"""
+    (() => {
+      if (location.protocol !== 'https:' || window.__kestrelPasskeyShim) return;
+      window.__kestrelPasskeyShim = true;
+      let lastHintAt = 0;
+      const notifyUnavailable = (operation, errName) => {
+        const now = Date.now();
+        if (now - lastHintAt < 15000) return;
+        lastHintAt = now;
+        try {
+          window.webkit?.messageHandlers?.kestrel?.postMessage({
+            type: 'passkeyUnavailable',
+            operation: operation === 'create' ? 'create' : 'get',
+            errorName: typeof errName === 'string' ? errName.slice(0, 48) : 'NotAllowedError'
+          });
+        } catch (_) {}
+      };
+
+      if (typeof PublicKeyCredential === 'function' && typeof PublicKeyCredential.getClientCapabilities === 'function') {
+        try {
+          Object.defineProperty(PublicKeyCredential, 'getClientCapabilities', {
+            configurable: true,
+            writable: true,
+            value: async function getClientCapabilities() {
+              return {
+                conditionalCreate: false,
+                conditionalGet: false,
+                hybridTransport: false,
+                passkeyPlatformAuthenticator: false,
+                relatedOrigins: false,
+                userVerifyingPlatformAuthenticator: false
+              };
+            }
+          });
+        } catch (_) {}
+      }
+
+      const creds = navigator.credentials;
+      if (!creds) return;
+      const wrap = (methodName) => {
+        const orig = creds[methodName];
+        if (typeof orig !== 'function') return;
+        try {
+          Object.defineProperty(creds, methodName, {
+            configurable: true,
+            writable: true,
+            value: function(options) {
+              const p = orig.apply(this, arguments);
+              if (options && typeof options === 'object' && options.publicKey && p && typeof p.then === 'function') {
+                return p.catch((err) => {
+                  const name = err && typeof err.name === 'string' ? err.name : '';
+                  if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotSupportedError') {
+                    notifyUnavailable(methodName, name);
+                  }
+                  throw err;
+                });
+              }
+              return p;
+            }
+          });
+        } catch (_) {}
+      };
+      wrap('get');
+      wrap('create');
+    })();
+    """#
 }

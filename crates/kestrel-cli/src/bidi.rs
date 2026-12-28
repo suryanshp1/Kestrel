@@ -117,7 +117,27 @@ fn handle_bidi_client(mut stream: TcpStream, expected_token: &str, allowed_origi
     let pre_authed = !presented_token.is_empty()
         && util::constant_time_eq(presented_token.as_bytes(), expected_token.as_bytes());
 
+    let ws_path = head.target.split('?').next().unwrap_or("");
+    let is_ws_upgrade = head
+        .header("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && head
+            .header("connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+
     if let Some(key) = ws_key {
+        if head.method != "GET" {
+            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if !is_ws_upgrade {
+            let _ = stream.write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if ws_path != "/session" && !ws_path.starts_with("/session/") {
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         if !pre_authed {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;

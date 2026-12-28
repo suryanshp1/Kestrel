@@ -47,19 +47,47 @@ dsymutil "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib" -o "$DSYM_DIR/libk
 strip "$APP_DIR/Contents/MacOS/KestrelApp"
 strip -x "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 
-echo "4/4 Ad-hoc signing with Hardened Runtime & minimal entitlements..."
-# Ad-hoc (--sign -) builds carry no Team ID, so macOS Library Validation blocks loading our own
-# bundled libkestrel_core.dylib under --options runtime unless allowed solely for local ad-hoc runs.
-# Production Developer ID builds (scripts/notarize.sh) use Resources/Kestrel.entitlements strictly.
-ADHOC_ENT="$(mktemp -t kestrel-adhoc-ent.XXXXXX.plist)"
-trap 'rm -f "$ADHOC_ENT"' EXIT
-cp "$ROOT/Resources/Kestrel.entitlements" "$ADHOC_ENT"
-/usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ADHOC_ENT" >/dev/null
-codesign --force --options runtime --sign - "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
-codesign --force --options runtime --entitlements "$ADHOC_ENT" --sign - "$APP_DIR/Contents/MacOS/kestrel"
-codesign --force --options runtime --entitlements "$ADHOC_ENT" --sign - "$APP_DIR"
-rm -f "$ADHOC_ENT"
-trap - EXIT
+if [ -n "${KESTREL_SIGN_IDENTITY:-}" ] && [ -n "${KESTREL_PROVISION_PROFILE:-}" ]; then
+  echo "4/4 Signing with provided identity & provisioning profile (native Passkeys enabled)..."
+  if [ ! -f "$KESTREL_PROVISION_PROFILE" ]; then
+    echo "FAIL: KESTREL_PROVISION_PROFILE not found: $KESTREL_PROVISION_PROFILE" >&2
+    exit 1
+  fi
+  PROFILE_PLIST="$(mktemp -t kestrel-profile.XXXXXX.plist)"
+  SIGNED_ENT="$(mktemp -t kestrel-passkeys-ent.XXXXXX.plist)"
+  trap 'rm -f "$PROFILE_PLIST" "$SIGNED_ENT"' EXIT
+  security cms -D -i "$KESTREL_PROVISION_PROFILE" > "$PROFILE_PLIST"
+  HAS_PKC="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.web-browser.public-key-credential" "$PROFILE_PLIST" 2>/dev/null || echo "false")"
+  if [ "$HAS_PKC" != "true" ]; then
+    echo "FAIL: Provisioning profile does not grant com.apple.developer.web-browser.public-key-credential." >&2
+    exit 1
+  fi
+  APP_ID="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$PROFILE_PLIST")"
+  TEAM_ID="$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$PROFILE_PLIST")"
+  cp "$ROOT/Resources/Kestrel.passkeys.entitlements" "$SIGNED_ENT"
+  /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $APP_ID" "$SIGNED_ENT" >/dev/null
+  /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$SIGNED_ENT" >/dev/null
+  cp "$KESTREL_PROVISION_PROFILE" "$APP_DIR/Contents/embedded.provisionprofile"
+  codesign --force --options runtime --sign "$KESTREL_SIGN_IDENTITY" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
+  codesign --force --options runtime --entitlements "$ROOT/Resources/Kestrel.entitlements" --sign "$KESTREL_SIGN_IDENTITY" "$APP_DIR/Contents/MacOS/kestrel"
+  codesign --force --options runtime --entitlements "$SIGNED_ENT" --sign "$KESTREL_SIGN_IDENTITY" "$APP_DIR"
+  rm -f "$PROFILE_PLIST" "$SIGNED_ENT"
+  trap - EXIT
+else
+  echo "4/4 Ad-hoc signing with Hardened Runtime & minimal entitlements..."
+  # Ad-hoc (--sign -) builds carry no Team ID, so macOS Library Validation blocks loading our own
+  # bundled libkestrel_core.dylib under --options runtime unless allowed solely for local ad-hoc runs.
+  # Production Developer ID builds (scripts/notarize.sh) use Resources/Kestrel.entitlements strictly.
+  ADHOC_ENT="$(mktemp -t kestrel-adhoc-ent.XXXXXX.plist)"
+  trap 'rm -f "$ADHOC_ENT"' EXIT
+  cp "$ROOT/Resources/Kestrel.entitlements" "$ADHOC_ENT"
+  /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$ADHOC_ENT" >/dev/null
+  codesign --force --options runtime --sign - "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
+  codesign --force --options runtime --entitlements "$ADHOC_ENT" --sign - "$APP_DIR/Contents/MacOS/kestrel"
+  codesign --force --options runtime --entitlements "$ADHOC_ENT" --sign - "$APP_DIR"
+  rm -f "$ADHOC_ENT"
+  trap - EXIT
+fi
 
 echo ""
 echo "Bundle complete:"

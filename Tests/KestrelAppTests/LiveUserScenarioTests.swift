@@ -6,7 +6,7 @@ import WebKit
 
 @Suite("Live User Scenario QA Probes", .serialized)
 @MainActor
-struct TmpUserScenarioTests {
+struct LiveUserScenarioTests {
     private static let fixtureHTML = """
     <!doctype html>
     <html lang="en"><head><meta charset="utf-8"><title>Kestrel QA Fixture</title></head>
@@ -251,5 +251,50 @@ with socketserver.TCPServer(("127.0.0.1", 0), H) as httpd:
         let hasModelContext = try? await host.webView.evaluateJavaScript("typeof document.modelContext === 'object'") as? Bool
         #expect(ok)
         #expect(hasModelContext == true)
+    }
+
+    @Test func livePasskeyCapabilityShimReportsHonestCapabilitiesAndNotifies() async throws {
+        #expect(!KestrelPasskeySupport.hasBrowserPasskeyEntitlement)
+        let store = BrowserStore(isPrivate: true)
+        defer { store.shutdown() }
+        let tab = store.openTab(urlString: "https://accounts.google.com/", agentOwned: false)
+        let host = TabWebViewHost(tab: tab, space: store.activeSpace, store: store, actionHandler: nil)
+        defer { host.teardown() }
+
+        let html = "<!doctype html><html><body>passkey-shim-test</body></html>"
+        host.webView.loadHTMLString(html, baseURL: URL(string: "https://accounts.google.com/"))
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        let jsonStr = try await evalAsyncJSON(host.webView, """
+            const caps = (typeof PublicKeyCredential === 'function' && PublicKeyCredential.getClientCapabilities)
+                ? await PublicKeyCredential.getClientCapabilities()
+                : null;
+            let getError = '';
+            try {
+                await navigator.credentials.get({
+                    publicKey: { challenge: new Uint8Array(16), rpId: 'accounts.google.com', timeout: 2000 }
+                });
+            } catch (e) {
+                getError = e?.name || 'Error';
+            }
+            return JSON.stringify({
+                shimInstalled: !!window.__kestrelPasskeyShim,
+                caps,
+                getError
+            });
+        """)
+        let data = try #require(jsonStr.data(using: .utf8))
+        let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(obj["shimInstalled"] as? Bool == true)
+        let caps = try #require(obj["caps"] as? [String: Any])
+        #expect(caps["passkeyPlatformAuthenticator"] as? Bool == false)
+        #expect(caps["userVerifyingPlatformAuthenticator"] as? Bool == false)
+        #expect(caps["conditionalGet"] as? Bool == false)
+        #expect(obj["getError"] as? String == "NotAllowedError")
+
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let event = store.agentEvents.first { $0.actor == "auth" && $0.action == "passkey_unavailable" }
+        #expect(event != nil)
+        #expect(event?.target == "https://accounts.google.com")
     }
 }

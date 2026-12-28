@@ -117,6 +117,9 @@ struct BrowserCompletenessTests {
         #expect(loaded.count == 1)
         #expect(loaded[0].name == "Ext A")
         #expect(loaded[0].isEnabled)
+        #expect(!ExtensionHost.hasExpandedPermissions(current: ["storage"], consented: nil))
+        #expect(!ExtensionHost.hasExpandedPermissions(current: ["storage"], consented: ["storage", "tabs"]))
+        #expect(ExtensionHost.hasExpandedPermissions(current: ["storage", "cookies"], consented: ["storage"]))
     }
 
     @Test func keychainCompositeKeysSupportMultiAccountAndLegacyFallback() {
@@ -126,6 +129,7 @@ struct BrowserCompletenessTests {
         #expect(!bobKey.isEmpty)
         #expect(aliceKey != bobKey)
         #expect(KeychainAutofill.storageAccountKey(origin: "http://example.com", username: "alice") == "")
+        #expect(KeychainAutofill.storageAccountKey(origin: "https://example.com", username: "bad\u{1F}user") == "")
 
         let parsedAlice = KeychainAutofill.parseStorageAccountKey(aliceKey)
         #expect(parsedAlice.origin == "https://example.com")

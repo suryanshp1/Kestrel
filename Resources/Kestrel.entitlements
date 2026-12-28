@@ -6,6 +6,10 @@
     <!-- NOTE (H-01): com.apple.security.app-sandbox is intentionally omitted until offline browser
          profile import, mcp.sock IPC, and helper CLI execution are migrated behind XPC/bookmarks.
          The keys below are retained as forward declarations for the future sandboxed build. -->
+    <!-- NOTE (Passkeys / WebAuthn): Do NOT add com.apple.developer.web-browser.public-key-credential
+         to ad-hoc local builds; AMFI kills unprovisioned binaries at launch. Once Apple approves the
+         capability for dev.kestrel.browser, add it to a Developer ID provisioning-backed plist in
+         scripts/notarize.sh; Kestrel's runtime capability shim automatically disables itself. -->
     <key>com.apple.security.network.client</key>
     <true/>
     <key>com.apple.security.network.server</key>

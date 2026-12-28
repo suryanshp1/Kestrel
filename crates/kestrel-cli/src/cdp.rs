@@ -570,7 +570,12 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
         .header("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-    if is_ws && (path == "/devtools/browser" || path.starts_with("/devtools/browser/") || path.starts_with("/devtools/page/")) {
+    if is_ws
+        && method == "GET"
+        && (path == "/devtools/browser"
+            || path.starts_with("/devtools/browser/")
+            || path.starts_with("/devtools/page/"))
+    {
         let Some(ws_key) = head.header("sec-websocket-key").map(String::from) else {
             write_empty(&mut stream, "400 Bad Request");
             return;

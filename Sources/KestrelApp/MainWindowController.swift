@@ -1803,6 +1803,43 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             }
         }
     }
+    private static let mutedPasskeyHostsKey = "KestrelMutedPasskeyFallbackHosts"
+    private var sessionMutedPasskeyHosts: Set<String> = []
+
+    func suggestPasskeyFallback(url: URL, operation: String) {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else { return }
+        if sessionMutedPasskeyHosts.contains(host) { return }
+        if !store.isPrivate,
+           let saved = UserDefaults.standard.stringArray(forKey: Self.mutedPasskeyHostsKey),
+           saved.contains(host) {
+            return
+        }
+        let verb = operation == "create" ? "create a passkey" : "sign in with a passkey"
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Passkeys aren’t available in this Kestrel build"
+        alert.informativeText = "macOS restricts in-app WebAuthn prompts to \(verb) on \(host) unless Kestrel is signed with Apple’s approved web-browser passkey entitlement.\n\nChoose another sign-in method (such as your password), or open this page in your default browser to continue with a passkey."
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don’t show again for \(host)"
+        alert.addButton(withTitle: "Stay in Kestrel")
+        alert.addButton(withTitle: "Open in Default Browser")
+        if let window {
+            alert.beginSheetModal(for: window) { [weak self] resp in
+                if alert.suppressionButton?.state == .on {
+                    self?.sessionMutedPasskeyHosts.insert(host)
+                    if self?.store.isPrivate == false {
+                        var current = Set(UserDefaults.standard.stringArray(forKey: Self.mutedPasskeyHostsKey) ?? [])
+                        current.insert(host)
+                        UserDefaults.standard.set(Array(current).sorted(), forKey: Self.mutedPasskeyHostsKey)
+                    }
+                }
+                if resp == .alertSecondButtonReturn {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
     func activeAgentCount() -> Int { agentEngine.activeTaskCount }
     func triggerKillSwitch() { agentEngine.killAll(); refreshAll() }
 
