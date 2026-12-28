@@ -197,7 +197,9 @@ extension TabWebViewHost {
                 sendFeedback(id: "passwords-feedback", message: "Saved login for \(normalized) in macOS Keychain.", kind: "ok")
             case "delete":
                 let origin = (body["origin"] as? String) ?? ""
-                guard KeychainAutofill.delete(origin: origin) else {
+                let username = (body["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let scopedUsername = (username?.isEmpty == false) ? username : nil
+                guard KeychainAutofill.delete(origin: origin, username: scopedUsername) else {
                     sendFeedback(id: "passwords-feedback", message: "Could not remove login from macOS Keychain.", kind: "err")
                     return
                 }
@@ -568,6 +570,22 @@ extension TabWebViewHost {
         case "loadExtension":
             actionHandler?.requestLoadExtension { [weak self] msg in
                 self?.sendFeedback(id: "manifest-result", message: msg, kind: "ok")
+            }
+        case "extensionAction":
+            guard let action = body["action"] as? String,
+                  let path = body["path"] as? String, !path.isEmpty else { return }
+            switch action {
+            case "toggle":
+                let enabled = (body["enabled"] as? Bool) ?? false
+                actionHandler?.requestSetExtensionEnabled(path: path, enabled: enabled) { [weak self] msg, ok in
+                    self?.sendFeedback(id: "manifest-result", message: msg, kind: ok ? "ok" : "err")
+                }
+            case "remove":
+                if let res = actionHandler?.requestRemoveExtension(path: path) {
+                    sendFeedback(id: "manifest-result", message: res.message, kind: res.ok ? "ok" : "err")
+                }
+            default:
+                break
             }
         case "consoleLog":
             guard message.frameInfo.isMainFrame,

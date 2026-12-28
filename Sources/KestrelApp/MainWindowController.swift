@@ -18,7 +18,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     let agentEngine: AgentEngine
     var onWindowClosed: ((MainWindowController) -> Void)?
     var onNewPrivateWindow: (() -> Void)?
-    let extensionHost = ExtensionHost()
+    let extensionHost: ExtensionHost
     let sidebar: SidebarView
     let sidebarResizeHandle = SidebarResizeHandleView()
     let agentDrawer: AgentDrawerView
@@ -87,9 +87,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     private var peekController: PeekOverlayController?
     private var appearanceObservation: NSKeyValueObservation?
 
-    init(store: BrowserStore, agentEngine: AgentEngine) {
+    init(store: BrowserStore, agentEngine: AgentEngine, extensionHost: ExtensionHost? = nil) {
         self.store = store
         self.agentEngine = agentEngine
+        self.extensionHost = extensionHost ?? ExtensionHost()
         self.sidebar = SidebarView(store: store)
         self.agentDrawer = AgentDrawerView(store: store)
 
@@ -116,7 +117,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
         super.init(window: win)
         win.delegate = self
-        extensionHost.attach(window: win)
+        if !store.isPrivate && !store.forceEphemeralStores {
+            self.extensionHost.attach(window: win)
+        }
         buildLayout()
         wireCallbacks()
         appearanceObservation = win.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
@@ -742,19 +745,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
               !tab.isAgentOwned,
               let wv = activeWebView() else { return }
         let origin = KeychainAutofill.normalizeOrigin(wv.url?.absoluteString ?? tab.urlString)
-        guard !origin.isEmpty,
-              let cred = KeychainAutofill.load(origin: origin),
+        let credentials = origin.isEmpty ? [] : KeychainAutofill.loadAll(origin: origin)
+        guard !credentials.isEmpty,
               let win = window else { return }
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Autofill login for \(origin)?"
-        alert.informativeText = "Account: \(cred.username)\n\nCredentials will be injected inside an isolated content world without exposing the password to page scripts."
+        var picker: NSPopUpButton?
+        if credentials.count == 1 {
+            alert.informativeText = "Account: \(credentials[0].username)\n\nCredentials will be injected inside an isolated content world without exposing the password to page scripts."
+        } else {
+            alert.informativeText = "Choose an account to inject inside an isolated content world without exposing the password to page scripts."
+            let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26), pullsDown: false)
+            popup.addItems(withTitles: credentials.map(\.username))
+            alert.accessoryView = popup
+            picker = popup
+        }
         alert.addButton(withTitle: "Autofill")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: win) { [weak self] resp in
             guard resp == .alertFirstButtonReturn else { return }
+            let selectedIdx = picker?.indexOfSelectedItem ?? 0
+            let chosen = credentials.indices.contains(selectedIdx) ? credentials[selectedIdx] : credentials[0]
             Task { @MainActor in
-                let res = await KeychainAutofill.fillActivePage(webView: wv, expectedOrigin: origin)
+                let res = await KeychainAutofill.fillActivePage(webView: wv, expectedOrigin: origin, credential: chosen)
                 let ok = (res["injected"] as? Bool) == true
                 self?.store.recordEvent(
                     actor: "keychain",
@@ -772,7 +786,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     func requestSavePasswordPrompt(tabID: UUID, origin: String, username: String, password: String) {
         guard let tab = store.tabs.first(where: { $0.id == tabID }),
               let win = window else { return }
-        let existing = KeychainAutofill.load(origin: origin)
+        let existing = KeychainAutofill.load(origin: origin, username: username)
         guard KeychainAutofill.shouldOfferSavePrompt(
             origin: origin,
             username: username,
@@ -915,7 +929,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             tab: tab,
             space: space,
             store: store,
-            webExtensionController: extensionHost.sharedController,
+            webExtensionController: (!store.isPrivate && !store.forceEphemeralStores && tab.browserContextID == nil) ? extensionHost.sharedController : nil,
             actionHandler: self
         )
         hosts[tab.id] = created
@@ -1383,6 +1397,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     @objc private func cycleSplitView() { store.cycleSplitLayout() }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        if !store.isPrivate && !store.forceEphemeralStores {
+            extensionHost.attach(window: window)
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         suggestionsController.dismiss()
     }
@@ -1690,7 +1710,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             space: space,
             store: store,
             existingConfig: configuration,
-            webExtensionController: (tab.browserContextID == nil && !store.forceEphemeralStores) ? extensionHost.sharedController : nil,
+            webExtensionController: (!store.isPrivate && !store.forceEphemeralStores && tab.browserContextID == nil) ? extensionHost.sharedController : nil,
             actionHandler: self
         )
         hosts[tab.id] = popupHost
@@ -1715,7 +1735,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         ctrl.showCentered(over: window)
     }
     func requestLoadExtension(completion: @escaping @MainActor (String) -> Void) {
+        guard !store.isPrivate else {
+            completion("Switch to a normal window to install extensions.")
+            return
+        }
         extensionHost.promptAndLoadUnpacked(over: window, completion: completion)
+    }
+    func requestSetExtensionEnabled(path: String, enabled: Bool, completion: @escaping @MainActor (String, Bool) -> Void) {
+        guard !store.isPrivate else {
+            completion("Switch to a normal window to manage extensions.", false)
+            return
+        }
+        extensionHost.setExtensionEnabled(enabled, path: path, completion: completion)
+    }
+    func requestRemoveExtension(path: String) -> (message: String, ok: Bool) {
+        guard !store.isPrivate else {
+            return ("Switch to a normal window to manage extensions.", false)
+        }
+        return extensionHost.removeExtension(path: path)
+    }
+    func pushExtensionsToInternalPages() {
+        for host in hosts.values where host.webView.url?.absoluteString.hasPrefix("kestrel://") == true {
+            host.pushExtensionsToInternalPage()
+        }
     }
     func requestRunBatch(urls: [String], profile: String, completion: @escaping @MainActor ([String: Any]) -> Void) {
         agentEngine.runBatchWithVisualFallback(urls: urls, profile: profile, completion: completion)

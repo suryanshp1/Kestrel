@@ -8,6 +8,18 @@ enum SitePermissionKind: String, Codable, CaseIterable, Sendable {
     case geolocation
     case motion
 
+    /// True only for permissions backed by a public macOS `WKUIDelegate` interception hook.
+    var isEnforceableInKestrel: Bool {
+        switch self {
+        case .camera, .microphone: return true
+        case .geolocation, .motion: return false
+        }
+    }
+
+    /// Permissions surfaced in the macOS Site-Info popover (omits `motion`, which is
+    /// `API_UNAVAILABLE(macos)` in the macOS 15.4 WebKit SDK).
+    static let macOSVisibleCases: [SitePermissionKind] = [.camera, .microphone, .geolocation]
+
     var displayName: String {
         switch self {
         case .camera: return "Camera"
@@ -541,7 +553,7 @@ final class SiteInfoPopoverController: NSViewController {
                 permissionsStack.removeArrangedSubview($0)
                 $0.removeFromSuperview()
             }
-            for kind in SitePermissionKind.allCases {
+            for kind in SitePermissionKind.macOSVisibleCases {
                 let row = NSStackView()
                 row.orientation = .horizontal
                 row.alignment = .centerY
@@ -558,22 +570,31 @@ final class SiteInfoPopoverController: NSViewController {
                 nameLabel.font = KestrelTheme.uiFont(size: 11.5)
                 nameLabel.textColor = KestrelTheme.ink
 
-                let valueLabel = NSTextField(labelWithString: permissionLabel(for: kind, decision: snapshot.permissions[kind]))
-                valueLabel.font = KestrelTheme.monoFont(size: 10.5, weight: .medium)
-                switch snapshot.permissions[kind] {
-                case .allow: valueLabel.textColor = KestrelTheme.accent
-                case .deny: valueLabel.textColor = KestrelTheme.danger
-                case nil: valueLabel.textColor = KestrelTheme.inkMuted
-                }
-
                 row.addArrangedSubview(icon)
                 row.addArrangedSubview(nameLabel)
                 row.addArrangedSubview(NSView())
-                row.addArrangedSubview(valueLabel)
+
+                if kind == .geolocation {
+                    let sysBtn = NSButton(title: "macOS Settings…", target: self, action: #selector(openLocationSettingsTapped))
+                    sysBtn.bezelStyle = .inline
+                    sysBtn.font = KestrelTheme.uiFont(size: 10.5, weight: .medium)
+                    sysBtn.toolTip = "Location access on macOS is enforced by CoreLocation in System Settings."
+                    row.addArrangedSubview(sysBtn)
+                } else {
+                    let valueLabel = NSTextField(labelWithString: permissionLabel(for: kind, decision: snapshot.permissions[kind]))
+                    valueLabel.font = KestrelTheme.monoFont(size: 10.5, weight: .medium)
+                    switch snapshot.permissions[kind] {
+                    case .allow: valueLabel.textColor = KestrelTheme.accent
+                    case .deny: valueLabel.textColor = KestrelTheme.danger
+                    case nil: valueLabel.textColor = KestrelTheme.inkMuted
+                    }
+                    row.addArrangedSubview(valueLabel)
+                }
+
                 permissionsStack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: permissionsStack.widthAnchor).isActive = true
             }
-            resetPermissionsBtn.isEnabled = !snapshot.permissions.isEmpty
+            resetPermissionsBtn.isEnabled = snapshot.permissions.keys.contains(where: \.isEnforceableInKestrel)
             clearDataBtn.isEnabled = !snapshot.host.isEmpty
         }
     }
@@ -582,7 +603,13 @@ final class SiteInfoPopoverController: NSViewController {
         if let decision { return decision.displayName }
         switch kind {
         case .camera, .microphone: return "Ask"
-        case .geolocation, .motion: return "System"
+        case .geolocation, .motion: return "macOS Settings"
+        }
+    }
+
+    @objc private func openLocationSettingsTapped() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+            NSWorkspace.shared.open(url)
         }
     }
 

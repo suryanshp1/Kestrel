@@ -1045,6 +1045,14 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.evaluateJavaScript("window.__kestrelUpdatePasswords && window.__kestrelUpdatePasswords(\(json));")
     }
 
+    func pushExtensionsToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+              let entries = actionHandler?.extensionCatalogPayload(),
+              let data = try? JSONSerialization.data(withJSONObject: entries),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdateExtensions && window.__kestrelUpdateExtensions(\(json));")
+    }
+
     func pushHistoryToInternalPage() {
         guard webView.url?.absoluteString.hasPrefix("kestrel://") == true,
               let hs = store?.historyStore else { return }
@@ -2019,6 +2027,8 @@ protocol TabHostActionDelegate: AnyObject {
     func requestEditSpaceIdentity(space: SpaceModel)
     func extensionCatalogPayload() -> [[String: Any]]
     func requestLoadExtension(completion: @escaping @MainActor (String) -> Void)
+    func requestSetExtensionEnabled(path: String, enabled: Bool, completion: @escaping @MainActor (String, Bool) -> Void)
+    func requestRemoveExtension(path: String) -> (message: String, ok: Bool)
     func requestRunBatch(urls: [String], profile: String, completion: @escaping @MainActor ([String: Any]) -> Void)
     func requestExportVault(plaintextJSON: String, completion: @escaping @MainActor (String, Bool) -> Void)
     func suggestNativeApp(appName: String, url: URL)

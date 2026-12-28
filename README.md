@@ -73,7 +73,7 @@ Approximate macOS specs and architectural trade-offs across mainstream, privacy,
 <sub>\* Bundled Chromium apps grow substantially larger over time due to in-place framework versions, profiles, and caches.</sub>
 
 > [!NOTE]
-> **Trade-offs & honest gaps:** Kestrel is intentionally **not** a drop-in replacement for everyone yet. It targets **macOS 15.4+ Apple Silicon only**, has **no cross-device cloud sync**, relies on **system WebKit** (so it lacks Chromium/Gecko rendering parity on edge web apps), and ships a **smaller audited extension surface** than Chrome, Firefox, or Orion. Use Kestrel when you want a tiny, zero-telemetry macOS browser built for local-first AI agent control and deterministic security boundaries.
+> **Positioning & trade-offs:** Kestrel is a **local-first macOS agentic browser, not a Chrome replacement**. It intentionally targets **macOS 15.4+ Apple Silicon only**, keeps **all data local** (no cross-device cloud sync), relies on **system WebKit** (inheriting WebKit's compatibility boundaries vs. Chromium/Gecko), and ships a **shared, persistent `WKWebExtension` host** with upfront manifest auditing rather than full Chrome Web Store parity. Use Kestrel when you want a tiny, zero-telemetry macOS browser built for local-first AI agent control and deterministic security boundaries.
 
 ---
 

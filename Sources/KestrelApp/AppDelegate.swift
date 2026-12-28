@@ -129,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var store: BrowserStore!
     private var agentEngine: AgentEngine!
+    private var extensionHost: ExtensionHost!
     private var mainWindow: MainWindowController!
     private var secondaryWindows: [MainWindowController] = []
     private var privateWindows: [MainWindowController] = []
@@ -143,9 +144,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         store = BrowserStore()
         agentEngine = AgentEngine(store: store)
-        mainWindow = MainWindowController(store: store, agentEngine: agentEngine)
+        extensionHost = ExtensionHost(persistenceURL: ExtensionHost.defaultPersistenceURL())
+        extensionHost.onExtensionsChanged = { [weak self] in
+            guard let self else { return }
+            self.mainWindow?.pushExtensionsToInternalPages()
+            for sw in self.secondaryWindows {
+                sw.pushExtensionsToInternalPages()
+            }
+        }
+        mainWindow = MainWindowController(store: store, agentEngine: agentEngine, extensionHost: extensionHost)
         mainWindow.onNewPrivateWindow = { [weak self] in self?.newPrivateWindow() }
         agentEngine.attach(windowController: mainWindow)
+        extensionHost.loadPersistedExtensionsIfNeeded()
         setupMenuBar()
         setupStatusBarIndicator()
         installKeyEventMonitor()
@@ -540,7 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sharedReadingListStore: store.readingListStore,
             sharedFaviconService: store.faviconService
         )
-        let secWin = MainWindowController(store: secStore, agentEngine: agentEngine)
+        let secWin = MainWindowController(store: secStore, agentEngine: agentEngine, extensionHost: extensionHost)
         secWin.onNewPrivateWindow = { [weak self] in self?.newPrivateWindow() }
         secWin.onWindowClosed = { [weak self] closed in
             self?.secondaryWindows.removeAll { $0 === closed }
@@ -556,7 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sharedRuleLists: store.compiledRuleLists,
             sharedShieldStats: store.latestShieldStats
         )
-        let privWin = MainWindowController(store: privStore, agentEngine: agentEngine)
+        let privWin = MainWindowController(store: privStore, agentEngine: agentEngine, extensionHost: nil)
         privWin.onNewPrivateWindow = { [weak self] in self?.newPrivateWindow() }
         privWin.onWindowClosed = { [weak self] closed in
             self?.privateWindows.removeAll { $0 === closed }

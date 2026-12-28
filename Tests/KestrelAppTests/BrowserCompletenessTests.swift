@@ -90,11 +90,63 @@ struct BrowserCompletenessTests {
         #expect(parsed[1].folder == "Bookmarks")
     }
 
-    @Test func extensionStatusLabelDistinguishesCompatibleVsLoaded() {
+    @Test func extensionStatusLabelDistinguishesCompatibleLoadedDisabledAndUnsupported() {
         #expect(ExtensionHost.statusLabel(compatible: true, isEnabled: false, hasBundle: false) == "Compatible")
         #expect(ExtensionHost.statusLabel(compatible: true, isEnabled: true, hasBundle: false) == "Compatible")
         #expect(ExtensionHost.statusLabel(compatible: true, isEnabled: true, hasBundle: true) == "Loaded")
+        #expect(ExtensionHost.statusLabel(compatible: true, isEnabled: false, hasBundle: true) == "Disabled")
         #expect(ExtensionHost.statusLabel(compatible: false, isEnabled: false, hasBundle: false) == "Unsupported")
+    }
+
+    @Test func extensionPersistenceRoundTripsDeduplicatesAndSecuresFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-ext-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = ExtensionHost.defaultPersistenceURL(in: dir)
+        let extA = dir.appendingPathComponent("extA", isDirectory: true)
+        let entries = [
+            PersistedExtensionEntry(name: "Ext A", version: "1.0.0", manifestVersion: 3, path: extA.path, isEnabled: true, bookmarkData: nil),
+            PersistedExtensionEntry(name: "Ext A Dup", version: "1.0.1", manifestVersion: 3, path: extA.path, isEnabled: false, bookmarkData: nil),
+            PersistedExtensionEntry(name: "Bad Relative", version: "1.0", manifestVersion: 3, path: "relative/path", isEnabled: true, bookmarkData: nil)
+        ]
+        try ExtensionHost.savePersistedEntries(entries, to: file)
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let loaded = ExtensionHost.loadPersistedEntries(from: file)
+        #expect(loaded.count == 1)
+        #expect(loaded[0].name == "Ext A")
+        #expect(loaded[0].isEnabled)
+    }
+
+    @Test func keychainCompositeKeysSupportMultiAccountAndLegacyFallback() {
+        let aliceKey = KeychainAutofill.storageAccountKey(origin: "https://example.com/login", username: "alice@example.com")
+        let bobKey = KeychainAutofill.storageAccountKey(origin: "https://example.com", username: "bob@example.com")
+        #expect(!aliceKey.isEmpty)
+        #expect(!bobKey.isEmpty)
+        #expect(aliceKey != bobKey)
+        #expect(KeychainAutofill.storageAccountKey(origin: "http://example.com", username: "alice") == "")
+
+        let parsedAlice = KeychainAutofill.parseStorageAccountKey(aliceKey)
+        #expect(parsedAlice.origin == "https://example.com")
+        #expect(parsedAlice.username == "alice@example.com")
+
+        let parsedLegacy = KeychainAutofill.parseStorageAccountKey("https://example.com")
+        #expect(parsedLegacy.origin == "https://example.com")
+        #expect(parsedLegacy.username == nil)
+
+        #expect(KeychainAutofill.matchesOrigin(aliceKey, origin: "https://example.com"))
+        #expect(KeychainAutofill.matchesOrigin("https://example.com", origin: "https://example.com"))
+        #expect(!KeychainAutofill.matchesOrigin(aliceKey, origin: "https://other.example.com"))
+    }
+
+    @Test func sitePermissionsReflectMacOSEnforceabilityTruthfully() {
+        #expect(SitePermissionKind.camera.isEnforceableInKestrel)
+        #expect(SitePermissionKind.microphone.isEnforceableInKestrel)
+        #expect(!SitePermissionKind.geolocation.isEnforceableInKestrel)
+        #expect(!SitePermissionKind.motion.isEnforceableInKestrel)
+        #expect(SitePermissionKind.macOSVisibleCases == [.camera, .microphone, .geolocation])
+        #expect(!SitePermissionKind.macOSVisibleCases.contains(.motion))
     }
 
     @Test @MainActor func secondaryWindowStoreDoesNotPersistPrimaryState() {

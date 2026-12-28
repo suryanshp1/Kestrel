@@ -3,12 +3,16 @@ import Security
 import WebKit
 
 /// Origin-scoped macOS Keychain credential autofill (PRD ADR-03 / OWASP ASI03).
-/// Raw usernames and passwords NEVER enter the LLM context, MCP responses, or audit logs;
-/// they are written directly into matching same-origin DOM inputs after Touch ID HITL approval.
+/// Supports multiple accounts per origin while remaining backward-compatible with legacy
+/// origin-only Keychain items. Raw usernames and passwords NEVER enter the LLM context,
+/// MCP responses, or audit logs; they are written directly into matching same-origin DOM
+/// inputs after Touch ID HITL approval.
 enum KeychainAutofill {
     private static let service = "dev.kestrel.browser.autofill"
+    /// ASCII Unit Separator: cannot occur in normalized URL origins.
+    private nonisolated static let accountSeparator = "\u{1F}"
 
-    struct Credential {
+    struct Credential: Equatable, Sendable {
         let username: String
         let password: String
     }
@@ -22,11 +26,34 @@ enum KeychainAutofill {
         }
     }
 
+    nonisolated static func storageAccountKey(origin: String, username: String) -> String {
+        let normalized = normalizeOrigin(origin)
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, !trimmedUser.isEmpty else { return "" }
+        return "\(normalized)\(accountSeparator)\(trimmedUser)"
+    }
+
+    nonisolated static func parseStorageAccountKey(_ raw: String) -> (origin: String, username: String?) {
+        if let idx = raw.firstIndex(of: Character(accountSeparator)) {
+            let origin = String(raw[..<idx])
+            let user = String(raw[raw.index(after: idx)...])
+            return (origin, user.isEmpty ? nil : user)
+        }
+        return (raw, nil)
+    }
+
+    nonisolated static func matchesOrigin(_ storedAccount: String, origin: String) -> Bool {
+        let normalized = normalizeOrigin(origin)
+        guard !normalized.isEmpty else { return false }
+        let parsed = parseStorageAccountKey(storedAccount)
+        return parsed.origin == normalized
+    }
+
     static func save(origin: String, username: String, password: String) -> Bool {
         let normalized = normalizeOrigin(origin)
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty,
-              !trimmedUser.isEmpty,
+        let compositeKey = storageAccountKey(origin: normalized, username: trimmedUser)
+        guard !compositeKey.isEmpty,
               !password.isEmpty,
               let payload = try? JSONSerialization.data(withJSONObject: ["u": trimmedUser, "p": password]) else {
             return false
@@ -34,34 +61,106 @@ enum KeychainAutofill {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: normalized
+            kSecAttrAccount as String: compositeKey
         ]
         SecItemDelete(query as CFDictionary)
         var add = query
         add[kSecAttrLabel as String] = trimmedUser
         add[kSecValueData as String] = payload
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { return false }
+
+        // Upgrade legacy origin-only item ONLY when its username matches the saved account.
+        if let legacy = loadLegacy(origin: normalized), legacy.username == trimmedUser {
+            let legacyQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: normalized
+            ]
+            SecItemDelete(legacyQuery as CFDictionary)
+        }
+        return true
     }
 
-    static func delete(origin: String) -> Bool {
+    static func delete(origin: String, username: String? = nil) -> Bool {
         let normalized = normalizeOrigin(origin)
         guard !normalized.isEmpty else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: normalized
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        let trimmedUser = username?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedUser, !trimmedUser.isEmpty {
+            let compositeKey = storageAccountKey(origin: normalized, username: trimmedUser)
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: compositeKey
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            var legacyOK = true
+            if let legacy = loadLegacy(origin: normalized), legacy.username == trimmedUser {
+                let legacyQuery: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecAttrAccount as String: normalized
+                ]
+                let legacyStatus = SecItemDelete(legacyQuery as CFDictionary)
+                legacyOK = legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound
+            }
+            return (status == errSecSuccess || status == errSecItemNotFound) && legacyOK
+        }
+
+        // Delete all entries (composite + legacy) belonging to this origin.
+        let matchingAccounts = listRawAttributes().compactMap { item -> String? in
+            guard let account = item[kSecAttrAccount as String] as? String,
+                  matchesOrigin(account, origin: normalized) else { return nil }
+            return account
+        }
+        var ok = true
+        for account in matchingAccounts {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound {
+                ok = false
+            }
+        }
+        return ok
     }
 
     /// Returns origin + username metadata ONLY; passwords are never returned from this helper.
     static func listEntries() -> [StoredCredentialSummary] {
+        var byKey: [String: StoredCredentialSummary] = [:]
+        var isCompositeByKey: [String: Bool] = [:]
+        for item in listRawAttributes() {
+            guard let rawAccount = item[kSecAttrAccount as String] as? String, !rawAccount.isEmpty else { continue }
+            let parsed = parseStorageAccountKey(rawAccount)
+            guard !parsed.origin.isEmpty else { continue }
+            let label = (item[kSecAttrLabel as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let username = parsed.username ?? ((label?.isEmpty == false) ? label! : "(saved login)")
+            let dedupeKey = "\(parsed.origin)\(accountSeparator)\(username)"
+            let isComposite = parsed.username != nil
+            if byKey[dedupeKey] == nil || (isComposite && isCompositeByKey[dedupeKey] == false) {
+                byKey[dedupeKey] = StoredCredentialSummary(origin: parsed.origin, username: username)
+                isCompositeByKey[dedupeKey] = isComposite
+            }
+        }
+        return byKey.values.sorted {
+            let cmp = $0.origin.localizedCaseInsensitiveCompare($1.origin)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return $0.username.localizedCaseInsensitiveCompare($1.username) == .orderedAscending
+        }
+    }
+
+    static func loadAll(origin: String) -> [Credential] {
+        let normalized = normalizeOrigin(origin)
+        guard !normalized.isEmpty else { return [] }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitAll
         ]
         var result: CFTypeRef?
@@ -69,21 +168,41 @@ enum KeychainAutofill {
               let items = result as? [[String: Any]] else {
             return []
         }
-        return items.compactMap { item -> StoredCredentialSummary? in
-            guard let origin = item[kSecAttrAccount as String] as? String, !origin.isEmpty else { return nil }
-            let username = (item[kSecAttrLabel as String] as? String) ?? "(saved login)"
-            return StoredCredentialSummary(origin: origin, username: username)
+        var byUser: [String: Credential] = [:]
+        var isCompositeByUser: [String: Bool] = [:]
+        for item in items {
+            guard let rawAccount = item[kSecAttrAccount as String] as? String,
+                  matchesOrigin(rawAccount, origin: normalized),
+                  let data = item[kSecValueData as String] as? Data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                  let u = obj["u"], !u.isEmpty,
+                  let p = obj["p"], !p.isEmpty else {
+                continue
+            }
+            let isComposite = parseStorageAccountKey(rawAccount).username != nil
+            if byUser[u] == nil || (isComposite && isCompositeByUser[u] == false) {
+                byUser[u] = Credential(username: u, password: p)
+                isCompositeByUser[u] = isComposite
+            }
         }
-        .sorted { $0.origin.localizedCaseInsensitiveCompare($1.origin) == .orderedAscending }
+        return byUser.values.sorted {
+            $0.username.localizedCaseInsensitiveCompare($1.username) == .orderedAscending
+        }
     }
 
-    static func load(origin: String) -> Credential? {
-        let normalized = normalizeOrigin(origin)
-        guard !normalized.isEmpty else { return nil }
+    static func load(origin: String, username: String? = nil) -> Credential? {
+        let all = loadAll(origin: origin)
+        if let username = username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty {
+            return all.first { $0.username == username }
+        }
+        return all.first
+    }
+
+    private static func loadLegacy(origin: String) -> Credential? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: normalized,
+            kSecAttrAccount as String: origin,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -98,20 +217,30 @@ enum KeychainAutofill {
         return Credential(username: u, password: p)
     }
 
-    /// Metadata-only check: returns true if a credential exists for the normalized https:// origin
-    /// without decrypting or loading the password into memory.
-    static func hasCredential(forOrigin origin: String) -> Bool {
-        let normalized = normalizeOrigin(origin)
-        guard !normalized.isEmpty else { return false }
+    private static func listRawAttributes() -> [[String: Any]] {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: normalized,
             kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecMatchLimit as String: kSecMatchLimitAll
         ]
-        var item: CFTypeRef?
-        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return []
+        }
+        return items
+    }
+
+    /// Metadata-only check: returns true if at least one credential exists for the normalized
+    /// https:// origin without decrypting or loading any password into memory.
+    static func hasCredential(forOrigin origin: String) -> Bool {
+        let normalized = normalizeOrigin(origin)
+        guard !normalized.isEmpty else { return false }
+        return listRawAttributes().contains { item in
+            guard let rawAccount = item[kSecAttrAccount as String] as? String else { return false }
+            return matchesOrigin(rawAccount, origin: normalized)
+        }
     }
 
     nonisolated static func shouldOfferSavePrompt(
@@ -185,7 +314,11 @@ enum KeychainAutofill {
     /// Injects stored credentials strictly into visible same-origin HTTPS inputs inside an isolated
     /// WKContentWorld so page JS cannot hook DOM setters/querySelector to intercept secrets.
     @MainActor
-    static func fillActivePage(webView: WKWebView, expectedOrigin: String? = nil) async -> [String: Any] {
+    static func fillActivePage(
+        webView: WKWebView,
+        expectedOrigin: String? = nil,
+        credential selectedCredential: Credential? = nil
+    ) async -> [String: Any] {
         guard let currentURL = webView.url?.absoluteString else {
             return ["ok": false, "injected": false, "reason": "No active URL", "secret_exposed_to_llm": false]
         }
@@ -196,8 +329,18 @@ enum KeychainAutofill {
         if let expected = expectedOrigin, origin != expected {
             return ["ok": false, "injected": false, "origin": origin, "reason": "Origin changed after approval; autofill aborted", "secret_exposed_to_llm": false]
         }
-        guard let cred = load(origin: origin) else {
-            return ["ok": false, "injected": false, "origin": origin, "reason": "No Keychain credential stored for \(origin)", "secret_exposed_to_llm": false]
+        let cred: Credential
+        if let selectedCredential {
+            cred = selectedCredential
+        } else {
+            let all = loadAll(origin: origin)
+            guard !all.isEmpty else {
+                return ["ok": false, "injected": false, "origin": origin, "reason": "No Keychain credential stored for \(origin)", "secret_exposed_to_llm": false]
+            }
+            if all.count > 1 {
+                return ["ok": false, "injected": false, "origin": origin, "reason": "Multiple accounts saved for \(origin) (\(all.count)); choose an account manually in Kestrel.", "secret_exposed_to_llm": false]
+            }
+            cred = all[0]
         }
 
         let js = """

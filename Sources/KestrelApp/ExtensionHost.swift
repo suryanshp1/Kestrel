@@ -14,13 +14,28 @@ struct ExtensionRecord: Identifiable, Sendable {
     var bundleURL: URL?
 }
 
-/// First-party Apple WKWebExtension (macOS 15.4+) host manager with upfront manifest.json auditing
-/// and explicit per-permission user consent prompts (PRD FR-09).
+struct PersistedExtensionEntry: Codable, Equatable, Sendable {
+    let name: String
+    let version: String
+    let manifestVersion: Int
+    let path: String
+    var isEnabled: Bool
+    var bookmarkData: Data?
+}
+
+/// First-party Apple WKWebExtension (macOS 15.4+) host manager with upfront manifest.json auditing,
+/// cross-window shared controller ownership, persistent unpacked extension loading, and explicit
+/// per-permission user consent prompts (PRD FR-09).
 @MainActor
 final class ExtensionHost: NSObject {
     private var _controller: AnyObject?
+    private var loadedContexts: [String: AnyObject] = [:]
     private weak var hostWindow: NSWindow?
-    private(set) var extensions: [ExtensionRecord] = [
+    private let persistenceURL: URL?
+    private var hasLoadedPersisted = false
+    var onExtensionsChanged: (() -> Void)?
+
+    static let referenceCatalog: [ExtensionRecord] = [
         ExtensionRecord(id: UUID(), name: "Bitwarden Password Manager", version: "2026.11", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil),
         ExtensionRecord(id: UUID(), name: "1Password", version: "8.11", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil),
         ExtensionRecord(id: UUID(), name: "Proton Pass", version: "1.30", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil),
@@ -33,12 +48,53 @@ final class ExtensionHost: NSObject {
         ExtensionRecord(id: UUID(), name: "Raindrop.io", version: "6.6", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil)
     ]
 
+    private(set) var extensions: [ExtensionRecord] = ExtensionHost.referenceCatalog
+
+    init(persistenceURL: URL? = nil) {
+        self.persistenceURL = persistenceURL
+        super.init()
+    }
+
+    nonisolated static func defaultPersistenceURL(
+        in appSupportDir: URL = KestrelPaths.appSupportDirectory
+    ) -> URL {
+        appSupportDir.appendingPathComponent("extensions.json")
+    }
+
+    nonisolated static func canonicalPath(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    nonisolated static func loadPersistedEntries(from url: URL) -> [PersistedExtensionEntry] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([PersistedExtensionEntry].self, from: data) else {
+            return []
+        }
+        var seen = Set<String>()
+        return decoded.filter { entry in
+            let cleaned = entry.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty, cleaned.hasPrefix("/") else { return false }
+            let canonical = canonicalPath(for: URL(fileURLWithPath: cleaned, isDirectory: true))
+            return seen.insert(canonical).inserted
+        }
+    }
+
+    nonisolated static func savePersistedEntries(_ entries: [PersistedExtensionEntry], to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(entries)
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
     func attach(window: NSWindow?) {
         self.hostWindow = window
     }
 
     /// Shared WKWebExtensionController wired to WKWebViewConfiguration.webExtensionController
-    /// for non-ephemeral Spaces (ADR-01 / FR-09).
+    /// for non-ephemeral Spaces across all non-private windows (ADR-01 / FR-09).
     var sharedController: AnyObject? {
         if #available(macOS 15.4, *) {
             if _controller == nil {
@@ -49,6 +105,59 @@ final class ExtensionHost: NSObject {
             return _controller
         }
         return nil
+    }
+
+    func loadPersistedExtensionsIfNeeded() {
+        guard !hasLoadedPersisted else { return }
+        hasLoadedPersisted = true
+        guard let persistenceURL else { return }
+        let entries = Self.loadPersistedEntries(from: persistenceURL)
+        guard !entries.isEmpty else { return }
+        if MDMPolicy.current().disableAgentMode {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var changed = false
+            for entry in entries {
+                let folder = self.resolveFolderURL(for: entry)
+                let manifestURL = folder.appendingPathComponent("manifest.json")
+                guard FileManager.default.fileExists(atPath: manifestURL.path),
+                      let raw = try? String(contentsOf: manifestURL, encoding: .utf8),
+                      let audit = KestrelCoreBridge.auditExtensionManifest(raw) else {
+                    continue
+                }
+                var isEnabled = entry.isEnabled && audit.compatible
+                var resolvedVersion = entry.version
+                if isEnabled {
+                    do {
+                        let loadedVersion = try await self.loadContext(from: folder)
+                        if !loadedVersion.isEmpty && loadedVersion != "local" {
+                            resolvedVersion = loadedVersion
+                        }
+                    } catch {
+                        isEnabled = false
+                    }
+                }
+                let rec = ExtensionRecord(
+                    id: UUID(),
+                    name: audit.name,
+                    version: resolvedVersion,
+                    manifestVersion: audit.manifest_version,
+                    curatedVerified: audit.curated_verified,
+                    compatible: audit.compatible,
+                    warnings: audit.warnings,
+                    isEnabled: isEnabled,
+                    bundleURL: folder
+                )
+                self.upsertRecord(rec)
+                changed = true
+            }
+            if changed {
+                self.persistLoadedExtensions()
+                self.onExtensionsChanged?()
+            }
+        }
     }
 
     func auditAndRegister(manifestJSON: String) -> ExtensionAuditDTO? {
@@ -65,6 +174,7 @@ final class ExtensionHost: NSObject {
             bundleURL: nil
         )
         extensions.insert(rec, at: 0)
+        onExtensionsChanged?()
         return audit
     }
 
@@ -113,17 +223,15 @@ final class ExtensionHost: NSObject {
                     return
                 }
                 do {
-                    let ext = try await WKWebExtension(resourceBaseURL: folder)
-                    let ctx = WKWebExtensionContext(for: ext)
-                    ctx.isInspectable = false
-                    let ctrl = self?.sharedController as? WKWebExtensionController
-                    try ctrl?.load(ctx)
+                    let version = try await self?.loadContext(from: folder) ?? "local"
                     let rec = ExtensionRecord(
-                        id: UUID(), name: audit.name, version: ext.version ?? "local",
+                        id: UUID(), name: audit.name, version: version,
                         manifestVersion: audit.manifest_version, curatedVerified: audit.curated_verified,
                         compatible: audit.compatible, warnings: audit.warnings, isEnabled: true, bundleURL: folder
                     )
-                    self?.extensions.insert(rec, at: 0)
+                    self?.upsertRecord(rec)
+                    self?.persistLoadedExtensions()
+                    self?.onExtensionsChanged?()
                     completion("Loaded \(audit.name) via Apple WKWebExtension (MV\(audit.manifest_version)).")
                 } catch {
                     completion("WKWebExtension load error: \(error.localizedDescription)")
@@ -138,9 +246,150 @@ final class ExtensionHost: NSObject {
         }
     }
 
+    func setExtensionEnabled(_ enabled: Bool, path: String, completion: @escaping @MainActor (String, Bool) -> Void) {
+        let canonical = Self.canonicalPath(for: URL(fileURLWithPath: path, isDirectory: true))
+        guard let idx = extensions.firstIndex(where: {
+            guard let url = $0.bundleURL else { return false }
+            return Self.canonicalPath(for: url) == canonical
+        }) else {
+            completion("Extension not found.", false)
+            return
+        }
+        let rec = extensions[idx]
+        guard let folder = rec.bundleURL else {
+            completion("Extension folder is unavailable.", false)
+            return
+        }
+        if enabled {
+            guard rec.compatible else {
+                completion("Cannot enable \(rec.name): incompatible manifest.", false)
+                return
+            }
+            if MDMPolicy.current().disableAgentMode {
+                completion("Blocked enabling \(rec.name): managed MDM profile restricts unpacked extensions.", false)
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let version = try await self.loadContext(from: folder)
+                    if let curIdx = self.extensions.firstIndex(where: { $0.id == rec.id }) {
+                        self.extensions[curIdx].isEnabled = true
+                        if !version.isEmpty && version != "local" {
+                            let old = self.extensions[curIdx]
+                            self.extensions[curIdx] = ExtensionRecord(
+                                id: old.id, name: old.name, version: version,
+                                manifestVersion: old.manifestVersion, curatedVerified: old.curatedVerified,
+                                compatible: old.compatible, warnings: old.warnings, isEnabled: true, bundleURL: old.bundleURL
+                            )
+                        }
+                    }
+                    self.persistLoadedExtensions()
+                    self.onExtensionsChanged?()
+                    completion("Enabled \(rec.name).", true)
+                } catch {
+                    completion("Could not enable \(rec.name): \(error.localizedDescription)", false)
+                }
+            }
+        } else {
+            unloadContext(forPath: canonical)
+            extensions[idx].isEnabled = false
+            persistLoadedExtensions()
+            onExtensionsChanged?()
+            completion("Disabled \(rec.name).", true)
+        }
+    }
+
+    func removeExtension(path: String) -> (message: String, ok: Bool) {
+        let canonical = Self.canonicalPath(for: URL(fileURLWithPath: path, isDirectory: true))
+        guard let idx = extensions.firstIndex(where: {
+            guard let url = $0.bundleURL else { return false }
+            return Self.canonicalPath(for: url) == canonical
+        }) else {
+            return ("Extension not found.", false)
+        }
+        let name = extensions[idx].name
+        unloadContext(forPath: canonical)
+        extensions.remove(at: idx)
+        persistLoadedExtensions()
+        onExtensionsChanged?()
+        return ("Removed \(name).", true)
+    }
+
     nonisolated static func statusLabel(compatible: Bool, isEnabled: Bool, hasBundle: Bool) -> String {
         guard compatible else { return "Unsupported" }
-        return (isEnabled && hasBundle) ? "Loaded" : "Compatible"
+        guard hasBundle else { return "Compatible" }
+        return isEnabled ? "Loaded" : "Disabled"
+    }
+
+    private func upsertRecord(_ record: ExtensionRecord) {
+        if let folder = record.bundleURL {
+            let key = Self.canonicalPath(for: folder)
+            extensions.removeAll { existing in
+                guard let url = existing.bundleURL else { return false }
+                return Self.canonicalPath(for: url) == key
+            }
+        }
+        extensions.insert(record, at: 0)
+    }
+
+    private func resolveFolderURL(for entry: PersistedExtensionEntry) -> URL {
+        if let bookmark = entry.bookmarkData {
+            var stale = false
+            if let resolved = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ) {
+                return resolved
+            }
+        }
+        return URL(fileURLWithPath: entry.path, isDirectory: true)
+    }
+
+    private func persistLoadedExtensions() {
+        guard let persistenceURL else { return }
+        let entries: [PersistedExtensionEntry] = extensions.compactMap { rec in
+            guard let url = rec.bundleURL else { return nil }
+            let bookmark = try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            return PersistedExtensionEntry(
+                name: rec.name,
+                version: rec.version,
+                manifestVersion: rec.manifestVersion,
+                path: Self.canonicalPath(for: url),
+                isEnabled: rec.isEnabled,
+                bookmarkData: bookmark
+            )
+        }
+        try? Self.savePersistedEntries(entries, to: persistenceURL)
+    }
+
+    @available(macOS 15.4, *)
+    private func loadContext(from folder: URL) async throws -> String {
+        let key = Self.canonicalPath(for: folder)
+        unloadContext(forPath: key)
+        let ext = try await WKWebExtension(resourceBaseURL: folder)
+        let ctx = WKWebExtensionContext(for: ext)
+        ctx.isInspectable = false
+        guard let ctrl = sharedController as? WKWebExtensionController else {
+            throw NSError(domain: "KestrelExtensionHost", code: 1, userInfo: [NSLocalizedDescriptionKey: "WKWebExtensionController unavailable"])
+        }
+        try ctrl.load(ctx)
+        loadedContexts[key] = ctx
+        return ext.version ?? "local"
+    }
+
+    private func unloadContext(forPath canonicalPath: String) {
+        guard #available(macOS 15.4, *) else { return }
+        if let ctx = loadedContexts.removeValue(forKey: canonicalPath) as? WKWebExtensionContext,
+           let ctrl = _controller as? WKWebExtensionController {
+            try? ctrl.unload(ctx)
+        }
     }
 
     private func confirmExtensionGrant(

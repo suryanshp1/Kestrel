@@ -290,6 +290,12 @@
     renderPasswords();
   };
 
+  window.__kestrelUpdateExtensions = (incoming) => {
+    if (!Array.isArray(incoming)) return;
+    state.extensions = incoming;
+    renderExtensions();
+  };
+
   window.__kestrelUpdateDownloads = (incomingDownloads) => {
     if (!incomingDownloads || typeof incomingDownloads !== 'object') return;
     state.downloads = { ...state.downloads, ...incomingDownloads };
@@ -810,13 +816,38 @@
       const detail = el('div', { className: 'k-row-detail', hidden: '' }, [el('div', { textContent: ext.detail })]);
       const toggle = el('button', { type: 'button', className: 'k-row-btn', 'aria-expanded': 'false', 'aria-label': 'Notes for ' + ext.name, textContent: 'Notes' });
       wireRowToggle(toggle, detail);
+      const isOk = ext.status === 'Loaded' || ext.status === 'Compatible' || ext.status === 'Verified';
+      const headChildren = [
+        el('div', { className: 'k-row-title', textContent: ext.name }),
+        el('div', { className: 'k-row-sub', textContent: 'Manifest V' + ext.mv }),
+        el('div', { className: 'k-state ' + (isOk ? 'k-state-ok' : (ext.status === 'Disabled' ? 'k-state-muted' : 'k-state-block')), textContent: ext.status })
+      ];
+      if (ext.path) {
+        const enableBtn = el('button', {
+          type: 'button',
+          className: 'k-row-btn',
+          textContent: ext.isEnabled ? 'Disable' : 'Enable'
+        });
+        enableBtn.addEventListener('click', () => {
+          if (hasNativeBridge) {
+            postNative('extensionAction', { action: 'toggle', path: ext.path, enabled: !ext.isEnabled });
+          }
+        });
+        const removeBtn = el('button', {
+          type: 'button',
+          className: 'k-row-btn',
+          textContent: 'Remove'
+        });
+        removeBtn.addEventListener('click', () => {
+          if (hasNativeBridge) {
+            postNative('extensionAction', { action: 'remove', path: ext.path });
+          }
+        });
+        headChildren.push(enableBtn, removeBtn);
+      }
+      headChildren.push(toggle);
       list.appendChild(el('div', { className: 'k-row' }, [
-        el('div', { className: 'k-row-head' }, [
-          el('div', { className: 'k-row-title', textContent: ext.name }),
-          el('div', { className: 'k-row-sub', textContent: 'Manifest V' + ext.mv }),
-          el('div', { className: 'k-state ' + (ext.status === 'Loaded' || ext.status === 'Compatible' || ext.status === 'Verified' ? 'k-state-ok' : 'k-state-block'), textContent: ext.status }),
-          toggle
-        ]),
+        el('div', { className: 'k-row-head' }, headChildren),
         detail
       ]));
     }
@@ -954,9 +985,9 @@
       delBtn.textContent = 'Remove';
       delBtn.addEventListener('click', () => {
         if (hasNativeBridge) {
-          postNative('passwordAction', { action: 'delete', origin });
+          postNative('passwordAction', { action: 'delete', origin, username });
         } else {
-          state.passwords = state.passwords.filter((p) => p.origin !== origin);
+          state.passwords = state.passwords.filter((p) => !(p.origin === origin && p.username === username));
           renderPasswords();
           window.__kestrelFeedback('passwords-feedback', 'Preview: removed ' + origin + '.', 'ok');
         }

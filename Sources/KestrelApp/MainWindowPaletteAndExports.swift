@@ -119,15 +119,25 @@ extension MainWindowController {
                 isEnabled: ext.isEnabled,
                 hasBundle: ext.bundleURL != nil
             )
-            let defaultDetail = ext.bundleURL != nil
-                ? "Loaded unpacked extension via Apple WKWebExtension."
-                : "Compatibility reference only (not pre-installed). Load an unpacked MV\(ext.manifestVersion) folder above to install."
-            return [
+            let defaultDetail: String
+            if ext.bundleURL != nil {
+                defaultDetail = ext.isEnabled
+                    ? "Loaded unpacked extension via Apple WKWebExtension (shared across normal windows and persisted across restarts)."
+                    : "Installed unpacked extension (currently disabled). Re-enable to load into WKWebExtension."
+            } else {
+                defaultDetail = "Compatibility reference only (not pre-installed). Load an unpacked MV\(ext.manifestVersion) folder above to install."
+            }
+            var entry: [String: Any] = [
                 "name": ext.name,
                 "mv": ext.manifestVersion,
                 "status": status,
+                "isEnabled": ext.isEnabled,
                 "detail": ext.warnings.isEmpty ? defaultDetail : ext.warnings.joined(separator: " ")
             ]
+            if let bundleURL = ext.bundleURL {
+                entry["path"] = ExtensionHost.canonicalPath(for: bundleURL)
+            }
+            return entry
         }
     }
 
