@@ -26,11 +26,11 @@ fn tool_annotations(name: &str) -> Value {
         | "handoff_status"
         | "wait_for_selector" => (true, false, true, true),
         "navigate" | "tab_new" | "tab_switch" | "scroll_and_wait" | "hover_ref" | "batch_extract"
-        | "camel_plan" | "camel_ai_plan" => (false, false, false, true),
+        | "camel_plan" | "camel_ai_plan" | "record_start" => (false, false, false, true),
         "tab_close" | "agent_kill" => (false, true, true, false),
         "click_ref" | "fill_ref" | "select_option" | "press_key" | "webmcp_invoke"
         | "autofill_login" => (false, true, false, true),
-        "filters_update" => (false, false, true, true),
+        "filters_update" | "record_stop" => (false, false, true, true),
         "handoff_to_human" => (false, false, false, false),
         _ => (false, true, false, true),
     };
@@ -287,11 +287,24 @@ fn build_tool_definitions(slim: bool) -> Value {
         },
         {
             "name": "screenshot",
-            "description": "Opt-in visual snapshot (discouraged vs ax_snapshot to save ~1,380 tokens/step).",
+            "description": "Opt-in visual snapshot (discouraged vs ax_snapshot to save ~1,380 tokens/step). Emits an inline PNG image block when inline_image is true and <= 2 MiB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tab_id": { "type": "string" }
+                    "tab_id": { "type": "string" },
+                    "full_page": { "type": "boolean" },
+                    "clip": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" },
+                            "scale": { "type": "number" }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "inline_image": { "type": "boolean", "default": true }
                 }
             }
         },
@@ -371,6 +384,28 @@ fn build_tool_definitions(slim: bool) -> Value {
                     "handoff_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "record_start",
+            "description": "Start zero-dependency animated GIF evidence recording on the active Kestrel tab (or scoped tab_id). Hard-capped at 120 frames, 0.5-10 FPS, 60s max.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "fps": { "type": "number", "minimum": 0.5, "maximum": 10.0 },
+                    "max_width": { "type": "integer", "minimum": 160, "maximum": 1920 }
+                }
+            }
+        },
+        {
+            "name": "record_stop",
+            "description": "Stop evidence recording, finalize the 0600 animated GIF via Apple ImageIO, and return path, frame count, duration, and byte size.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recording_id": { "type": "string" }
+                }
+            }
         }
     ]);
     if let Some(arr) = all.as_array_mut() {
@@ -447,18 +482,81 @@ pub(crate) fn wrap_untrusted_content(tool: &str, body: &Value) -> Value {
     wrap_untrusted_content_owned(tool, body.clone())
 }
 
-pub(crate) fn format_live_tool_response(name: &str, live: Value) -> Value {
+pub(crate) fn format_live_tool_response(name: &str, mut live: Value) -> Value {
     let is_err = is_live_error_payload(&live);
+    let inline_png_b64 = if name == "screenshot" && !is_err {
+        live.as_object_mut()
+            .and_then(|obj| obj.remove("inline_png_base64"))
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let payload = if is_err {
         live
     } else {
         wrap_untrusted_content_owned(name, live)
     };
-    let mut resp = json!({
-        "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
-    });
+    let text_block = json!({ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() });
+    let mut content = Vec::with_capacity(if inline_png_b64.is_some() { 2 } else { 1 });
+    if let Some(b64) = inline_png_b64 {
+        content.push(json!({ "type": "image", "data": b64, "mimeType": "image/png" }));
+    }
+    content.push(text_block);
+    let mut resp = json!({ "content": content });
     if is_err {
         resp["isError"] = json!(true);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_response_emits_inline_image_block_and_metadata_text() {
+        let live = json!({
+            "ok": true,
+            "path": "/tmp/kestrel-snapshot-test.png",
+            "bytes": 123,
+            "inline_png_base64": "iVBORw0KGgo="
+        });
+        let resp = format_live_tool_response("screenshot", live);
+        let content = resp["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/png");
+        assert_eq!(content[0]["data"], "iVBORw0KGgo=");
+        assert!(!content[1]["text"].as_str().unwrap().contains("iVBORw0KGgo="));
+        let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["ok"], true);
+        assert_eq!(meta["path"], "/tmp/kestrel-snapshot-test.png");
+        assert_eq!(meta["bytes"], 123);
+    }
+
+    #[test]
+    fn screenshot_response_without_inline_base64_emits_only_text() {
+        let live = json!({
+            "ok": true,
+            "path": "/tmp/kestrel-snapshot-test.png",
+            "bytes": 123
+        });
+        let resp = format_live_tool_response("screenshot", live);
+        let content = resp["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "text");
+    }
+
+    #[test]
+    fn screenshot_schema_exposes_full_page_clip_and_inline_image() {
+        let defs = tool_definitions(false);
+        let arr = defs.as_array().unwrap();
+        let shot = arr.iter().find(|t| t["name"] == "screenshot").unwrap();
+        let props = &shot["inputSchema"]["properties"];
+        assert_eq!(props["full_page"]["type"], "boolean");
+        assert_eq!(props["clip"]["type"], "object");
+        assert_eq!(props["inline_image"]["type"], "boolean");
+        assert_eq!(props["inline_image"]["default"], true);
+    }
 }

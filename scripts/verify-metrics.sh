@@ -27,7 +27,9 @@ echo "--- adblock-rust Microbenchmark (SLA < 15 us/lookup) ---"
 
 echo ""
 echo "--- OWASP Agentic Top 10 Red-Team (ASI01-ASI10, SLA = 0%) ---"
-"$CLI" redteam
+REDTEAM_AUDIT="$(mktemp -t kestrel-redteam-audit.XXXXXX)"
+KESTREL_AUDIT_PATH="$REDTEAM_AUDIT" "$CLI" redteam
+rm -f "$REDTEAM_AUDIT" "${REDTEAM_AUDIT}.lock"
 
 echo ""
 echo "--- ASI04 MCP Binary SHA-256 Pin ---"
@@ -44,7 +46,13 @@ rm -f "$SMOKE_AUDIT" "${SMOKE_AUDIT}.lock"
 
 echo ""
 echo "--- Rust Release Unit Tests (kestrel-core + kestrel-cli) ---"
-cargo test --release --workspace --quiet
+TEST_AUDIT="$(mktemp -t kestrel-rust-audit.XXXXXX)"
+KESTREL_AUDIT_PATH="$TEST_AUDIT" cargo test --release --workspace --quiet
+rm -f "$TEST_AUDIT" "${TEST_AUDIT}.lock"
+
+echo ""
+echo "--- Swift Testing Suite (make test-swift) ---"
+make -C "$ROOT" test-swift
 
 echo ""
 echo "--- CLI Startup Latency Probe ---"
@@ -97,6 +105,7 @@ else
   KESTREL_AUDIT_PATH="$PROBE_HOME/Library/Application Support/Kestrel/audit/session_audit.jsonl" \
   "$APP/Contents/MacOS/KestrelApp" >/dev/null 2>&1 &
   RSS_PID=$!
+  disown "$RSS_PID" 2>/dev/null || true
   sleep 3
   if kill -0 "$RSS_PID" 2>/dev/null; then
     RSS_KB="$(ps -o rss= -p "$RSS_PID" | awk '{print $1}')"

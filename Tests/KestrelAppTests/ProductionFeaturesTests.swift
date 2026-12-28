@@ -95,6 +95,42 @@ struct ProductionFeaturesTests {
     }
 
     @MainActor
+    @Test func faviconCachedDataURLValidatesPNGWwwFallbackAndPrivateIsolation() throws {
+        guard let png = Self.makeFixturePNG(width: 32, height: 32) else {
+            Issue.record("Failed to generate fixture PNG")
+            return
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-favicon-dataurl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let seededURL = tempDir.appendingPathComponent(FaviconService.cacheFilename(forHost: "youtube.com"))
+        try png.write(to: seededURL)
+        let badURL = tempDir.appendingPathComponent(FaviconService.cacheFilename(forHost: "evil.example"))
+        try Data("<svg></svg>".utf8).write(to: badURL)
+
+        let normalSvc = FaviconService(isPrivate: false, cacheDirectory: tempDir)
+        let direct = normalSvc.cachedIconDataURL(forHost: "youtube.com")
+        #expect(direct?.hasPrefix("data:image/png;base64,") == true)
+        // www. variant resolves cleanly from local cache without network calls
+        #expect(normalSvc.cachedIconDataURL(forHost: "www.youtube.com") == direct)
+        // Non-PNG bytes on disk are strictly rejected
+        #expect(normalSvc.cachedIconDataURL(forHost: "evil.example") == nil)
+        #expect(normalSvc.cachedIconDataURL(forHost: "missing.example") == nil)
+
+        // Private window must never read disk cache
+        let privateSvc = FaviconService(isPrivate: true, cacheDirectory: tempDir)
+        #expect(privateSvc.cachedIconDataURL(forHost: "youtube.com") == nil)
+
+        // KESTREL_DATA_DIR isolates disk cache directory when absolute; relative values fall back safely
+        let isolated = FaviconService.resolveDiskCacheDirectory(environment: ["KESTREL_DATA_DIR": "/tmp/kestrel-isolated-qa"])
+        #expect(isolated.path == "/tmp/kestrel-isolated-qa/favicons")
+        let rel = FaviconService.resolveDiskCacheDirectory(environment: ["KESTREL_DATA_DIR": "relative/path"])
+        #expect(!rel.path.hasSuffix("relative/path/favicons"))
+    }
+
+    @MainActor
     @Test func bookmarksCRUDDedupAndNetscapeExport() throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-bm-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -1707,5 +1743,60 @@ struct ProductionFeaturesTests {
         #expect(dict["password"] == nil)
         #expect(KeychainAutofill.normalizeOrigin("http://example.com") == "")
         #expect(KeychainAutofill.normalizeOrigin("https://example.com:8443/login") == "https://example.com:8443")
+    }
+
+    @Test func socialMediaCompatPoliciesAndContactSchemes() {
+        #expect(SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://web.whatsapp.com/"))
+        #expect(SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://discord.com/channels/@me"))
+        #expect(SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://acme.slack.com/client/T1"))
+        #expect(SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://web.telegram.org/k/"))
+        #expect(SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://www.twitch.tv/directory"))
+        #expect(SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://music.youtube.com/"))
+        #expect(!SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "https://news.example.com/article"))
+        #expect(!SocialMediaCompat.shouldAvoidTimerThrottle(urlString: "kestrel://start"))
+
+        #expect(SocialMediaCompat.isAllowedExternalContactScheme("mailto"))
+        #expect(SocialMediaCompat.isAllowedExternalContactScheme("TEL"))
+        #expect(SocialMediaCompat.isAllowedExternalContactScheme("sms"))
+        #expect(!SocialMediaCompat.isAllowedExternalContactScheme("javascript"))
+        #expect(!SocialMediaCompat.isAllowedExternalContactScheme("file"))
+        #expect(!SocialMediaCompat.isAllowedExternalContactScheme("https"))
+
+        #expect(SocialMediaCompat.shouldOpenExternalContactLink(scheme: "mailto", isUserLinkActivation: true, isAgentOwned: false, isLockdown: false))
+        #expect(!SocialMediaCompat.shouldOpenExternalContactLink(scheme: "mailto", isUserLinkActivation: true, isAgentOwned: true, isLockdown: false))
+        #expect(!SocialMediaCompat.shouldOpenExternalContactLink(scheme: "tel", isUserLinkActivation: true, isAgentOwned: false, isLockdown: true))
+        #expect(!SocialMediaCompat.shouldOpenExternalContactLink(scheme: "sms", isUserLinkActivation: false, isAgentOwned: false, isLockdown: false))
+    }
+
+    @Test func fixedWindowRateLimiterCapsAndResets() {
+        var limiter = FixedWindowRateLimiter(windowSeconds: 1.0, maxPerWindow: 5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        #expect(limiter.allow(cost: 3, now: t0) == 3)
+        #expect(limiter.allow(cost: 4, now: t0.addingTimeInterval(0.2)) == 2)
+        #expect(limiter.allow(cost: 1, now: t0.addingTimeInterval(0.5)) == 0)
+        #expect(limiter.allow(cost: 4, now: t0.addingTimeInterval(1.1)) == 4)
+    }
+
+    @Test func socialSPAScriptsBatchNetworkLimitConsoleAndHandleShadowFS() {
+        let netJS = KestrelWebScripts.networkCaptureJS
+        #expect(netJS.contains("networkEventBatch"))
+        #expect(netJS.contains("videoplayback"))
+        #expect(netJS.contains("mp4"))
+        #expect(netJS.contains("MAX_QUEUE"))
+        #expect(netJS.contains("MAX_BATCH"))
+        #expect(netJS.contains("pagehide"))
+
+        let conJS = KestrelWebScripts.consoleCaptureJS
+        #expect(conJS.contains("MAX_PER_WINDOW"))
+        #expect(conJS.contains("[Circular]"))
+        #expect(conJS.contains("[Node "))
+
+        let fsJS = KestrelWebScripts.elementFullscreenBridgeJS
+        #expect(fsJS.contains("getRootNode().host"))
+        #expect(fsJS.contains("popstate"))
+        #expect(fsJS.contains("hashchange"))
+        #expect(fsJS.contains("pushState"))
+        #expect(fsJS.contains("replaceState"))
+        #expect(fsJS.contains("!fsElement.isConnected"))
     }
 }

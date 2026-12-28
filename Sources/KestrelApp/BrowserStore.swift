@@ -27,6 +27,7 @@ final class BrowserStore {
     var networkLog: [NetworkLogEntry] { networkRing.newestFirst() }
     var networkSeq: UInt64 { networkRing.latestSeq }
     var consoleLog: [ConsoleLogEntry] { consoleRing.newestFirst() }
+    var consoleSeq: UInt64 { consoleRing.latestSeq }
     var shieldBlockLog: [ShieldBlockEntry] { shieldBlockRing.newestFirst() }
     var workerRuns: [WorkerRunRecord] { workerRunRing.newestFirst() }
 
@@ -88,7 +89,10 @@ final class BrowserStore {
     private var dataStoreCache: [UUID: WKWebsiteDataStore] = [:]
     private var ephemeralStoreCache: [UUID: WKWebsiteDataStore] = [:]
     private var ephemeralProxyConfiguredIDs: Set<UUID> = []
+    private var cdpContextStores: [String: WKWebsiteDataStore] = [:]
+    let forceEphemeralStores: Bool
     private(set) var compiledRuleLists: [WKContentRuleList] = []
+    private(set) var compiledRuleListsVersion: Int = 0
     private var proxyPort: UInt16?
     private var proxyToken: String?
     var isProxyActive: Bool { proxyPort != nil }
@@ -131,9 +135,12 @@ final class BrowserStore {
     init(
         isPrivate: Bool = false,
         sharedRuleLists: [WKContentRuleList] = [],
-        sharedShieldStats: ShieldStatsDTO? = nil
+        sharedShieldStats: ShieldStatsDTO? = nil,
+        compileRuleListsOnInit: Bool = true,
+        forceEphemeralStores: Bool = false
     ) {
         self.isPrivate = isPrivate
+        self.forceEphemeralStores = forceEphemeralStores || (ProcessInfo.processInfo.environment["KESTREL_EPHEMERAL_STORES"] == "1")
         let mdmPolicy = MDMPolicy.current()
         self.mdm = mdmPolicy
         self.hibernationMinutes = mdmPolicy.hibernationMinutes
@@ -162,13 +169,16 @@ final class BrowserStore {
             self.downloadManager.store = self
             self.dataMaintenance.store = self
             self.compiledRuleLists = sharedRuleLists
+            if !sharedRuleLists.isEmpty {
+                self.compiledRuleListsVersion = 1
+            }
             if let sharedShieldStats {
                 self.latestShieldStats = sharedShieldStats
             }
             let home = makeTab(spaceID: privateID, title: "Private Tab", url: "kestrel://start", pinned: false)
             self.tabs = [home]
             self.activeTabID = home.id
-            if sharedRuleLists.isEmpty {
+            if compileRuleListsOnInit && sharedRuleLists.isEmpty {
                 compileContentRuleLists()
             }
             refreshShieldStats(force: true)
@@ -319,6 +329,10 @@ final class BrowserStore {
         }
         ephemeralStoreCache.removeAll()
         ephemeralProxyConfiguredIDs.removeAll()
+        for store in cdpContextStores.values {
+            store.removeData(ofTypes: types, modifiedSince: .distantPast) {}
+        }
+        cdpContextStores.removeAll()
     }
 
     func refreshShieldStats(force: Bool = false) {
@@ -960,8 +974,8 @@ final class BrowserStore {
         onChange?()
     }
 
-    func recordNetworkEvent(url: String, method: String, status: String, source: String, detail: String) {
-        let entry = NetworkLogEntry(id: UUID(), timestamp: Date(), url: url, method: method, status: status, source: source, detail: detail)
+    func recordNetworkEvent(url: String, method: String, status: String, source: String, detail: String, tabID: UUID? = nil) {
+        let entry = NetworkLogEntry(id: UUID(), timestamp: Date(), url: url, method: method, status: status, source: source, detail: detail, tabID: tabID)
         networkRing.append(entry)
         markDirty(.logs)
     }
@@ -973,6 +987,10 @@ final class BrowserStore {
     func recordConsoleEvent(level: String, message: String, source: String, tabID: UUID? = nil) {
         consoleRing.append(ConsoleLogEntry(id: UUID(), timestamp: Date(), level: level, message: message, source: source, tabID: tabID))
         markDirty(.logs)
+    }
+
+    func consoleDelta(sinceSeq: UInt64) -> [ConsoleLogEntry] {
+        consoleRing.delta(sinceSeq: sinceSeq)
     }
 
     func clearConsoleLogs(for tabID: UUID? = nil) {
@@ -1051,7 +1069,7 @@ final class BrowserStore {
     }
 
     func dataStore(for space: SpaceModel) -> WKWebsiteDataStore {
-        guard let sid = space.dataStoreID, !space.isEphemeral, !isPrivate else {
+        guard let sid = space.dataStoreID, !space.isEphemeral, !isPrivate, !forceEphemeralStores else {
             // Isolate each ephemeral/private space into its own nonPersistent WKWebsiteDataStore.
             let ephStore: WKWebsiteDataStore
             if let cached = ephemeralStoreCache[space.id] {
@@ -1077,6 +1095,37 @@ final class BrowserStore {
         }
         dataStoreCache[sid] = created
         return created
+    }
+
+    func createCDPContext(id: String) -> WKWebsiteDataStore {
+        if let existing = cdpContextStores[id] { return existing }
+        let ds = WKWebsiteDataStore.nonPersistent()
+        if let cfg = makeLoopbackProxyConfig(), !isPrivate || mdm.forceDLP {
+            ds.proxyConfigurations = [cfg]
+        }
+        cdpContextStores[id] = ds
+        return ds
+    }
+
+    func hasCDPContext(id: String) -> Bool {
+        cdpContextStores[id] != nil
+    }
+
+    func disposeCDPContext(id: String) {
+        purgeRecentlyClosed(browserContextID: id)
+        guard let ds = cdpContextStores.removeValue(forKey: id) else { return }
+        ds.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+    }
+
+    func purgeRecentlyClosed(browserContextID id: String) {
+        recentlyClosed.removeAll { $0.browserContextID == id }
+    }
+
+    func dataStore(forContextID id: String?) -> WKWebsiteDataStore {
+        if let id, !id.isEmpty, id != "kestrel-default-context" {
+            return createCDPContext(id: id)
+        }
+        return dataStore(for: activeSpace)
     }
 
     func compileContentRuleLists(completion: (@MainActor () -> Void)? = nil) {
@@ -1125,6 +1174,7 @@ final class BrowserStore {
             KestrelCoreBridge.releaseContentRuleSlots()
             let ordered = (0..<slotCount).compactMap { compiledByIndex[$0] }
             self?.compiledRuleLists = ordered
+            self?.compiledRuleListsVersion += 1
             self?.refreshShieldStats(force: true)
             let detail = cacheHits == slotCount
                 ? "Loaded \(ordered.count) / 5 cached WebKit rule slots (\(hash))"
@@ -1143,9 +1193,9 @@ final class BrowserStore {
     }
 
     @discardableResult
-    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false, activate: Bool = true, notify: Bool = true) -> BrowserTabModel {
+    func openTab(urlString: String = "kestrel://start", title: String? = nil, spaceID: UUID? = nil, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false, activate: Bool = true, notify: Bool = true, browserContextID: String? = nil) -> BrowserTabModel {
         let sid = spaceID ?? activeSpaceID
-        let tab = makeTab(spaceID: sid, title: title ?? displayTitle(for: urlString), url: urlString, pinned: pinned, parentID: parentID, agentOwned: agentOwned)
+        let tab = makeTab(spaceID: sid, title: title ?? displayTitle(for: urlString), url: urlString, pinned: pinned, parentID: parentID, agentOwned: agentOwned, browserContextID: browserContextID)
         tabs.append(tab)
         if sid == activeSpaceID && activate {
             activeTabID = tab.id
@@ -1162,8 +1212,10 @@ final class BrowserStore {
             resolveHandoff(id: h.id, cancelled: true)
         }
         onCloseTab?(id)
-        recentlyClosed.insert(removed, at: 0)
-        if recentlyClosed.count > 20 { recentlyClosed.removeLast() }
+        if removed.browserContextID == nil {
+            recentlyClosed.insert(removed, at: 0)
+            if recentlyClosed.count > 20 { recentlyClosed.removeLast() }
+        }
         splitTabIDs.removeAll { $0 == id }
         if splitLayout == .quad && splitTabIDs.count < 4 {
             splitLayout = splitTabIDs.count >= 2 ? .dual : .single
@@ -1452,11 +1504,12 @@ final class BrowserStore {
         hibernationTimer = timer
     }
 
-    private func makeTab(spaceID: UUID, title: String, url: String, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false) -> BrowserTabModel {
+    private func makeTab(spaceID: UUID, title: String, url: String, pinned: Bool = false, parentID: UUID? = nil, agentOwned: Bool = false, browserContextID: String? = nil) -> BrowserTabModel {
         BrowserTabModel(
             id: UUID(), spaceID: spaceID, title: title, urlString: url,
             isPinned: pinned, isHibernated: false, isLockdown: false, isAgentOwned: agentOwned,
-            parentTabID: parentID, lastActiveAt: Date(), blockedCount: 0, webMCPTools: []
+            parentTabID: parentID, lastActiveAt: Date(), blockedCount: 0, webMCPTools: [],
+            browserContextID: browserContextID
         )
     }
 

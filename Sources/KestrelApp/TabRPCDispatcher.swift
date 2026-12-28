@@ -49,7 +49,7 @@ extension TabWebViewHost {
 
         // Gate privileged native RPC handlers strictly to kestrel:// main frames (blocks website/iframe escalation).
         let webPageAllowedTypes: Set<String> = [
-            "consoleLog", "networkEvent", "devtoolsPickCoords", "devtoolsPickerCancelled",
+            "consoleLog", "networkEvent", "networkEventBatch", "devtoolsPickCoords", "devtoolsPickerCancelled",
             "zapRule", "enterElementFullscreen", "exitElementFullscreen", "mediaState"
         ]
         if !webPageAllowedTypes.contains(type) && !Self.isTrustedInternalMessage(message) {
@@ -76,6 +76,23 @@ extension TabWebViewHost {
 
         switch type {
         case "ready": hydrateInternalDashboard()
+        case "requestFavicons":
+            guard let store,
+                  webView.url?.absoluteString.hasPrefix("kestrel://") == true,
+                  let rawHosts = body["hosts"] as? [String] else { return }
+            var seen = Set<String>()
+            var result: [String: String] = [:]
+            for raw in rawHosts.prefix(24) {
+                let h = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !h.isEmpty, h.count <= 253, seen.insert(h).inserted else { continue }
+                if let dataURL = store.faviconService.cachedIconDataURL(forHost: h) {
+                    result[h] = dataURL
+                }
+            }
+            guard !result.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: result),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            webView.evaluateJavaScript("window.__kestrelUpdateFavicons && window.__kestrelUpdateFavicons(\(json));")
         case "navigateCurrent":
             if let url = body["url"] as? String {
                 load(urlString: url)
@@ -524,9 +541,13 @@ extension TabWebViewHost {
                 self?.sendFeedback(id: "manifest-result", message: msg, kind: "ok")
             }
         case "consoleLog":
-            let lvl = body["level"] as? String ?? "warn"
-            let msg = body["message"] as? String ?? ""
-            let src = body["source"] as? String ?? ""
+            guard message.frameInfo.isMainFrame,
+                  consoleRateLimiter.allow() > 0 else { return }
+            let rawLvl = (body["level"] as? String ?? "warn").lowercased()
+            let allowedLevels: Set<String> = ["log", "warn", "error", "info", "debug"]
+            let lvl = allowedLevels.contains(rawLvl) ? rawLvl : "warn"
+            let msg = String((body["message"] as? String ?? "").prefix(240))
+            let src = String((body["source"] as? String ?? "").prefix(128))
             store?.recordConsoleEvent(level: lvl, message: msg, source: src, tabID: tabID)
         case "devtoolsPickCoords":
             if let x = (body["x"] as? NSNumber)?.intValue,
@@ -554,14 +575,34 @@ extension TabWebViewHost {
             scheduleMediaStateCommit(anyPlaying: anyPlaying)
         case "networkEvent":
             guard message.frameInfo.isMainFrame,
+                  networkEventRateLimiter.allow() > 0,
                   let normalized = Self.normalizeNetworkEvent(body) else { return }
             store?.recordNetworkEvent(
                 url: normalized.url,
                 method: normalized.method,
                 status: normalized.status,
                 source: normalized.source,
-                detail: ""
+                detail: "",
+                tabID: tabID
             )
+        case "networkEventBatch":
+            guard message.frameInfo.isMainFrame,
+                  let events = body["events"] as? [[String: Any]],
+                  !events.isEmpty else { return }
+            let capped = Array(events.prefix(40))
+            let budget = networkEventRateLimiter.allow(cost: capped.count)
+            guard budget > 0 else { return }
+            for entry in capped.prefix(budget) {
+                guard let normalized = Self.normalizeNetworkEvent(entry) else { continue }
+                store?.recordNetworkEvent(
+                    url: normalized.url,
+                    method: normalized.method,
+                    status: normalized.status,
+                    source: normalized.source,
+                    detail: "",
+                    tabID: tabID
+                )
+            }
         case "enableShieldHost":
             if let host = body["host"] as? String {
                 store?.enableShieldForHost(host)

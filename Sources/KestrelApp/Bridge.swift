@@ -91,10 +91,14 @@ enum KestrelCoreBridge {
             )
     }
 
-    static func validateURL(_ rawURL: String, profile: String = "human") -> UrlValidationDTO {
+    static func validateURL(
+        _ rawURL: String,
+        profile: String = "human",
+        allowPrivateNetwork: Bool = false
+    ) -> UrlValidationDTO {
         let raw = rawURL.withCString { cUrl in
             profile.withCString { cProf in
-                takeString(kestrel_url_validate(cUrl, cProf))
+                takeString(kestrel_url_validate_ex(cUrl, cProf, allowPrivateNetwork))
             }
         }
         return decode(UrlValidationDTO.self, json: raw)

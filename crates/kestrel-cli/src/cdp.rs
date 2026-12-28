@@ -37,21 +37,31 @@ pub struct CdpServerOptions {
     pub port: u16,
     pub bearer_token: Option<String>,
     pub allowed_origins: Vec<String>,
+    pub allow_private_network: bool,
 }
 
 /// Per-connection CDP state tracking flat `sessionId` mappings, target URLs, and DOM node refs.
 struct CdpConnState {
     bound_port: u16,
     default_target_id: Option<String>,
+    allow_private_network: bool,
     sessions: HashMap<String, String>, // sessionId -> targetId
     target_urls: HashMap<String, String>, // targetId -> last known URL
+    target_contexts: HashMap<String, String>, // targetId -> browserContextId
     auto_attach: bool,
     discover_targets: bool,
     lifecycle_enabled: bool,
+    page_enabled: bool,
+    runtime_enabled: bool,
+    network_enabled: bool,
+    target_console_cursors: HashMap<String, u64>,
+    target_network_cursors: HashMap<String, u64>,
     browser_contexts: Vec<String>,
     next_node_id: u64,
     dom_nodes: std::collections::BTreeMap<u64, String>, // nodeId -> CSS selector expression in page
+    dom_node_selectors: std::collections::BTreeMap<u64, (String, usize)>, // nodeId -> (selector, index)
     next_loader_id: u64,
+    next_request_id: u64,
     next_script_id: u64,
     preload_scripts: Vec<(String, String)>, // (identifier, source)
     next_ctx_id: u64,
@@ -59,19 +69,28 @@ struct CdpConnState {
 }
 
 impl CdpConnState {
-    fn new(bound_port: u16, default_target_id: Option<String>) -> Self {
+    fn new(bound_port: u16, default_target_id: Option<String>, allow_private_network: bool) -> Self {
         Self {
             bound_port,
             default_target_id,
+            allow_private_network,
             sessions: HashMap::new(),
             target_urls: HashMap::new(),
+            target_contexts: HashMap::new(),
             auto_attach: false,
             discover_targets: false,
             lifecycle_enabled: false,
+            page_enabled: false,
+            runtime_enabled: false,
+            network_enabled: false,
+            target_console_cursors: HashMap::new(),
+            target_network_cursors: HashMap::new(),
             browser_contexts: vec![DEFAULT_CONTEXT_ID.to_string()],
             next_node_id: 2,
             dom_nodes: std::collections::BTreeMap::new(),
+            dom_node_selectors: std::collections::BTreeMap::new(),
             next_loader_id: 1,
+            next_request_id: 1,
             next_script_id: 1,
             preload_scripts: Vec::new(),
             next_ctx_id: 2,
@@ -85,17 +104,32 @@ impl CdpConnState {
         id
     }
 
+    fn alloc_request_id(&mut self) -> String {
+        let id = format!("kestrel-req-{}", self.next_request_id);
+        self.next_request_id += 1;
+        id
+    }
+
     fn clear_dom_nodes(&mut self) {
         self.dom_nodes.clear();
+        self.dom_node_selectors.clear();
     }
 
     fn insert_dom_node(&mut self, expr: String) -> u64 {
         if self.dom_nodes.len() >= MAX_DOM_NODES {
-            self.dom_nodes.pop_first();
+            if let Some((evicted, _)) = self.dom_nodes.pop_first() {
+                self.dom_node_selectors.remove(&evicted);
+            }
         }
         let nid = self.next_node_id;
         self.next_node_id += 1;
         self.dom_nodes.insert(nid, expr);
+        nid
+    }
+
+    fn insert_dom_node_with_selector(&mut self, expr: String, selector: String, index: usize) -> u64 {
+        let nid = self.insert_dom_node(expr);
+        self.dom_node_selectors.insert(nid, (selector, index));
         nid
     }
 
@@ -109,6 +143,83 @@ impl CdpConnState {
             }
         }
         self.default_target_id.clone()
+    }
+
+    fn context_for_target(&self, target_id: &str) -> &str {
+        self.target_contexts
+            .get(target_id)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_CONTEXT_ID)
+    }
+
+    fn validate_context_id(&self, raw: Option<&str>) -> Result<Option<String>, (i64, String)> {
+        let Some(raw_str) = raw else {
+            return Ok(None);
+        };
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed != DEFAULT_CONTEXT_ID && !self.browser_contexts.iter().any(|c| c == trimmed) {
+            return Err((-32000, format!("Browser context not found: {trimmed}")));
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
+    fn resolve_target_and_context(
+        &self,
+        session_id: Option<&str>,
+        params: &Value,
+    ) -> Result<(Option<String>, Option<String>), (i64, String)> {
+        let tid = self.resolve_target(session_id, params);
+        let explicit = self.validate_context_id(params.get("browserContextId").and_then(Value::as_str))?;
+        let cid = match explicit {
+            Some(c) => Some(c),
+            None => match tid.as_ref().and_then(|t| self.target_contexts.get(t)) {
+                Some(mapped) => self.validate_context_id(Some(mapped.as_str()))?,
+                None => None,
+            },
+        };
+        Ok((tid, cid))
+    }
+
+    fn dispose_context_state(&mut self, cid: &str) {
+        self.browser_contexts.retain(|c| c != cid);
+        let removed_targets: Vec<String> = self
+            .target_contexts
+            .iter()
+            .filter(|(_, v)| v.as_str() == cid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut cleared_default = false;
+        for tid in removed_targets {
+            self.target_contexts.remove(&tid);
+            let detached: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|(_, v)| v.as_str() == tid)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            self.sessions.retain(|_, v| v != &tid);
+            self.target_urls.remove(&tid);
+            self.target_console_cursors.remove(&tid);
+            self.target_network_cursors.remove(&tid);
+            if self.default_target_id.as_deref() == Some(tid.as_str()) {
+                self.default_target_id = None;
+                cleared_default = true;
+            }
+            for sid in detached {
+                self.emit(
+                    "Target.detachedFromTarget",
+                    json!({ "sessionId": sid, "targetId": tid }),
+                    None,
+                );
+            }
+            self.emit("Target.targetDestroyed", json!({ "targetId": tid }), None);
+        }
+        if cleared_default {
+            self.clear_dom_nodes();
+        }
     }
 
     fn ensure_session_for(&mut self, target_id: &str) -> String {
@@ -299,7 +410,13 @@ fn browser_version_json(bound_port: u16) -> Value {
     })
 }
 
-fn target_info_json(target_id: &str, title: &str, url: &str, attached: bool) -> Value {
+fn target_info_json(
+    target_id: &str,
+    title: &str,
+    url: &str,
+    attached: bool,
+    browser_context_id: &str,
+) -> Value {
     json!({
         "targetId": target_id,
         "type": "page",
@@ -307,7 +424,7 @@ fn target_info_json(target_id: &str, title: &str, url: &str, attached: bool) -> 
         "url": url,
         "attached": attached,
         "canAccessOpener": false,
-        "browserContextId": DEFAULT_CONTEXT_ID
+        "browserContextId": browser_context_id
     })
 }
 
@@ -378,6 +495,7 @@ pub fn run_cdp_serve(opts: CdpServerOptions) -> io::Result<()> {
             "ws_endpoint": format!("ws://127.0.0.1:{}/devtools/browser", bound_port),
             "gui_connected": gui_live,
             "auth_required": auth_required,
+            "allow_private_network": opts.allow_private_network,
             "exposure": if auth_required {
                 "loopback-only + origin-guard + bearer-auth (ASI07 compliant)"
             } else {
@@ -471,7 +589,7 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
             return;
         }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-        let mut state = CdpConnState::new(bound_port, default_target);
+        let mut state = CdpConnState::new(bound_port, default_target, opts.allow_private_network);
         loop {
             match ws::read_server_frame(&mut reader, 8 * 1024 * 1024) {
                 Ok(ws::WsMessage::Text(txt)) => {
@@ -526,20 +644,27 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
         ("PUT", "/json/new") | ("GET", "/json/new") => {
             let qs = query_string(&head.target);
             let target_url = if qs.is_empty() { "about:blank" } else { qs };
+            let mut used_allow_private = false;
             if target_url != "about:blank" {
-                let guard = url_guard::validate_url(target_url, "agent_readonly");
+                let guard = url_guard::validate_url_with_options(target_url, "agent_readonly", opts.allow_private_network);
                 if !guard.allowed {
                     let reason = guard.reason.unwrap_or_else(|| "Blocked by Kestrel URL Guard".into());
                     let _ = camel::audit_append("cdp", "http", "create_target", target_url, "blocked", &reason);
                     write_json(&mut stream, "403 Forbidden", &json!({ "error": reason }));
                     return;
                 }
+                if opts.allow_private_network && !url_guard::validate_url(target_url, "agent_readonly").allowed {
+                    used_allow_private = true;
+                }
             }
-            match call_gui("cdp_create_target", json!({ "url": target_url })) {
+            match call_gui("cdp_create_target", json!({ "url": target_url, "allow_private_network": opts.allow_private_network })) {
                 Ok(res) => {
                     let id = res.get("targetId").and_then(Value::as_str).unwrap_or("");
                     let title = res.get("title").and_then(Value::as_str).unwrap_or("");
                     let url = res.get("url").and_then(Value::as_str).unwrap_or(target_url);
+                    if used_allow_private {
+                        let _ = camel::audit_append("cdp", "http", "create_target", url, "ok", "allow_private=true");
+                    }
                     write_json(&mut stream, "200 OK", &http_target_json(bound_port, id, title, url));
                 }
                 Err(e) => write_json(&mut stream, "503 Service Unavailable", &json!({ "error": e })),
@@ -650,6 +775,144 @@ fn eval_on_gui_opts(
     )
 }
 
+fn hover_mouse_move_js(x: f64, y: f64) -> String {
+    format!(
+        "(() => {{ const el = document.elementFromPoint({x}, {y}); const prev = window.__kestrelHoveredEl || null; if (el !== prev) {{ const PE = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent; const peInit = (bubbles, cancelable, rt) => (typeof PointerEvent === 'function' ? {{bubbles,cancelable,clientX:{x},clientY:{y},relatedTarget:rt,pointerId:1,isPrimary:true,pointerType:'mouse'}} : {{bubbles,cancelable,clientX:{x},clientY:{y},relatedTarget:rt}}); const meInit = (bubbles, cancelable, rt) => ({{bubbles,cancelable,clientX:{x},clientY:{y},relatedTarget:rt}}); if (prev && prev.isConnected) {{ prev.dispatchEvent(new PE('pointerout', peInit(true, true, el))); prev.dispatchEvent(new MouseEvent('mouseout', meInit(true, true, el))); let cur = prev; while (cur && (!el || !el.contains(cur))) {{ cur.dispatchEvent(new PE('pointerleave', peInit(false, false, el))); cur.dispatchEvent(new MouseEvent('mouseleave', meInit(false, false, el))); cur = cur.parentElement; }} }} window.__kestrelHoveredEl = el || null; if (el) {{ const entered = []; let cur = el; while (cur && (!prev || !prev.contains(cur))) {{ entered.push(cur); cur = cur.parentElement; }} el.dispatchEvent(new PE('pointerover', peInit(true, true, prev))); el.dispatchEvent(new MouseEvent('mouseover', meInit(true, true, prev))); for (let i = entered.length - 1; i >= 0; i--) {{ entered[i].dispatchEvent(new PE('pointerenter', peInit(false, false, prev))); entered[i].dispatchEvent(new MouseEvent('mouseenter', meInit(false, false, prev))); }} }} }} if (!el) return false; el.dispatchEvent(new MouseEvent('mousemove', {{bubbles:true,clientX:{x},clientY:{y}}})); return true; }})()"
+    )
+}
+
+fn cursor_key_for_target(tid: Option<&str>) -> String {
+    tid.filter(|s| !s.is_empty()).unwrap_or("__default__").to_string()
+}
+
+fn sync_event_cursors(state: &mut CdpConnState, session_id: Option<&str>, sync_console: bool, sync_network: bool) {
+    let tid = state.resolve_target(session_id, &json!({}));
+    let key = cursor_key_for_target(tid.as_deref());
+    let Ok(res) = call_gui("cdp_poll_events", json!({ "cursor_only": true, "target_id": tid })) else {
+        return;
+    };
+    if sync_console {
+        if let Some(seq) = res.get("console_seq").and_then(Value::as_u64) {
+            state.target_console_cursors.insert(key.clone(), seq);
+        }
+    }
+    if sync_network {
+        if let Some(seq) = res.get("network_seq").and_then(Value::as_u64) {
+            state.target_network_cursors.insert(key, seq);
+        }
+    }
+}
+
+fn poll_gui_events(state: &mut CdpConnState, session_id: Option<&str>) {
+    if !state.runtime_enabled && !state.network_enabled && !state.page_enabled {
+        return;
+    }
+    let tid = state.resolve_target(session_id, &json!({}));
+    let key = cursor_key_for_target(tid.as_deref());
+    let console_since = state.target_console_cursors.get(&key).copied().unwrap_or(0);
+    let network_since = state.target_network_cursors.get(&key).copied().unwrap_or(0);
+    let Ok(res) = call_gui(
+        "cdp_poll_events",
+        json!({
+            "console_since": console_since,
+            "network_since": network_since,
+            "target_id": tid,
+            "include_dialogs": state.page_enabled
+        }),
+    ) else {
+        return;
+    };
+    if let Some(seq) = res.get("console_seq").and_then(Value::as_u64) {
+        state.target_console_cursors.insert(key.clone(), seq);
+    }
+    if let Some(seq) = res.get("network_seq").and_then(Value::as_u64) {
+        state.target_network_cursors.insert(key, seq);
+    }
+    if state.runtime_enabled {
+        if let Some(items) = res.get("console").and_then(Value::as_array) {
+            for item in items {
+                let raw_level = item.get("level").and_then(Value::as_str).unwrap_or("log");
+                let cdp_type = match raw_level {
+                    "warn" => "warning",
+                    "info" => "info",
+                    "error" => "error",
+                    "debug" => "debug",
+                    _ => "log",
+                };
+                let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+                let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+                let ts_ms = item.get("timestamp").and_then(Value::as_f64).unwrap_or_else(now_secs) * 1000.0;
+                state.emit(
+                    "Runtime.consoleAPICalled",
+                    json!({
+                        "type": cdp_type,
+                        "args": [{ "type": "string", "value": message }],
+                        "executionContextId": 1,
+                        "timestamp": ts_ms,
+                        "stackTrace": {
+                            "callFrames": [{
+                                "functionName": "",
+                                "scriptId": "0",
+                                "url": source,
+                                "lineNumber": 0,
+                                "columnNumber": 0
+                            }]
+                        }
+                    }),
+                    session_id,
+                );
+            }
+        }
+    }
+    if state.network_enabled {
+        if let Some(items) = res.get("network").and_then(Value::as_array) {
+            for item in items {
+                let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+                let status_str = item.get("status").and_then(Value::as_str).unwrap_or("");
+                let status_code = status_str.parse::<u16>().unwrap_or(0);
+                let ts_secs = item.get("timestamp").and_then(Value::as_f64).unwrap_or_else(now_secs);
+                let req_id = state.alloc_request_id();
+                state.emit(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": req_id,
+                        "loaderId": "kestrel",
+                        "timestamp": ts_secs,
+                        "type": "XHR",
+                        "response": {
+                            "url": url,
+                            "status": status_code,
+                            "statusText": status_str,
+                            "headers": {},
+                            "mimeType": "",
+                            "connectionReused": false,
+                            "connectionId": 0,
+                            "encodedDataLength": 0,
+                            "securityState": if url.starts_with("https://") { "secure" } else { "neutral" }
+                        }
+                    }),
+                    session_id,
+                );
+            }
+        }
+    }
+    if let Some(dialogs) = res.get("dialogs").and_then(Value::as_array) {
+        for d in dialogs {
+            state.emit(
+                "Page.javascriptDialogOpening",
+                json!({
+                    "url": d.get("url").and_then(Value::as_str).unwrap_or(""),
+                    "message": d.get("message").and_then(Value::as_str).unwrap_or(""),
+                    "type": d.get("type").and_then(Value::as_str).unwrap_or("alert"),
+                    "hasBrowserHandler": true,
+                    "defaultPrompt": d.get("defaultPrompt").and_then(Value::as_str).unwrap_or("")
+                }),
+                session_id,
+            );
+        }
+    }
+}
+
 fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
     let Ok(Value::Object(mut msg)) = serde_json::from_str::<Value>(raw) else {
         return cdp_err(Value::Null, None, -32700, "Parse error");
@@ -706,19 +969,35 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         "Target.getBrowserContexts" => Ok(json!({ "browserContextIds": state.browser_contexts })),
         "Target.createBrowserContext" => {
             let cid = format!("kestrel-ctx-{}", Uuid::new_v4().simple());
-            state.browser_contexts.push(cid.clone());
-            Ok(json!({ "browserContextId": cid }))
+            match call_gui("cdp_create_context", json!({ "context_id": cid })) {
+                Ok(_) => {
+                    state.browser_contexts.push(cid.clone());
+                    Ok(json!({ "browserContextId": cid }))
+                }
+                Err(e) => Err((-32000, e)),
+            }
         }
         "Target.disposeBrowserContext" => {
-            if let Some(cid) = params.get("browserContextId").and_then(Value::as_str) {
-                state.browser_contexts.retain(|c| c != cid);
+            if let Some(raw_cid) = params.get("browserContextId").and_then(Value::as_str) {
+                let cid = raw_cid.trim();
+                if cid != DEFAULT_CONTEXT_ID && !cid.is_empty() {
+                    if !state.browser_contexts.iter().any(|c| c == cid) {
+                        return cdp_err(id, session_id, -32000, &format!("Browser context not found: {cid}"));
+                    }
+                    if let Err(e) = call_gui("cdp_dispose_context", json!({ "context_id": cid })) {
+                        return cdp_err(id, session_id, -32000, &e);
+                    }
+                    state.dispose_context_state(cid);
+                }
             }
             Ok(json!({}))
         }
         "Target.getTargets" => {
             let targets: Vec<Value> = live_targets()
                 .into_iter()
-                .map(|(tid, title, url, attached)| target_info_json(&tid, &title, &url, attached))
+                .map(|(tid, title, url, attached)| {
+                    target_info_json(&tid, &title, &url, attached, state.context_for_target(&tid))
+                })
                 .collect();
             Ok(json!({ "targetInfos": targets }))
         }
@@ -728,10 +1007,10 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                 .into_iter()
                 .find(|(tid, _, _, _)| wanted.as_deref() == Some(tid.as_str()));
             if let Some((tid, title, url, attached)) = found {
-                Ok(json!({ "targetInfo": target_info_json(&tid, &title, &url, attached) }))
+                Ok(json!({ "targetInfo": target_info_json(&tid, &title, &url, attached, state.context_for_target(&tid)) }))
             } else {
                 let fallback_id = wanted.unwrap_or_else(|| "browser".to_string());
-                Ok(json!({ "targetInfo": target_info_json(&fallback_id, "Kestrel", "about:blank", false) }))
+                Ok(json!({ "targetInfo": target_info_json(&fallback_id, "Kestrel", "about:blank", false, state.context_for_target(&fallback_id)) }))
             }
         }
         "Target.setDiscoverTargets" => {
@@ -739,9 +1018,10 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             if state.discover_targets {
                 for (tid, title, url, attached) in live_targets() {
                     state.target_urls.insert(tid.clone(), url.clone());
+                    let ctx = state.context_for_target(&tid).to_string();
                     state.emit(
                         "Target.targetCreated",
-                        json!({ "targetInfo": target_info_json(&tid, &title, &url, attached) }),
+                        json!({ "targetInfo": target_info_json(&tid, &title, &url, attached, &ctx) }),
                         None,
                     );
                 }
@@ -767,12 +1047,13 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                     if already_attached {
                         continue;
                     }
+                    let ctx = state.context_for_target(&tid).to_string();
                     let sid = state.ensure_session_for(&tid);
                     state.emit(
                         "Target.attachedToTarget",
                         json!({
                             "sessionId": sid,
-                            "targetInfo": target_info_json(&tid, &title, &url, true),
+                            "targetInfo": target_info_json(&tid, &title, &url, true, &ctx),
                             "waitingForDebugger": false
                         }),
                         None,
@@ -784,23 +1065,49 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         "Target.createTarget" => {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("about:blank");
             let bg = params.get("background").and_then(Value::as_bool).unwrap_or(false);
+            let browser_context_id = match state.validate_context_id(params.get("browserContextId").and_then(Value::as_str)) {
+                Ok(c) => c,
+                Err((code, msg)) => return cdp_err(id, session_id, code, &msg),
+            };
+            let mut used_allow_private = false;
             if url != "about:blank" {
-                let guard = url_guard::validate_url(url, "agent_readonly");
+                let guard = url_guard::validate_url_with_options(url, "agent_readonly", state.allow_private_network);
                 if !guard.allowed {
                     let reason = guard.reason.unwrap_or_else(|| "Blocked by Kestrel URL Guard".into());
                     let _ = camel::audit_append("cdp", "playwright", "create_target", url, "blocked", &reason);
                     return cdp_err(id, session_id, -32000, &reason);
                 }
+                if state.allow_private_network && !url_guard::validate_url(url, "agent_readonly").allowed {
+                    used_allow_private = true;
+                }
             }
-            match call_gui("cdp_create_target", json!({ "url": url, "background": bg })) {
+            let mut payload = json!({
+                "url": url,
+                "background": bg,
+                "allow_private_network": state.allow_private_network
+            });
+            if let Some(ref cid) = browser_context_id {
+                payload["browser_context_id"] = json!(cid);
+            }
+            match call_gui("cdp_create_target", payload) {
                 Ok(res) => {
                     let tid = res.get("targetId").and_then(Value::as_str).unwrap_or("").to_string();
+                    if let Some(ref cid) = browser_context_id {
+                        if !tid.is_empty() && cid != DEFAULT_CONTEXT_ID {
+                            state.target_contexts.insert(tid.clone(), cid.clone());
+                        }
+                    }
                     let live_url = res.get("url").and_then(Value::as_str).unwrap_or(url).to_string();
                     let title = res.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-                    let _ = camel::audit_append("cdp", "playwright", "create_target", &live_url, "ok", "Native WKWebView CDP target");
+                    let detail = if used_allow_private {
+                        "Native WKWebView CDP target allow_private=true"
+                    } else {
+                        "Native WKWebView CDP target"
+                    };
+                    let _ = camel::audit_append("cdp", "playwright", "create_target", &live_url, "ok", detail);
                     state.default_target_id = Some(tid.clone());
                     state.target_urls.insert(tid.clone(), live_url.clone());
-                    let info = target_info_json(&tid, &title, &live_url, state.auto_attach);
+                    let info = target_info_json(&tid, &title, &live_url, state.auto_attach, state.context_for_target(&tid));
                     state.emit("Target.targetCreated", json!({ "targetInfo": info.clone() }), None);
                     if state.auto_attach {
                         let sid = state.ensure_session_for(&tid);
@@ -827,11 +1134,12 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             } else {
                 let sid = state.ensure_session_for(&tid);
                 let url = state.target_urls.get(&tid).cloned().unwrap_or_else(|| "about:blank".into());
+                let ctx = state.context_for_target(&tid).to_string();
                 state.emit(
                     "Target.attachedToTarget",
                     json!({
                         "sessionId": sid,
-                        "targetInfo": target_info_json(&tid, "", &url, true),
+                        "targetInfo": target_info_json(&tid, "", &url, true, &ctx),
                         "waitingForDebugger": false
                     }),
                     None,
@@ -857,6 +1165,9 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                         .collect();
                     state.sessions.retain(|_, v| v != tid);
                     state.target_urls.remove(tid);
+                    state.target_contexts.remove(tid);
+                    state.target_console_cursors.remove(tid);
+                    state.target_network_cursors.remove(tid);
                     state.clear_dom_nodes();
                     for sid in detached {
                         state.emit(
@@ -879,6 +1190,7 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
 
         // --- Page domain ---
         "Page.enable" => {
+            state.page_enabled = true;
             let tid = state.resolve_target(session_id, &params).unwrap_or_default();
             let url = state.target_urls.get(&tid).cloned().unwrap_or_else(|| "about:blank".into());
             if !tid.is_empty() {
@@ -886,7 +1198,10 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             }
             Ok(json!({}))
         }
-        "Page.disable" => Ok(json!({})),
+        "Page.disable" => {
+            state.page_enabled = false;
+            Ok(json!({}))
+        }
         "Page.bringToFront" => {
             let tid = state.resolve_target(session_id, &params).unwrap_or_default();
             if tid.is_empty() {
@@ -903,7 +1218,21 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                 .map(|_| json!({}))
                 .map_err(|e| (-32000, e))
         }
-        "Page.setBypassCSP" | "Page.handleJavaScriptDialog" => {
+        "Page.handleJavaScriptDialog" => {
+            let tid = state.resolve_target(session_id, &params);
+            let accept = params.get("accept").and_then(Value::as_bool).unwrap_or(false);
+            let mut payload = json!({
+                "target_id": tid,
+                "accept": accept
+            });
+            if let Some(pt) = params.get("promptText").and_then(Value::as_str) {
+                payload["prompt_text"] = json!(pt);
+            }
+            call_gui("cdp_handle_dialog", payload)
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+        "Page.setBypassCSP" => {
             Err((-32601, format!("Method not supported on native Kestrel WKWebView CDP: {method}")))
         }
         "Page.setLifecycleEventsEnabled" => {
@@ -988,8 +1317,9 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         }
         "Page.navigate" => {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+            let mut used_allow_private = false;
             if url != "about:blank" {
-                let guard = url_guard::validate_url(url, "agent_readonly");
+                let guard = url_guard::validate_url_with_options(url, "agent_readonly", state.allow_private_network);
                 if !guard.allowed {
                     let reason = guard.reason.unwrap_or_else(|| "Blocked by Kestrel URL Guard".into());
                     let _ = camel::audit_append("cdp", "playwright", "navigate", url, "blocked", &reason);
@@ -1000,9 +1330,19 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                         json!({ "frameId": tid, "loaderId": state.alloc_loader_id(), "errorText": reason }),
                     );
                 }
+                if state.allow_private_network && !url_guard::validate_url(url, "agent_readonly").allowed {
+                    used_allow_private = true;
+                }
             }
             let tid = state.resolve_target(session_id, &params);
-            match call_gui("cdp_navigate", json!({ "target_id": tid, "url": url })) {
+            match call_gui(
+                "cdp_navigate",
+                json!({
+                    "target_id": tid,
+                    "url": url,
+                    "allow_private_network": state.allow_private_network
+                }),
+            ) {
                 Ok(res) => {
                     let frame_id = res
                         .get("frameId")
@@ -1011,6 +1351,9 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                         .or(tid)
                         .unwrap_or_else(|| "main".into());
                     let live_url = res.get("url").and_then(Value::as_str).unwrap_or(url).to_string();
+                    if used_allow_private {
+                        let _ = camel::audit_append("cdp", "playwright", "navigate", &live_url, "ok", "allow_private=true");
+                    }
                     let loader_id = state.alloc_loader_id();
                     state.clear_dom_nodes();
                     state.target_urls.insert(frame_id.clone(), live_url.clone());
@@ -1053,18 +1396,66 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let tid = state.resolve_target(session_id, &params);
             let fmt = params.get("format").and_then(Value::as_str).unwrap_or("png");
             let quality = params.get("quality").and_then(Value::as_u64).unwrap_or(80);
-            call_gui(
-                "cdp_screenshot",
-                json!({ "target_id": tid, "format": fmt, "quality": quality }),
-            )
-            .map(|r| json!({ "data": r.get("data").and_then(Value::as_str).unwrap_or("") }))
-            .map_err(|e| (-32000, e))
+            let mut payload = json!({
+                "target_id": tid,
+                "format": fmt,
+                "quality": quality,
+                "capture_beyond_viewport": params.get("captureBeyondViewport").and_then(Value::as_bool).unwrap_or(false)
+            });
+            if let Some(clip) = params.get("clip").filter(|v| v.is_object()) {
+                payload["clip"] = clip.clone();
+            }
+            call_gui("cdp_screenshot", payload)
+                .map(|r| json!({ "data": r.get("data").and_then(Value::as_str).unwrap_or("") }))
+                .map_err(|e| (-32000, e))
         }
         "Page.printToPDF" => {
             let tid = state.resolve_target(session_id, &params);
             call_gui("cdp_print_pdf", json!({ "target_id": tid }))
                 .map(|r| json!({ "data": r.get("data").and_then(Value::as_str).unwrap_or("") }))
                 .map_err(|e| (-32000, e))
+        }
+        "Page.startScreencast" => {
+            let tid = state.resolve_target(session_id, &params);
+            let mut payload = json!({
+                "target_id": tid,
+                "format": params.get("format").and_then(Value::as_str).unwrap_or("jpeg"),
+                "quality": params.get("quality").and_then(Value::as_u64).unwrap_or(70),
+            });
+            if let Some(mw) = params.get("maxWidth").and_then(Value::as_u64) {
+                payload["max_width"] = json!(mw);
+            }
+            if let Some(mh) = params.get("maxHeight").and_then(Value::as_u64) {
+                payload["max_height"] = json!(mh);
+            }
+            call_gui("cdp_screencast_start", payload)
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+        "Page.stopScreencast" => {
+            let tid = state.resolve_target(session_id, &params);
+            call_gui("cdp_screencast_stop", json!({ "target_id": tid }))
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+        "Page.screencastFrameAck" => {
+            let tid = state.resolve_target(session_id, &params);
+            let ack_id = params.get("sessionId").and_then(Value::as_i64);
+            let mut payload = json!({ "target_id": tid });
+            if let Some(aid) = ack_id {
+                payload["ack_session_id"] = json!(aid);
+            }
+            match call_gui("cdp_screencast_poll", payload) {
+                Ok(res) => {
+                    if let Some(frames) = res.get("frames").and_then(Value::as_array) {
+                        for f in frames {
+                            state.emit("Page.screencastFrame", f.clone(), session_id);
+                        }
+                    }
+                    Ok(json!({}))
+                }
+                Err(e) => Err((-32000, e)),
+            }
         }
         "Page.setDocumentContent" => {
             let tid = state.resolve_target(session_id, &params);
@@ -1084,17 +1475,32 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                 "entries": [{ "id": 1, "url": url, "userTypedURL": url, "title": "", "transitionType": "typed" }]
             }))
         }
-        "Page.getLayoutMetrics" => Ok(json!({
-            "layoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800 },
-            "visualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800, "scale": 1, "zoom": 1 },
-            "contentSize": { "x": 0, "y": 0, "width": 1280, "height": 800 },
-            "cssLayoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800 },
-            "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800, "scale": 1, "zoom": 1 },
-            "cssContentSize": { "x": 0, "y": 0, "width": 1280, "height": 800 }
-        })),
+        "Page.getLayoutMetrics" => {
+            let tid = state.resolve_target(session_id, &params);
+            call_gui("cdp_layout_metrics", json!({ "target_id": tid }))
+                .map(|m| {
+                    let iw = m.get("innerWidth").and_then(Value::as_f64).unwrap_or(1280.0);
+                    let ih = m.get("innerHeight").and_then(Value::as_f64).unwrap_or(800.0);
+                    let sw = m.get("scrollWidth").and_then(Value::as_f64).unwrap_or(iw);
+                    let sh = m.get("scrollHeight").and_then(Value::as_f64).unwrap_or(ih);
+                    let sx = m.get("scrollX").and_then(Value::as_f64).unwrap_or(0.0);
+                    let sy = m.get("scrollY").and_then(Value::as_f64).unwrap_or(0.0);
+                    json!({
+                        "layoutViewport": { "pageX": sx, "pageY": sy, "clientWidth": iw.round() as i64, "clientHeight": ih.round() as i64 },
+                        "visualViewport": { "offsetX": 0, "offsetY": 0, "pageX": sx, "pageY": sy, "clientWidth": iw, "clientHeight": ih, "scale": 1, "zoom": 1 },
+                        "contentSize": { "x": 0, "y": 0, "width": sw, "height": sh },
+                        "cssLayoutViewport": { "pageX": sx, "pageY": sy, "clientWidth": iw.round() as i64, "clientHeight": ih.round() as i64 },
+                        "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": sx, "pageY": sy, "clientWidth": iw, "clientHeight": ih, "scale": 1, "zoom": 1 },
+                        "cssContentSize": { "x": 0, "y": 0, "width": sw, "height": sh }
+                    })
+                })
+                .map_err(|e| (-32000, e))
+        }
 
         // --- Runtime domain ---
         "Runtime.enable" => {
+            state.runtime_enabled = true;
+            sync_event_cursors(state, session_id, true, false);
             let tid = state.resolve_target(session_id, &params).unwrap_or_else(|| "main".into());
             let url = state.target_urls.get(&tid).cloned().unwrap_or_else(|| "about:blank".into());
             state.emit(
@@ -1112,8 +1518,11 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             );
             Ok(json!({}))
         }
-        "Runtime.disable"
-        | "Runtime.runIfWaitingForDebugger"
+        "Runtime.disable" => {
+            state.runtime_enabled = false;
+            Ok(json!({}))
+        }
+        "Runtime.runIfWaitingForDebugger"
         | "Runtime.releaseObject"
         | "Runtime.releaseObjectGroup"
         | "Runtime.discardConsoleEntries"
@@ -1207,7 +1616,11 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let expr = format!("Boolean(document.querySelector({}))", sel_json);
             match eval_on_gui(tid.as_deref(), &expr, false) {
                 Ok(res) if res.get("value").and_then(Value::as_bool) == Some(true) => {
-                    let nid = state.insert_dom_node(format!("document.querySelector({})", sel_json));
+                    let nid = state.insert_dom_node_with_selector(
+                        format!("document.querySelector({})", sel_json),
+                        selector.to_string(),
+                        0,
+                    );
                     Ok(json!({ "nodeId": nid }))
                 }
                 Ok(_) => Ok(json!({ "nodeId": 0 })),
@@ -1224,13 +1637,63 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                     let count = res.get("value").and_then(Value::as_u64).unwrap_or(0).min(200);
                     let mut ids = Vec::with_capacity(count as usize);
                     for i in 0..count {
-                        let nid = state.insert_dom_node(format!("document.querySelectorAll({})[{}]", sel_json, i));
+                        let nid = state.insert_dom_node_with_selector(
+                            format!("document.querySelectorAll({})[{}]", sel_json, i),
+                            selector.to_string(),
+                            i as usize,
+                        );
                         ids.push(nid);
                     }
                     Ok(json!({ "nodeIds": ids }))
                 }
                 Err(e) => Err((-32000, e)),
             }
+        }
+        "DOM.setFileInputFiles" => {
+            let tid = state.resolve_target(session_id, &params);
+            let files: Vec<String> = params
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if files.is_empty() {
+                return cdp_err(id, session_id, -32602, "DOM.setFileInputFiles requires a non-empty files array");
+            }
+            let explicit_selector = params
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let (selector, index) = if let Some(sel) = explicit_selector {
+                (sel, 0usize)
+            } else if let Some(nid) = params.get("nodeId").and_then(Value::as_u64) {
+                match state.dom_node_selectors.get(&nid) {
+                    Some((sel, idx)) => (sel.clone(), *idx),
+                    None => {
+                        return cdp_err(id, session_id, -32000, "Could not find node with given id");
+                    }
+                }
+            } else {
+                ("input[type=\"file\"]".to_string(), 0usize)
+            };
+            call_gui(
+                "cdp_set_file_input",
+                json!({
+                    "target_id": tid,
+                    "files": files,
+                    "selector": selector,
+                    "index": index
+                }),
+            )
+            .map(|_| json!({}))
+            .map_err(|e| (-32000, e))
         }
         "DOM.getOuterHTML" => {
             let tid = state.resolve_target(session_id, &params);
@@ -1246,6 +1709,24 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
                     .map_err(|e| (-32000, e))
             } else {
                 Ok(json!({ "outerHTML": "" }))
+            }
+        }
+        "DOM.getAttributes" => {
+            let tid = state.resolve_target(session_id, &params);
+            let nid = params.get("nodeId").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(ref_expr) = state.dom_nodes.get(&nid).cloned() {
+                let expr = format!(
+                    "(() => {{ const el = {}; if (!el || !el.attributes) return []; const out = []; for (const a of el.attributes) {{ out.push(a.name, a.value); }} return out; }})()",
+                    ref_expr
+                );
+                eval_on_gui(tid.as_deref(), &expr, false)
+                    .map(|r| {
+                        let attrs = r.get("value").and_then(Value::as_array).cloned().unwrap_or_default();
+                        json!({ "attributes": attrs })
+                    })
+                    .map_err(|e| (-32000, e))
+            } else {
+                Err((-32000, "Could not find node with given id".into()))
             }
         }
         "DOM.getBoxModel" => {
@@ -1318,17 +1799,18 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             let x = params.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let y = params.get("y").and_then(Value::as_f64).unwrap_or(0.0);
             let expr = match kind {
-                "mousePressed" => format!(
+                "mousePressed" => Some(format!(
                     "(() => {{ const el = document.elementFromPoint({x}, {y}); if (!el) return false; el.dispatchEvent(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,clientX:{x},clientY:{y}}})); return true; }})()"
-                ),
-                "mouseReleased" => format!(
+                )),
+                "mouseReleased" => Some(format!(
                     "(() => {{ const el = document.elementFromPoint({x}, {y}); if (!el) return false; el.dispatchEvent(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,clientX:{x},clientY:{y}}})); el.dispatchEvent(new MouseEvent('click', {{bubbles:true,cancelable:true,clientX:{x},clientY:{y}}})); if (typeof el.focus === 'function') el.focus(); return true; }})()"
-                ),
-                _ => format!(
-                    "(() => {{ const el = document.elementFromPoint({x}, {y}); if (!el) return false; el.dispatchEvent(new MouseEvent('mousemove', {{bubbles:true,clientX:{x},clientY:{y}}})); return true; }})()"
-                ),
+                )),
+                "mouseMoved" => Some(hover_mouse_move_js(x, y)),
+                _ => None,
             };
-            let _ = eval_on_gui(tid.as_deref(), &expr, false);
+            if let Some(js) = expr {
+                let _ = eval_on_gui(tid.as_deref(), &js, false);
+            }
             Ok(json!({}))
         }
         "Input.dispatchKeyEvent" => {
@@ -1361,24 +1843,112 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         }
 
         // --- Network domain ---
-        "Network.enable"
-        | "Network.disable"
-        | "Network.setExtraHTTPHeaders"
+        "Network.enable" => {
+            state.network_enabled = true;
+            sync_event_cursors(state, session_id, false, true);
+            Ok(json!({}))
+        }
+        "Network.disable" => {
+            state.network_enabled = false;
+            Ok(json!({}))
+        }
+        "Network.setExtraHTTPHeaders"
         | "Network.setUserAgentOverride"
         | "Network.setCacheDisabled"
         | "Network.emulateNetworkConditions" => Ok(json!({})),
-        "Network.getCookies" => call_gui("cdp_cookies_get", json!({}))
-            .map(|r| json!({ "cookies": r.get("cookies").cloned().unwrap_or_else(|| json!([])) }))
-            .map_err(|e| (-32000, e)),
+        "Network.getCookies" => {
+            let (tid, cid) = match state.resolve_target_and_context(session_id, &params) {
+                Ok(v) => v,
+                Err((code, msg)) => return cdp_err(id, session_id, code, &msg),
+            };
+            let payload = build_cookies_get_payload(tid, cid, &params);
+            call_gui("cdp_cookies_get", payload)
+                .map(|r| json!({ "cookies": r.get("cookies").cloned().unwrap_or_else(|| json!([])) }))
+                .map_err(|e| (-32000, e))
+        }
         "Network.setCookies" => {
             let cookies = params.get("cookies").cloned().unwrap_or_else(|| json!([]));
-            call_gui("cdp_cookies_set", json!({ "cookies": cookies }))
+            let (tid, cid) = match state.resolve_target_and_context(session_id, &params) {
+                Ok(v) => v,
+                Err((code, msg)) => return cdp_err(id, session_id, code, &msg),
+            };
+            let mut payload = json!({ "cookies": cookies });
+            if let Some(t) = tid {
+                payload["target_id"] = json!(t);
+            }
+            if let Some(c) = cid {
+                payload["browser_context_id"] = json!(c);
+            }
+            call_gui("cdp_cookies_set", payload)
                 .map(|_| json!({}))
                 .map_err(|e| (-32000, e))
         }
-        "Network.clearBrowserCookies" => call_gui("cdp_cookies_clear", json!({}))
-            .map(|_| json!({}))
-            .map_err(|e| (-32000, e)),
+        "Network.clearBrowserCookies" => {
+            let (tid, cid) = match state.resolve_target_and_context(session_id, &params) {
+                Ok(v) => v,
+                Err((code, msg)) => return cdp_err(id, session_id, code, &msg),
+            };
+            let mut payload = json!({});
+            if let Some(t) = tid {
+                payload["target_id"] = json!(t);
+            }
+            if let Some(c) = cid {
+                payload["browser_context_id"] = json!(c);
+            }
+            call_gui("cdp_cookies_clear", payload)
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+
+        // --- Emulation domain (real offscreen viewport resize + honest unsupported errors) ---
+        "Emulation.setDeviceMetricsOverride" => {
+            let tid = state.resolve_target(session_id, &params);
+            let width = params
+                .get("width")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)));
+            let height = params
+                .get("height")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)));
+            let (Some(w), Some(h)) = (width, height) else {
+                return cdp_err(id, session_id, -32602, "Emulation.setDeviceMetricsOverride requires numeric width and height");
+            };
+            if !(200..=3840).contains(&w) || !(200..=2160).contains(&h) {
+                return cdp_err(
+                    id,
+                    session_id,
+                    -32602,
+                    "Emulation.setDeviceMetricsOverride width must be in 200..=3840 and height in 200..=2160",
+                );
+            }
+            let mut payload = json!({
+                "target_id": tid,
+                "width": w,
+                "height": h
+            });
+            if let Some(dsf) = params.get("deviceScaleFactor").and_then(Value::as_f64) {
+                payload["device_scale_factor"] = json!(dsf);
+            }
+            if let Some(mobile) = params.get("mobile").and_then(Value::as_bool) {
+                payload["mobile"] = json!(mobile);
+            }
+            call_gui("cdp_set_viewport", payload)
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+        "Emulation.clearDeviceMetricsOverride" => {
+            let tid = state.resolve_target(session_id, &params);
+            call_gui("cdp_clear_viewport", json!({ "target_id": tid }))
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+
+        // --- Assertion-critical unimplemented methods must fail honestly with -32601 ---
+        "Fetch.enable"
+        | "Fetch.continueRequest"
+        | "Emulation.setGeolocationOverride"
+        | "Emulation.setTimezoneOverride" => {
+            Err((-32601, format!("Method not implemented in Kestrel Native CDP: {}", method)))
+        }
 
         // --- Safe no-op acks for Playwright / Puppeteer initialization domains ---
         m if m.starts_with("Emulation.")
@@ -1399,10 +1969,39 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         other => Err((-32601, format!("Method not found in Kestrel Native CDP: {}", other))),
     };
 
+    if result.is_ok()
+        && !matches!(
+            method.as_str(),
+            "Runtime.enable"
+                | "Runtime.disable"
+                | "Network.enable"
+                | "Network.disable"
+                | "Page.enable"
+                | "Page.disable"
+                | "cdp_poll_events"
+        )
+    {
+        poll_gui_events(state, session_id);
+    }
+
     match result {
         Ok(val) => cdp_ok(id, session_id, val),
         Err((code, msg)) => cdp_err(id, session_id, code, &msg),
     }
+}
+
+fn build_cookies_get_payload(tid: Option<String>, cid: Option<String>, params: &Value) -> Value {
+    let mut payload = json!({});
+    if let Some(t) = tid {
+        payload["target_id"] = json!(t);
+    }
+    if let Some(c) = cid {
+        payload["browser_context_id"] = json!(c);
+    }
+    if let Some(urls) = params.get("urls").and_then(Value::as_array) {
+        payload["urls"] = Value::Array(urls.clone());
+    }
+    payload
 }
 
 #[cfg(test)]
@@ -1438,7 +2037,7 @@ mod tests {
 
     #[test]
     fn cdp_dispatch_handles_browser_version_and_unknown_method() {
-        let mut st = CdpConnState::new(9222, None);
+        let mut st = CdpConnState::new(9222, None, false);
         let ok = dispatch_cdp_message(r#"{"id":1,"method":"Browser.getVersion"}"#, &mut st);
         let v: Value = serde_json::from_str(&ok).unwrap();
         assert_eq!(v["id"], 1);
@@ -1454,7 +2053,7 @@ mod tests {
 
     #[test]
     fn cdp_navigation_blocks_ssrf_and_cometjacking() {
-        let mut st = CdpConnState::new(9222, Some("tab-1".into()));
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()), false);
         let res = dispatch_cdp_message(
             r#"{"id":7,"method":"Page.navigate","params":{"url":"file:///etc/passwd"}}"#,
             &mut st,
@@ -1471,6 +2070,7 @@ mod tests {
             port,
             bearer_token: None,
             allowed_origins: vec![],
+            allow_private_network: false,
         });
         let server = thread::spawn(move || {
             if let Ok((s, _)) = listener.accept() {
@@ -1494,6 +2094,7 @@ mod tests {
             port,
             bearer_token: None,
             allowed_origins: vec![],
+            allow_private_network: false,
         });
         let server = thread::spawn(move || {
             if let Ok((s, _)) = listener.accept() {
@@ -1514,7 +2115,7 @@ mod tests {
 
     #[test]
     fn dom_node_cache_is_bounded_and_cleared_on_reset() {
-        let mut st = CdpConnState::new(9222, Some("tab-1".into()));
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()), false);
         for i in 0..(MAX_DOM_NODES + 5) {
             st.insert_dom_node(format!("document.querySelector('#el-{}')", i));
         }
@@ -1533,6 +2134,7 @@ mod tests {
             port,
             bearer_token: Some("secret-token".into()),
             allowed_origins: vec!["http://localhost:3000".into()],
+            allow_private_network: false,
         });
 
         let opts_a = Arc::clone(&opts);
@@ -1571,10 +2173,9 @@ mod tests {
 
     #[test]
     fn unsupported_mutating_cdp_methods_return_method_not_found() {
-        let mut state = CdpConnState::new(9222, None);
+        let mut state = CdpConnState::new(9222, None, false);
         for method in [
             "Page.setBypassCSP",
-            "Page.handleJavaScriptDialog",
             "Browser.grantPermissions",
             "Browser.resetPermissions",
             "Browser.close",
@@ -1596,5 +2197,308 @@ mod tests {
         .to_string();
         let dl_parsed: Value = serde_json::from_str(&dispatch_cdp_message(&dl_msg, &mut state)).unwrap();
         assert_eq!(dl_parsed["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn unsupported_assertion_critical_cdp_methods_return_method_not_found() {
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()), false);
+        for method in [
+            "Fetch.enable",
+            "Fetch.continueRequest",
+            "Emulation.setGeolocationOverride",
+            "Emulation.setTimezoneOverride",
+        ] {
+            let out = dispatch_cdp_message(&json!({ "id": 9, "method": method }).to_string(), &mut st);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["error"]["code"], -32601, "expected -32601 for {}", method);
+        }
+
+        let bad_vp = dispatch_cdp_message(
+            &json!({ "id": 10, "method": "Emulation.setDeviceMetricsOverride", "params": { "width": 50, "height": 844 } }).to_string(),
+            &mut st,
+        );
+        let bv: Value = serde_json::from_str(&bad_vp).unwrap();
+        assert_eq!(bv["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn resolve_target_and_context_maps_session_and_explicit_context() {
+        let mut state = CdpConnState::new(9222, Some("tab-default".into()), false);
+        state.browser_contexts.push("kestrel-ctx-a".into());
+        state.browser_contexts.push("kestrel-ctx-override".into());
+        state.sessions.insert("sess-a".into(), "tab-a".into());
+        state.target_contexts.insert("tab-a".into(), "kestrel-ctx-a".into());
+
+        // Via sessionId -> targetId -> target_contexts
+        let (tid, cid) = state.resolve_target_and_context(Some("sess-a"), &json!({})).unwrap();
+        assert_eq!(tid.as_deref(), Some("tab-a"));
+        assert_eq!(cid.as_deref(), Some("kestrel-ctx-a"));
+
+        // Explicit browserContextId (with whitespace) overrides target mapping
+        let (tid2, cid2) = state
+            .resolve_target_and_context(
+                Some("sess-a"),
+                &json!({ "browserContextId": "  kestrel-ctx-override  " }),
+            )
+            .unwrap();
+        assert_eq!(tid2.as_deref(), Some("tab-a"));
+        assert_eq!(cid2.as_deref(), Some("kestrel-ctx-override"));
+
+        // Unknown browserContextId is rejected with -32000
+        let err = state
+            .resolve_target_and_context(
+                Some("sess-a"),
+                &json!({ "browserContextId": "kestrel-ctx-missing" }),
+            )
+            .unwrap_err();
+        assert_eq!(err.0, -32000);
+
+        // Default target without mapped context returns None context
+        let (tid3, cid3) = state.resolve_target_and_context(None, &json!({})).unwrap();
+        assert_eq!(tid3.as_deref(), Some("tab-default"));
+        assert_eq!(cid3, None);
+    }
+
+    #[test]
+    fn dispatch_rejects_unknown_or_disposed_browser_context_id() {
+        let mut state = CdpConnState::new(9222, None, false);
+        for (method, params) in [
+            ("Target.createTarget", json!({ "url": "about:blank", "browserContextId": "  kestrel-ctx-ghost  " })),
+            ("Target.disposeBrowserContext", json!({ "browserContextId": "kestrel-ctx-ghost" })),
+            ("Network.getCookies", json!({ "browserContextId": "kestrel-ctx-ghost" })),
+            ("Network.setCookies", json!({ "browserContextId": "kestrel-ctx-ghost", "cookies": [] })),
+            ("Network.clearBrowserCookies", json!({ "browserContextId": "kestrel-ctx-ghost" })),
+        ] {
+            let msg = json!({ "id": 42, "method": method, "params": params }).to_string();
+            let parsed: Value = serde_json::from_str(&dispatch_cdp_message(&msg, &mut state)).unwrap();
+            assert_eq!(
+                parsed["error"]["code"], -32000,
+                "expected -32000 for unknown context in {method}, got {parsed}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispose_context_state_cleans_targets_sessions_and_emits_events() {
+        let mut state = CdpConnState::new(9222, Some("tab-ctx".into()), false);
+        state.browser_contexts.push("kestrel-ctx-1".into());
+        state.target_contexts.insert("tab-ctx".into(), "kestrel-ctx-1".into());
+        state.target_urls.insert("tab-ctx".into(), "https://example.com".into());
+        state.sessions.insert("sess-ctx".into(), "tab-ctx".into());
+        let _ = state.insert_dom_node_with_selector(
+            "document.querySelector('#a')".into(),
+            "#a".into(),
+            0,
+        );
+        assert!(!state.dom_nodes.is_empty());
+        assert!(!state.dom_node_selectors.is_empty());
+
+        // Keep an unrelated target intact.
+        state.target_urls.insert("tab-keep".into(), "https://keep.example".into());
+        state.sessions.insert("sess-keep".into(), "tab-keep".into());
+
+        state.dispose_context_state("kestrel-ctx-1");
+
+        assert!(!state.browser_contexts.contains(&"kestrel-ctx-1".to_string()));
+        assert!(!state.target_contexts.contains_key("tab-ctx"));
+        assert!(!state.target_urls.contains_key("tab-ctx"));
+        assert!(!state.sessions.contains_key("sess-ctx"));
+        assert_eq!(state.default_target_id, None);
+        assert!(state.dom_nodes.is_empty());
+        assert!(state.dom_node_selectors.is_empty());
+        assert!(state.target_urls.contains_key("tab-keep"));
+        assert!(state.sessions.contains_key("sess-keep"));
+
+        let methods: Vec<&str> = state
+            .out_events
+            .iter()
+            .filter_map(|e| e.get("method").and_then(Value::as_str))
+            .collect();
+        assert!(methods.contains(&"Target.detachedFromTarget"));
+        assert!(methods.contains(&"Target.targetDestroyed"));
+    }
+
+    #[test]
+    fn target_info_json_reports_assigned_browser_context_id() {
+        let info = target_info_json("t1", "Title", "https://example.com", true, "kestrel-ctx-99");
+        assert_eq!(info["browserContextId"], "kestrel-ctx-99");
+        let default_info = target_info_json("t2", "Default", "about:blank", false, DEFAULT_CONTEXT_ID);
+        assert_eq!(default_info["browserContextId"], DEFAULT_CONTEXT_ID);
+    }
+
+    #[test]
+    fn cdp_private_network_opt_in_allows_loopback_keeps_imds_blocked() {
+        let mut default_state = CdpConnState::new(9222, Some("tab-1".into()), false);
+        let r_default = dispatch_cdp_message(
+            r#"{"id":1,"method":"Page.navigate","params":{"url":"http://127.0.0.1:3000/"}}"#,
+            &mut default_state,
+        );
+        assert!(r_default.contains("errorText"));
+
+        let mut opt_in = CdpConnState::new(9222, Some("tab-1".into()), true);
+        let r_loopback = dispatch_cdp_message(
+            r#"{"id":2,"method":"Page.navigate","params":{"url":"http://127.0.0.1:3000/"}}"#,
+            &mut opt_in,
+        );
+        assert!(!r_loopback.contains("errorText"), "expected loopback to pass URL guard, got: {r_loopback}");
+
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://0.0.0.0:8080/",
+            "http://[fe80::1]/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+        ] {
+            let msg = json!({ "id": 3, "method": "Page.navigate", "params": { "url": blocked } }).to_string();
+            let r_imds = dispatch_cdp_message(&msg, &mut opt_in);
+            assert!(r_imds.contains("IMDS"), "expected IMDS block for {blocked}, got: {r_imds}");
+        }
+    }
+
+    #[test]
+    fn cdp_screencast_methods_are_routed_not_method_not_found() {
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()), false);
+        for (method, params) in [
+            ("Page.startScreencast", json!({ "format": "jpeg", "quality": 70, "maxWidth": 640 })),
+            ("Page.screencastFrameAck", json!({ "sessionId": 1 })),
+            ("Page.stopScreencast", json!({})),
+        ] {
+            let raw = dispatch_cdp_message(
+                &json!({ "id": 55, "method": method, "params": params }).to_string(),
+                &mut st,
+            );
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            let err_code = parsed.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64);
+            assert_ne!(
+                err_code,
+                Some(-32601),
+                "expected {method} to be routed, got {parsed}"
+            );
+        }
+    }
+
+    #[test]
+    fn cdp_dialogs_and_file_inputs_are_routed_and_validate_files() {
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()), false);
+
+        // Page.handleJavaScriptDialog is routed (not -32601).
+        let dlg_raw = dispatch_cdp_message(
+            &json!({ "id": 60, "method": "Page.handleJavaScriptDialog", "params": { "accept": true, "promptText": "hi" } }).to_string(),
+            &mut st,
+        );
+        let dlg: Value = serde_json::from_str(&dlg_raw).unwrap();
+        assert_ne!(dlg.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64), Some(-32601));
+
+        // DOM.setFileInputFiles rejects empty files array with -32602.
+        let empty_raw = dispatch_cdp_message(
+            &json!({ "id": 61, "method": "DOM.setFileInputFiles", "params": { "files": [] } }).to_string(),
+            &mut st,
+        );
+        let empty: Value = serde_json::from_str(&empty_raw).unwrap();
+        assert_eq!(empty["error"]["code"], -32602);
+
+        // DOM.setFileInputFiles rejects unknown nodeId with -32000.
+        let bad_node_raw = dispatch_cdp_message(
+            &json!({ "id": 62, "method": "DOM.setFileInputFiles", "params": { "nodeId": 999, "files": ["/tmp/a.txt"] } }).to_string(),
+            &mut st,
+        );
+        let bad_node: Value = serde_json::from_str(&bad_node_raw).unwrap();
+        assert_eq!(bad_node["error"]["code"], -32000);
+
+        // DOM.setFileInputFiles with valid selector is routed (not -32601).
+        let nid = st.insert_dom_node_with_selector(
+            "document.querySelector(\"input[type='file']\")".into(),
+            "input[type='file']".into(),
+            0,
+        );
+        let file_raw = dispatch_cdp_message(
+            &json!({ "id": 63, "method": "DOM.setFileInputFiles", "params": { "nodeId": nid, "files": ["/tmp/a.txt"] } }).to_string(),
+            &mut st,
+        );
+        let file_val: Value = serde_json::from_str(&file_raw).unwrap();
+        assert_ne!(file_val.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64), Some(-32601));
+    }
+
+    #[test]
+    fn hover_mouse_move_js_dispatches_pointer_and_mouse_transitions() {
+        let js = hover_mouse_move_js(42.5, 99.0);
+        assert!(js.contains("window.__kestrelHoveredEl"));
+        assert!(js.contains("pointerout"));
+        assert!(js.contains("mouseout"));
+        assert!(js.contains("pointerleave"));
+        assert!(js.contains("mouseleave"));
+        assert!(js.contains("pointerover"));
+        assert!(js.contains("mouseover"));
+        assert!(js.contains("pointerenter"));
+        assert!(js.contains("mouseenter"));
+        assert!(js.contains("mousemove"));
+        assert!(js.contains("pointerId:1"));
+        assert!(js.contains("isPrimary:true"));
+        assert!(js.contains("parentElement"));
+        assert!(js.contains("contains("));
+        assert!(js.contains("42.5"));
+        assert!(js.contains("99"));
+    }
+
+    #[test]
+    fn cdp_enable_disable_flags_track_event_polling() {
+        let mut st = CdpConnState::new(9222, Some("tab-1".into()), false);
+        assert!(!st.runtime_enabled);
+        assert!(!st.network_enabled);
+        assert!(!st.page_enabled);
+        assert!(st.target_console_cursors.is_empty());
+        assert!(st.target_network_cursors.is_empty());
+        assert_eq!(st.alloc_request_id(), "kestrel-req-1");
+        assert_eq!(st.alloc_request_id(), "kestrel-req-2");
+
+        let _ = dispatch_cdp_message(r#"{"id":1,"method":"Runtime.enable"}"#, &mut st);
+        assert!(st.runtime_enabled);
+        let _ = dispatch_cdp_message(r#"{"id":2,"method":"Network.enable"}"#, &mut st);
+        assert!(st.network_enabled);
+        let _ = dispatch_cdp_message(r#"{"id":3,"method":"Page.enable"}"#, &mut st);
+        assert!(st.page_enabled);
+
+        let _ = dispatch_cdp_message(r#"{"id":4,"method":"Runtime.disable"}"#, &mut st);
+        assert!(!st.runtime_enabled);
+        let _ = dispatch_cdp_message(r#"{"id":5,"method":"Network.disable"}"#, &mut st);
+        assert!(!st.network_enabled);
+        let _ = dispatch_cdp_message(r#"{"id":6,"method":"Page.disable"}"#, &mut st);
+        assert!(!st.page_enabled);
+
+        // Verify per-target cursors are cleaned up on dispose_context_state.
+        st.browser_contexts.push("ctx-cur".into());
+        st.target_contexts.insert("tab-cur".into(), "ctx-cur".into());
+        st.target_console_cursors.insert("tab-cur".into(), 10);
+        st.target_network_cursors.insert("tab-cur".into(), 20);
+        st.target_console_cursors.insert("tab-other".into(), 30);
+        st.dispose_context_state("ctx-cur");
+        assert!(!st.target_console_cursors.contains_key("tab-cur"));
+        assert!(!st.target_network_cursors.contains_key("tab-cur"));
+        assert_eq!(st.target_console_cursors.get("tab-other"), Some(&30));
+    }
+
+    #[test]
+    fn build_cookies_get_payload_forwards_urls_array() {
+        let with_urls = build_cookies_get_payload(
+            Some("tab-1".into()),
+            Some("ctx-1".into()),
+            &json!({ "urls": ["https://a.example", "https://b.example/path"] }),
+        );
+        assert_eq!(with_urls["target_id"], json!("tab-1"));
+        assert_eq!(with_urls["browser_context_id"], json!("ctx-1"));
+        assert_eq!(
+            with_urls["urls"],
+            json!(["https://a.example", "https://b.example/path"])
+        );
+
+        let without_urls = build_cookies_get_payload(None, None, &json!({}));
+        assert!(without_urls.get("urls").is_none());
+
+        let non_array_urls = build_cookies_get_payload(
+            None,
+            None,
+            &json!({ "urls": "https://a.example" }),
+        );
+        assert!(non_array_urls.get("urls").is_none());
     }
 }

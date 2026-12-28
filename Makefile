@@ -1,4 +1,4 @@
-.PHONY: test test-swift build app dmg verify-web clean
+.PHONY: test test-swift qa build app dmg verify-web clean
 
 test:
 	cargo build -p kestrel-core
@@ -7,16 +7,22 @@ test:
 	KESTREL_AUDIT_PATH="$$(mktemp -t kestrel-redteam.XXXXXX)" sh -c './target/release/kestrel redteam || cargo run --bin kestrel -- redteam'
 
 test-swift:
-	@if [ -d "/Library/Developer/CommandLineTools/Library/Developer/Frameworks/Testing.framework" ] && [ "$$(xcode-select -p)" = "/Library/Developer/CommandLineTools" ]; then \
-		swift test --disable-xctest --enable-swift-testing \
+	@AUDIT_TMP="$$(mktemp -t kestrel-swift-audit.XXXXXX)"; \
+	trap 'rm -f "$$AUDIT_TMP" "$$AUDIT_TMP.lock"' EXIT; \
+	if [ -d "/Library/Developer/CommandLineTools/Library/Developer/Frameworks/Testing.framework" ] && [ "$$(xcode-select -p)" = "/Library/Developer/CommandLineTools" ]; then \
+		KESTREL_AUDIT_PATH="$$AUDIT_TMP" swift test --disable-xctest --enable-swift-testing \
 			-Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
 			-Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
 			-Xlinker -F -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
 			-Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
 			-Xlinker -rpath -Xlinker "$$PWD/target/release"; \
 	else \
-		swift test -Xlinker -rpath -Xlinker "$$PWD/target/release"; \
+		KESTREL_AUDIT_PATH="$$AUDIT_TMP" swift test -Xlinker -rpath -Xlinker "$$PWD/target/release"; \
 	fi
+
+qa:
+	chmod +x Tests/e2e/browser_qa.py
+	python3 Tests/e2e/browser_qa.py
 
 build:
 	cargo build --release -p kestrel-core

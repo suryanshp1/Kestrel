@@ -146,6 +146,7 @@ struct NetworkLogEntry: Identifiable, Sendable {
     let status: String
     let source: String
     let detail: String
+    var tabID: UUID? = nil
 }
 
 struct ActionVerificationDelta: Sendable {
@@ -212,6 +213,7 @@ struct BrowserTabModel: Identifiable, Sendable {
     var isPlayingAudio: Bool = false
     var isMuted: Bool = false
     var webMCPTools: [WebMCPTool]
+    var browserContextID: String? = nil
 }
 
 struct WebMCPTool: Identifiable, Codable, Sendable {

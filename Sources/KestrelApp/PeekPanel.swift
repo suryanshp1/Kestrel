@@ -214,19 +214,22 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         decisionHandler(.deny)
     }
 
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable () -> Void) {
-        let alert = NSAlert()
-        alert.messageText = frame.request.url?.host ?? "Page alert"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        if let win = window {
-            alert.beginSheetModal(for: win) { _ in completionHandler() }
-        } else {
-            alert.runModal()
-            completionHandler()
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let alert = NSAlert()
+            alert.messageText = frame.request.url?.host ?? "Page alert"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            if let win = window {
+                alert.beginSheetModal(for: win) { _ in cont.resume() }
+            } else {
+                alert.runModal()
+                cont.resume()
+            }
         }
     }
 
+    @objc(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:)
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = frame.request.url?.host ?? "Confirm"
@@ -240,6 +243,7 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         }
     }
 
+    @objc(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:)
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (String?) -> Void) {
         let alert = NSAlert()
         alert.messageText = frame.request.url?.host ?? "Prompt"

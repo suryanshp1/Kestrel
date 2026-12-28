@@ -21,6 +21,7 @@
     view: 'home',
     isPrivate: false,
     isDefaultBrowser: false,
+    favicons: {},
     passwords: [],
     searchEngine: {
       preset: 'duckduckgo',
@@ -255,6 +256,22 @@
     renderTheme();
   };
 
+  window.__kestrelUpdateFavicons = (incoming) => {
+    if (!incoming || typeof incoming !== 'object') return;
+    let changed = false;
+    for (const [host, dataUrl] of Object.entries(incoming)) {
+      if (typeof host !== 'string' || typeof dataUrl !== 'string') continue;
+      if (!dataUrl.startsWith('data:image/png;base64,')) continue;
+      const key = host.toLowerCase().trim();
+      if (!key || key.length > 253) continue;
+      if (state.favicons[key] !== dataUrl) {
+        state.favicons[key] = dataUrl;
+        changed = true;
+      }
+    }
+    if (changed && state.view === 'home') renderNTP();
+  };
+
   window.__kestrelUpdateDefaultBrowser = (isDefault) => {
     if (typeof isDefault !== 'boolean') return;
     state.isDefaultBrowser = isDefault;
@@ -355,6 +372,7 @@
     const ntpEl = document.getElementById('view-ntp');
     const settingsEl = document.getElementById('view-settings');
     const isHome = nextView === 'home';
+    if (isHome) lastFaviconRequestSig = '';
 
     if (ntpEl) ntpEl.hidden = !isHome;
     if (settingsEl) settingsEl.hidden = isHome;
@@ -415,6 +433,41 @@
       }
       if (expanded) btn.focus();
     });
+  }
+
+  function shortcutHost(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return String(u.hostname || '').toLowerCase();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function lookupFavicon(host) {
+    if (!host) return '';
+    if (state.favicons[host]) return state.favicons[host];
+    const alt = host.startsWith('www.') ? host.slice(4) : 'www.' + host;
+    return state.favicons[alt] || '';
+  }
+
+  let lastFaviconRequestSig = '';
+  function requestShortcutFavicons(list) {
+    if (!hasNativeBridge || state.isPrivate) return;
+    const hosts = [];
+    const seen = new Set();
+    for (const item of list) {
+      const h = shortcutHost(item && item.url);
+      if (!h || seen.has(h) || lookupFavicon(h)) continue;
+      seen.add(h);
+      hosts.push(h);
+    }
+    if (!hosts.length) return;
+    const sig = hosts.slice().sort().join(',');
+    if (sig === lastFaviconRequestSig) return;
+    lastFaviconRequestSig = sig;
+    postNative('requestFavicons', { hosts: hosts.slice(0, 24) });
   }
 
   function renderNTP() {
@@ -483,8 +536,29 @@
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
       const letter = String(item.name || item.url || '?').trim().charAt(0).toUpperCase() || 'W';
+      const host = shortcutHost(item.url);
+      const faviconSrc = lookupFavicon(host);
+      const iconBox = el('span', { className: 'ntp-monogram', 'aria-hidden': 'true' });
+      if (faviconSrc) {
+        iconBox.classList.add('ntp-monogram-icon');
+        const img = el('img', {
+          className: 'ntp-favicon',
+          src: faviconSrc,
+          alt: '',
+          width: 20,
+          height: 20,
+          decoding: 'async'
+        });
+        img.addEventListener('error', () => {
+          iconBox.classList.remove('ntp-monogram-icon');
+          iconBox.textContent = letter;
+        }, { once: true });
+        iconBox.appendChild(img);
+      } else {
+        iconBox.textContent = letter;
+      }
       const tile = el('button', { type: 'button', className: 'ntp-tile', title: item.url }, [
-        el('span', { className: 'ntp-monogram', 'aria-hidden': 'true', textContent: letter }),
+        iconBox,
         el('span', { className: 'ntp-tile-label', textContent: item.name })
       ]);
       tile.addEventListener('click', () => {
@@ -525,6 +599,7 @@
       }
     });
     grid.appendChild(addBtn);
+    requestShortcutFavicons(list);
   }
 
   function renderFacts() {
@@ -1801,8 +1876,12 @@
     const ind = document.getElementById('sample-indicator');
     if (ind) ind.hidden = false;
   }
-  const initialHash = (location.hash || '').replace('#', '');
-  switchView(initialHash || 'home', false, false);
+  const applyHashView = (notifyNative) => {
+    const hashView = (location.hash || '').replace(/^#/, '');
+    switchView(hashView || 'home', false, notifyNative);
+  };
+  window.addEventListener('hashchange', () => applyHashView(true));
+  applyHashView(Boolean(location.hash));
   renderAll();
   postNative('ready');
 })();

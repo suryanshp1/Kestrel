@@ -65,12 +65,20 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
         if resolved.is_empty() {
             return Err("DNS resolution returned no addresses".into());
         }
-        if opts.profile != "human" && !opts.allow_private_network {
-            if let Some(bad) = resolved.iter().find(|a| url_guard::is_private_or_loopback_ip(a.ip())) {
+        if opts.profile != "human" {
+            if let Some(bad) = resolved.iter().find(|a| url_guard::is_always_blocked_ip(a.ip())) {
                 return Err(format!(
-                    "Redirect blocked (ASI03): DNS resolved to private/loopback IP {}",
+                    "Redirect blocked (ASI03): DNS resolved to link-local/metadata IP {}",
                     bad.ip()
                 ));
+            }
+            if !opts.allow_private_network {
+                if let Some(bad) = resolved.iter().find(|a| url_guard::is_private_or_loopback_ip(a.ip())) {
+                    return Err(format!(
+                        "Redirect blocked (ASI03): DNS resolved to private/loopback IP {}",
+                        bad.ip()
+                    ));
+                }
             }
         }
         let pinned_ip = resolved[0].ip();

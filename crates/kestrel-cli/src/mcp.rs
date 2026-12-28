@@ -12,6 +12,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+#[derive(Clone, Copy, Default)]
+pub struct McpServerOptions {
+    pub slim: bool,
+    pub allow_private_network: bool,
+}
+
 const MAX_HTTP_CONNS: usize = 32;
 const MAX_IPC_RESP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -125,10 +131,10 @@ fn socket_timeout_for(tool: &str) -> Duration {
     match tool {
         "click_ref" | "fill_ref" | "select_option" | "press_key" | "autofill_login" => Duration::from_secs(45),
         "navigate" | "tab_new" | "batch_extract" | "filters_update" | "handoff_to_human" | "wait_for_selector"
-        | "cdp_navigate" | "cdp_create_target" | "cdp_reload" | "cdp_screenshot" | "cdp_print_pdf" => {
+        | "screenshot" | "record_stop" | "cdp_navigate" | "cdp_create_target" | "cdp_reload" | "cdp_screenshot" | "cdp_print_pdf" => {
             Duration::from_secs(18)
         }
-        "cdp_eval" | "cdp_get_content" => Duration::from_secs(12),
+        "cdp_eval" | "cdp_get_content" | "cdp_set_viewport" | "cdp_clear_viewport" => Duration::from_secs(12),
         _ => Duration::from_secs(8),
     }
 }
@@ -250,7 +256,7 @@ fn send_to_socket_once(sock: &std::path::Path, req: &mut Value, timeout: Duratio
     }
 }
 
-pub fn run_stdio_server_with_options(slim: bool) -> io::Result<()> {
+pub fn run_stdio_server_with_options(opts: McpServerOptions) -> io::Result<()> {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut stdout = io::stdout();
@@ -263,7 +269,7 @@ pub fn run_stdio_server_with_options(slim: bool) -> io::Result<()> {
                 if raw.trim().is_empty() {
                     continue;
                 }
-                if let Some(resp) = dispatch_jsonrpc_line(&raw, slim) {
+                if let Some(resp) = dispatch_jsonrpc_line(&raw, opts.slim, opts.allow_private_network) {
                     writeln!(stdout, "{}", resp)?;
                     stdout.flush()?;
                 }
@@ -284,7 +290,7 @@ pub fn run_stdio_server_with_options(slim: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn dispatch_jsonrpc_line(raw: &str, slim: bool) -> Option<Value> {
+fn dispatch_jsonrpc_line(raw: &str, slim: bool, allow_private_network: bool) -> Option<Value> {
     let msg: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -428,7 +434,7 @@ fn dispatch_jsonrpc_line(raw: &str, slim: bool) -> Option<Value> {
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": handle_tool_call(tool_name, &args)
+                "result": handle_tool_call(tool_name, &args, allow_private_network)
             })
         }
         _ => json!({
@@ -462,7 +468,7 @@ fn is_loopback_host_header(host: Option<&str>, expected_port: u16) -> bool {
 /// Requires a >=32-byte bearer token, loopback Host header, and explicit Origin allowlist.
 pub fn run_http_server(
     port: u16,
-    slim: bool,
+    opts: McpServerOptions,
     token: &str,
     allowed_origins: &[String],
 ) -> io::Result<()> {
@@ -475,8 +481,8 @@ pub fn run_http_server(
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let bound_port = listener.local_addr()?.port();
     eprintln!(
-        "kestrel mcp http listening on http://127.0.0.1:{}/mcp (slim={})",
-        bound_port, slim
+        "kestrel mcp http listening on http://127.0.0.1:{}/mcp (slim={}, allow_private_network={})",
+        bound_port, opts.slim, opts.allow_private_network
     );
     let token_owned = token.to_string();
     let origins_owned = allowed_origins.to_vec();
@@ -498,7 +504,7 @@ pub fn run_http_server(
             .stack_size(CLI_THREAD_STACK_BYTES)
             .spawn(move || {
                 let _guard = guard;
-                handle_http_conn(stream, slim, &tok, &origins);
+                handle_http_conn(stream, opts, &tok, &origins);
             });
         if spawned.is_err() {
             if let Some(ref mut s) = fallback {
@@ -509,7 +515,7 @@ pub fn run_http_server(
     Ok(())
 }
 
-fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_origins: &[String]) {
+fn handle_http_conn(mut stream: TcpStream, opts: McpServerOptions, token: &str, allowed_origins: &[String]) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -605,7 +611,7 @@ fn handle_http_conn(mut stream: TcpStream, slim: bool, token: &str, allowed_orig
             return;
         }
     };
-    match dispatch_jsonrpc_line(text, slim) {
+    match dispatch_jsonrpc_line(text, opts.slim, opts.allow_private_network) {
         Some(resp) => write_http(&mut stream, "200 OK", &resp.to_string()),
         None => write_http(&mut stream, "202 Accepted", "{}"),
     }
@@ -707,14 +713,39 @@ fn default_mcp_session_id() -> &'static str {
     SID.get_or_init(|| format!("mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]))
 }
 
-fn handle_tool_call(name: &str, args: &Value) -> Value {
+fn is_allowed_mcp_tool(name: &str) -> bool {
+    !name.starts_with("cdp_")
+        && tool_definitions(false)
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(name)))
+}
+
+fn sanitize_forward_args(name: &str, args: &Value, allow_private_network: bool) -> Value {
+    let mut forward_args = args.clone();
+    if let Some(obj) = forward_args.as_object_mut() {
+        obj.remove("allow_private_network");
+        if allow_private_network && matches!(name, "navigate" | "tab_new") {
+            obj.insert("allow_private_network".into(), Value::Bool(true));
+        }
+    }
+    forward_args
+}
+
+fn handle_tool_call(name: &str, args: &Value, allow_private_network: bool) -> Value {
+    if !is_allowed_mcp_tool(name) {
+        return json!({
+            "content": [{ "type": "text", "text": format!("Unknown or disallowed MCP tool: {name}") }],
+            "isError": true
+        });
+    }
     let session_id = args
         .get("session_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_mcp_session_id());
+    let forward_args = sanitize_forward_args(name, args, allow_private_network);
     // Prefer live Kestrel GUI app over 0600 Unix socket if running.
-    match try_forward_to_app(json!({ "tool": name, "session_id": session_id, "arguments": args })) {
+    match try_forward_to_app(json!({ "tool": name, "session_id": session_id, "arguments": forward_args })) {
         ForwardResult::Response(live) => {
             return format_live_tool_response(name, live);
         }
@@ -733,9 +764,14 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 "readonly" | "trusted" | "lockdown" => raw_profile,
                 _ => "lockdown",
             };
-            let v = url_guard::validate_url(url, profile);
+            let v = url_guard::validate_url_with_options(url, profile, allow_private_network);
             let status = if v.allowed { "allowed" } else { "blocked" };
-            let _ = camel::audit_append("mcp-cli", "mcp-client", "navigate", url, status, v.reason.as_deref().unwrap_or("ok"));
+            let detail = if v.allowed && allow_private_network && !url_guard::validate_url(url, profile).allowed {
+                "ok allow_private=true"
+            } else {
+                v.reason.as_deref().unwrap_or("ok")
+            };
+            let _ = camel::audit_append("mcp-cli", "mcp-client", "navigate", url, status, detail);
             let text = serde_json::to_string_pretty(&v).unwrap_or_default();
             json!({ "content": [{ "type": "text", "text": text }], "isError": !v.allowed })
         }
@@ -743,10 +779,13 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
             let html = args.get("html").and_then(Value::as_str).unwrap_or("");
             let url = args.get("url").and_then(Value::as_str).unwrap_or("about:blank");
             if url != "about:blank" {
-                let guard = url_guard::validate_url(url, "agent_readonly");
+                let guard = url_guard::validate_url_with_options(url, "agent_readonly", allow_private_network);
                 if !guard.allowed {
                     let msg = guard.reason.unwrap_or_else(|| "Blocked by URL Guard".into());
                     return json!({ "content": [{ "type": "text", "text": msg }], "isError": true });
+                }
+                if allow_private_network && !url_guard::validate_url(url, "agent_readonly").allowed {
+                    let _ = camel::audit_append("mcp-cli", "mcp-client", "ax_snapshot", url, "allowed", "allow_private=true");
                 }
             }
             let snap = router::html_to_axtree(html, url, 64);
@@ -826,7 +865,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
             "content": [{ "type": "text", "text": "Kestrel GUI app not running. Start Kestrel.app to invoke live page WebMCP tools." }],
             "isError": true
         }),
-        "browser_links" | "browser_detect_forms" | "browser_network_requests" | "browser_console_messages" | "scroll_and_wait" | "wait_for_selector" | "handoff_to_human" | "handoff_status" | "tab_new" | "tab_switch" | "tab_close" | "select_option" | "hover_ref" | "press_key" => json!({
+        "browser_links" | "browser_detect_forms" | "browser_network_requests" | "browser_console_messages" | "scroll_and_wait" | "wait_for_selector" | "handoff_to_human" | "handoff_status" | "tab_new" | "tab_switch" | "tab_close" | "select_option" | "hover_ref" | "press_key" | "record_start" | "record_stop" => json!({
             "content": [{ "type": "text", "text": format!("Kestrel GUI app not running. Start Kestrel.app to use {}.", name) }],
             "isError": true
         }),
@@ -864,7 +903,7 @@ mod tests {
         let full = tool_definitions(false);
         let slim = tool_definitions(true);
         let full_arr = full.as_array().unwrap();
-        assert_eq!(full_arr.len(), 30);
+        assert_eq!(full_arr.len(), 32);
         let names: Vec<&str> = full_arr
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -878,6 +917,8 @@ mod tests {
             "wait_for_selector",
             "handoff_to_human",
             "handoff_status",
+            "record_start",
+            "record_stop",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }
@@ -941,6 +982,10 @@ mod tests {
         assert!(socket_timeout_for("filters_update") >= Duration::from_secs(15));
         assert!(socket_timeout_for("handoff_to_human") >= Duration::from_secs(15));
         assert!(socket_timeout_for("wait_for_selector") >= Duration::from_secs(15));
+        assert!(socket_timeout_for("screenshot") >= Duration::from_secs(18));
+        assert!(socket_timeout_for("record_stop") >= Duration::from_secs(15));
+        assert!(socket_timeout_for("cdp_set_viewport") >= Duration::from_secs(12));
+        assert!(socket_timeout_for("cdp_clear_viewport") >= Duration::from_secs(12));
         assert!(socket_timeout_for("tabs_list") >= Duration::from_secs(8));
     }
 
@@ -1175,7 +1220,7 @@ mod tests {
         let tok_srv = token.clone();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_http_conn(stream, false, &tok_srv, &[]);
+            handle_http_conn(stream, McpServerOptions::default(), &tok_srv, &[]);
         });
 
         let mut client = TcpStream::connect(addr).unwrap();
@@ -1228,26 +1273,119 @@ mod tests {
         let init = dispatch_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(init["result"]["capabilities"].get("resources").is_some());
         assert!(init["result"]["capabilities"].get("prompts").is_some());
 
-        let ping = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, false).unwrap();
+        let ping = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, false, false).unwrap();
         assert_eq!(ping["result"], json!({}));
 
-        let res_list = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#, false).unwrap();
+        let res_list = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#, false, false).unwrap();
         assert!(!res_list["result"]["resources"].as_array().unwrap().is_empty());
 
         let res_read = dispatch_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"kestrel://shield/stats"}}"#,
             false,
+            false,
         )
         .unwrap();
         assert!(res_read["result"]["contents"][0]["text"].as_str().is_some());
 
-        let prompts = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#, false).unwrap();
+        let prompts = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#, false, false).unwrap();
         assert!(!prompts["result"]["prompts"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_private_network_opt_in_allows_loopback_keeps_imds_blocked() {
+        let default_res = handle_tool_call(
+            "navigate",
+            &json!({ "url": "http://127.0.0.1:3000/" }),
+            false,
+        );
+        assert_eq!(default_res.get("isError").and_then(Value::as_bool), Some(true));
+
+        let opt_in_loopback = handle_tool_call(
+            "navigate",
+            &json!({ "url": "http://127.0.0.1:3000/" }),
+            true,
+        );
+        assert_eq!(opt_in_loopback.get("isError").and_then(Value::as_bool), Some(false));
+
+        let opt_in_imds = handle_tool_call(
+            "navigate",
+            &json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+            true,
+        );
+        assert_eq!(opt_in_imds.get("isError").and_then(Value::as_bool), Some(true));
+        let txt = opt_in_imds["content"][0]["text"].as_str().unwrap_or("");
+        assert!(txt.contains("IMDS"), "expected IMDS block, got: {txt}");
+
+        let opt_in_ax = handle_tool_call(
+            "ax_snapshot",
+            &json!({ "url": "http://localhost:5173/", "html": "<h1>Dev</h1>" }),
+            true,
+        );
+        assert!(opt_in_ax.get("isError").is_none());
+
+        let opt_in_ax_imds = handle_tool_call(
+            "ax_snapshot",
+            &json!({ "url": "http://169.254.169.254/latest/meta-data/", "html": "<h1>Bad</h1>" }),
+            true,
+        );
+        assert_eq!(opt_in_ax_imds.get("isError").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn sanitize_forward_args_and_rejects_cdp_tools_over_mcp() {
+        let injected = json!({ "url": "http://127.0.0.1:3000/", "allow_private_network": true });
+
+        // Server flag false: strip allow_private_network for all tools.
+        for tool in ["navigate", "tab_new", "cdp_create_target", "cdp_navigate"] {
+            let clean = sanitize_forward_args(tool, &injected, false);
+            assert!(
+                clean.get("allow_private_network").is_none(),
+                "expected allow_private_network stripped for {tool} when disabled, got {clean}"
+            );
+        }
+
+        // Server flag true: only allowlisted MCP navigation tools receive allow_private_network: true.
+        for tool in ["navigate", "tab_new"] {
+            let clean = sanitize_forward_args(tool, &injected, true);
+            assert_eq!(
+                clean.get("allow_private_network").and_then(Value::as_bool),
+                Some(true),
+                "expected allow_private_network=true for {tool} when enabled, got {clean}"
+            );
+        }
+        for tool in ["cdp_create_target", "cdp_navigate", "ax_snapshot"] {
+            let clean = sanitize_forward_args(tool, &injected, true);
+            assert!(
+                clean.get("allow_private_network").is_none(),
+                "expected allow_private_network stripped for {tool} even when enabled, got {clean}"
+            );
+        }
+
+        // Direct cdp_* invocation over MCP must be rejected before forwarding.
+        let rejected = handle_tool_call(
+            "cdp_create_target",
+            &json!({ "url": "http://127.0.0.1:3000/", "allow_private_network": true }),
+            false,
+        );
+        assert_eq!(rejected.get("isError").and_then(Value::as_bool), Some(true));
+        let txt = rejected["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            txt.contains("Unknown or disallowed MCP tool"),
+            "expected disallowed tool error, got: {txt}"
+        );
+
+        let rejected_nav = handle_tool_call(
+            "cdp_navigate",
+            &json!({ "url": "http://127.0.0.1:3000/", "allow_private_network": true }),
+            true,
+        );
+        assert_eq!(rejected_nav.get("isError").and_then(Value::as_bool), Some(true));
     }
 }

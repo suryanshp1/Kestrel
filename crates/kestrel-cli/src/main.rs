@@ -14,6 +14,66 @@ use serde_json::json;
 use std::env;
 use std::fs;
 
+const CLI_USAGE: &str = "Usage: kestrel <mcp [--slim] [--allow-private-network] [--http --port N]|cdp <status|serve [--port 9222] [--require-token] [--allow-private-network]>|fetch <url> [--dump markdown|links|ax|text] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>";
+
+fn read_vault_input(src: &str) -> Result<String, String> {
+    if src.is_empty() {
+        return Err("missing file path or inline JSON payload".into());
+    }
+    let path = std::path::Path::new(src);
+    if path.exists() {
+        return fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", src, e));
+    }
+    if src.starts_with('{') || src.starts_with('[') {
+        return Ok(src.to_string());
+    }
+    Err(format!("file not found: '{}'", src))
+}
+
+fn markdown_to_plain_text(md: &str) -> String {
+    let mut out = Vec::new();
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || (trimmed.starts_with('|') && trimmed.contains("---")) {
+            continue;
+        }
+        let mut line = trimmed.trim_start_matches('#').trim().to_string();
+        if line.starts_with('|') && line.ends_with('|') {
+            line = line
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim())
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ");
+        }
+        // Unwrap [label](url) -> label
+        let mut unwrapped = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '[' {
+                if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']').map(|p| p + i + 1) {
+                    if close_br + 1 < chars.len() && chars[close_br + 1] == '(' {
+                        if let Some(close_p) = chars[close_br + 2..].iter().position(|&c| c == ')').map(|p| p + close_br + 2) {
+                            let label: String = chars[i + 1..close_br].iter().collect();
+                            unwrapped.push_str(&label);
+                            i = close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            unwrapped.push(chars[i]);
+            i += 1;
+        }
+        if !unwrapped.trim().is_empty() {
+            out.push(unwrapped.trim().to_string());
+        }
+    }
+    out.join("\n")
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("status");
@@ -21,12 +81,17 @@ fn main() {
     match cmd {
         "mcp" => {
             let slim = args.iter().any(|a| a == "--slim");
+            let allow_private = args.iter().any(|a| a == "--allow-private-network");
             let use_http = args.iter().any(|a| a == "--http");
             let port: u16 = args
                 .windows(2)
                 .find(|w| w[0] == "--port")
                 .and_then(|w| w[1].parse().ok())
                 .unwrap_or(3000);
+            let opts = mcp::McpServerOptions {
+                slim,
+                allow_private_network: allow_private,
+            };
             let res = if use_http {
                 let token = env::var("KESTREL_MCP_TOKEN").unwrap_or_default();
                 let origins: Vec<String> = env::var("KESTREL_MCP_ALLOWED_ORIGINS")
@@ -35,9 +100,9 @@ fn main() {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                mcp::run_http_server(port, slim, &token, &origins)
+                mcp::run_http_server(port, opts, &token, &origins)
             } else {
-                mcp::run_stdio_server_with_options(slim)
+                mcp::run_stdio_server_with_options(opts)
             };
             if let Err(e) = res {
                 eprintln!("kestrel mcp error: {}", e);
@@ -76,7 +141,11 @@ fn main() {
             match http_client::fetch_checked(&target, &opts) {
                 Ok((code, final_url, html)) if (200..400).contains(&code) => {
                     match dump {
-                        "markdown" | "md" => println!("{}", router::html_to_markdown(&html, 16000)),
+                        "markdown" | "md" => {
+                            let md = router::html_to_markdown(&html, 16000);
+                            let q = camel::quarantine_markdown(&md, &final_url);
+                            println!("{}", q.markdown);
+                        }
                         "ax" => {
                             let snap = router::html_to_axtree(&html, &final_url, 64);
                             println!("{}", snap.ax_text);
@@ -86,7 +155,11 @@ fn main() {
                             let links: Vec<_> = snap.elements.into_iter().filter(|e| e.role == "link").collect();
                             println!("{}", serde_json::to_string_pretty(&links).unwrap());
                         }
-                        "text" => println!("{}", router::html_to_markdown(&html, 16000)),
+                        "text" => {
+                            let md = router::html_to_markdown(&html, 16000);
+                            let q = camel::quarantine_markdown(&md, &final_url);
+                            println!("{}", markdown_to_plain_text(&q.markdown));
+                        }
                         other => {
                             eprintln!("Unknown --dump format: {}", other);
                             std::process::exit(2);
@@ -121,6 +194,7 @@ fn main() {
                         .and_then(|w| w[1].parse().ok())
                         .unwrap_or(9222);
                     let require_token = args.iter().any(|a| a == "--require-token");
+                    let allow_private = args.iter().any(|a| a == "--allow-private-network");
                     let env_token = env::var("KESTREL_CDP_TOKEN").ok().filter(|s| !s.is_empty());
                     if let Some(ref tok) = env_token {
                         if tok.len() < 32 {
@@ -166,6 +240,7 @@ fn main() {
                         port,
                         bearer_token,
                         allowed_origins,
+                        allow_private_network: allow_private,
                     };
                     if let Err(e) = cdp::run_cdp_serve(opts) {
                         eprintln!("kestrel cdp serve error: {}", e);
@@ -173,7 +248,7 @@ fn main() {
                     }
                 }
                 _ => {
-                    eprintln!("Usage: kestrel cdp <status|serve [--port 9222] [--require-token]>");
+                    eprintln!("Usage: kestrel cdp <status|serve [--port 9222] [--require-token] [--allow-private-network]>");
                     std::process::exit(2);
                 }
             }
@@ -225,7 +300,13 @@ fn main() {
             match sub {
                 "encrypt" => {
                     let src = args.get(3).map(String::as_str).unwrap_or("");
-                    let payload = fs::read_to_string(src).unwrap_or_else(|_| src.to_string());
+                    let payload = match read_vault_input(src) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("vault encrypt error: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
                     match vault::encrypt_vault(&payload, &pass) {
                         Ok(env) => println!("{}", serde_json::to_string_pretty(&env).unwrap()),
                         Err(e) => {
@@ -236,7 +317,13 @@ fn main() {
                 }
                 "decrypt" => {
                     let src = args.get(3).map(String::as_str).unwrap_or("");
-                    let raw = fs::read_to_string(src).unwrap_or_else(|_| src.to_string());
+                    let raw = match read_vault_input(src) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("vault decrypt error: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
                     let env_obj: vault::VaultEnvelope = match serde_json::from_str(&raw) {
                         Ok(v) => v,
                         Err(e) => {
@@ -266,7 +353,11 @@ fn main() {
         }
         "audit" => {
             let verify = camel::audit_verify();
-            let entries = camel::audit_read(20);
+            let raw = camel::audit_read(20);
+            let entries = raw
+                .get("entries")
+                .cloned()
+                .unwrap_or_else(|| raw.clone());
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({ "verify": verify, "entries": entries }))
@@ -483,8 +574,39 @@ fn main() {
                 }
             }
         }
-        _ => {
-            println!("Usage: kestrel <mcp [--slim] [--http --port N]|cdp <status|serve [--port 9222] [--require-token]>|fetch <url> [--dump markdown|links|ax] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>");
+        "help" | "-h" | "--help" => {
+            println!("{}", CLI_USAGE);
         }
+        other => {
+            eprintln!("Unknown command: {}", other);
+            eprintln!("{}", CLI_USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_input_rejects_missing_file_path_and_allows_inline_json() {
+        assert!(read_vault_input("").is_err());
+        assert!(read_vault_input("/tmp/definitely-missing-kestrel-qa.json").is_err());
+        assert_eq!(read_vault_input(r#"{"k":"v"}"#).unwrap(), r#"{"k":"v"}"#);
+        assert_eq!(read_vault_input("[1,2]").unwrap(), "[1,2]");
+    }
+
+    #[test]
+    fn markdown_to_plain_text_strips_markup_and_links() {
+        let md = "# Title\n| Col | Val |\n| --- | --- |\n| A | 1 |\nSee [Docs](https://example.com)";
+        let plain = markdown_to_plain_text(md);
+        assert!(plain.contains("Title"));
+        assert!(plain.contains("Col  Val"));
+        assert!(plain.contains("A  1"));
+        assert!(plain.contains("See Docs"));
+        assert!(!plain.contains("https://example.com"));
+        assert!(!plain.contains("---"));
+        assert!(!plain.starts_with('#'));
     }
 }

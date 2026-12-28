@@ -118,14 +118,16 @@
         </div>
         <div class="k-list" id="shield-exceptions-list" aria-label="Paused shield hosts"></div>
 
-        <div class="k-section-head">
-          <h2>Filter lists</h2>
-          <p class="k-note">Built-in blocking works offline. Update only when you want full community lists.</p>
+        <div class="k-section-head k-section-head-action">
+          <div>
+            <h2>Filter lists</h2>
+            <p class="k-note">Built-in blocking works offline. Update only when you want full community lists.</p>
+          </div>
+          <div class="k-section-actions">
+            <button type="button" class="k-btn" id="btn-update-filters">Update filter lists</button>
+          </div>
         </div>
-        <div class="k-form-row">
-          <button type="button" class="k-btn" id="btn-update-filters">Update filter lists</button>
-          <span id="shield-test-result" class="k-note" role="status"></span>
-        </div>
+        <div id="shield-test-result" class="k-note" role="status"></div>
         <div class="k-list" id="filter-lists" aria-label="Filter list packs"></div>
 
         <details class="k-advanced">

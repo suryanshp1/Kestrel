@@ -73,10 +73,57 @@ private final class NavigationWaiter: NSObject, WKNavigationDelegate {
 /// and Global Kill Switch (⌘⇧⎋).
 @MainActor
 final class AgentEngine {
-    private weak var store: BrowserStore?
+    weak var store: BrowserStore?
     weak var windowController: MainWindowController?
     private var activityToken: NSObjectProtocol?
     private var offscreenWindow: NSWindow?
+    var cdpViewportWindows: [UUID: NSWindow] = [:]
+    let evidenceRecorder = EvidenceRecorder()
+
+    @MainActor
+    final class CDPPendingDialog {
+        let tabID: UUID
+        let type: String
+        let message: String
+        let defaultPrompt: String
+        let url: String
+        private let completion: @MainActor @Sendable (Bool, String?) -> Void
+        private var resolved = false
+        var timeoutTask: Task<Void, Never>?
+
+        init(
+            tabID: UUID,
+            type: String,
+            message: String,
+            defaultPrompt: String,
+            url: String,
+            completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
+        ) {
+            self.tabID = tabID
+            self.type = type
+            self.message = message
+            self.defaultPrompt = defaultPrompt
+            self.url = url
+            self.completion = completion
+        }
+
+        func resolve(accept: Bool, promptText: String?) {
+            guard !resolved else { return }
+            resolved = true
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            completion(accept, promptText)
+        }
+    }
+
+    struct CDPQueuedFiles {
+        let urls: [URL]
+        let queuedAt: Date
+    }
+
+    var cdpPendingDialogHandlers: [UUID: CDPPendingDialog] = [:]
+    var cdpPendingFileQueue: [UUID: CDPQueuedFiles] = [:]
+    var cdpDialogOpeningEvents: [[String: Any]] = []
     private var activeAgentTasks: Int = 0
     private var socketFD: Int32 = -1
     private var socketToken: String = ""
@@ -206,6 +253,19 @@ final class AgentEngine {
             activityToken = nil
         }
         offscreenWindow?.contentView = nil
+        for win in cdpViewportWindows.values {
+            win.contentView = nil
+            win.close()
+        }
+        cdpViewportWindows.removeAll()
+        let pendingDialogs = Array(cdpPendingDialogHandlers.values)
+        cdpPendingDialogHandlers.removeAll()
+        cdpPendingFileQueue.removeAll()
+        cdpDialogOpeningEvents.removeAll()
+        for pending in pendingDialogs {
+            pending.resolve(accept: false, promptText: nil)
+        }
+        evidenceRecorder.cancelAll()
         stopCDPServer()
         windowController?.cancelAllPendingNavigations()
         onLiveFrameUpdated?(nil, "HALTED · KILL SWITCH", nil, false)
@@ -519,12 +579,14 @@ final class AgentEngine {
                 ])
             case "tab_new":
                 let targetRaw = navURL ?? "kestrel://start"
-                let v = KestrelCoreBridge.validateURL(targetRaw, profile: store.activeSpace.policy.rawValue)
+                let allowPrivate = ((args["allow_private_network"] as? Bool) == true) || store.activeSpace.allowPrivateNetwork
+                let v = KestrelCoreBridge.validateURL(targetRaw, profile: store.activeSpace.policy.rawValue, allowPrivateNetwork: allowPrivate)
                 guard v.allowed, let norm = v.normalized_url else {
                     store.recordDataAccess(origin: targetRaw, cookiesSpace: nil, blocked: true)
                     finish(["ok": false, "blocked": true, "reason": v.reason ?? "blocked", "owasp": v.owasp_id ?? "ASI01"])
                     return
                 }
+                let usedAllowPrivate = allowPrivate && Self.isPrivateOrLoopbackHost(v.host)
                 Task { @MainActor in
                     let tab = store.openTab(urlString: norm, agentOwned: true)
                     let loaded = if let wc = self.windowController {
@@ -533,6 +595,9 @@ final class AgentEngine {
                         true
                     }
                     store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
+                    if usedAllowPrivate {
+                        store.recordEvent(actor: "mcp", action: "tab_new", target: norm, status: "ok", detail: "loaded=\(loaded) allow_private=true", tokens: 0, owasp: nil)
+                    }
                     finish(["ok": true, "tab_id": tab.id.uuidString, "url": norm, "loaded": loaded])
                 }
             case "tab_switch":
@@ -600,8 +665,10 @@ final class AgentEngine {
                 finish(["ok": true, "killed": true])
             case "navigate":
                 if let u = navURL {
-                    let v = KestrelCoreBridge.validateURL(u, profile: store.activeSpace.policy.rawValue)
+                    let allowPrivate = ((args["allow_private_network"] as? Bool) == true) || store.activeSpace.allowPrivateNetwork
+                    let v = KestrelCoreBridge.validateURL(u, profile: store.activeSpace.policy.rawValue, allowPrivateNetwork: allowPrivate)
                     if v.allowed, let norm = v.normalized_url {
+                        let usedAllowPrivate = allowPrivate && Self.isPrivateOrLoopbackHost(v.host)
                         if let rawTID = requestedTabID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTID.isEmpty {
                             let scoped = AgentEngine.resolveSpaceScopedTabID(
                                 rawTabID: rawTID,
@@ -618,6 +685,9 @@ final class AgentEngine {
                                         true
                                     }
                                     store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
+                                    if usedAllowPrivate {
+                                        store.recordEvent(actor: "mcp", action: "navigate", target: norm, status: "ok", detail: "loaded=\(loaded) allow_private=true", tokens: 0, owasp: nil)
+                                    }
                                     finish(["ok": true, "tab_id": tid.uuidString, "url": norm, "loaded": loaded])
                                 }
                             case .failure(let err):
@@ -632,6 +702,9 @@ final class AgentEngine {
                                     true
                                 }
                                 store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
+                                if usedAllowPrivate {
+                                    store.recordEvent(actor: "mcp", action: "navigate", target: norm, status: "ok", detail: "loaded=\(loaded) allow_private=true", tokens: 0, owasp: nil)
+                                }
                                 finish(["ok": true, "tab_id": tab.id.uuidString, "url": norm, "loaded": loaded])
                             }
                         }
@@ -957,26 +1030,118 @@ final class AgentEngine {
                 guard let wv = resolved.webView else {
                     finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
-                wv.takeSnapshot(with: nil) { image, err in
-                    guard let image else {
-                        finish(["ok": false, "error": err?.localizedDescription ?? "Snapshot failed"]); return
-                    }
-                    let rep: NSBitmapImageRep?
-                    if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                        rep = NSBitmapImageRep(cgImage: cg)
-                    } else if let tiff = image.tiffRepresentation {
-                        rep = NSBitmapImageRep(data: tiff)
+                let fullPage = (args["full_page"] as? Bool) == true
+                let rawClip = args["clip"] as? [String: Any]
+                let inlineImage = (args["inline_image"] as? Bool) ?? true
+                Task { @MainActor in
+                    await self.awaitPaintFrames(on: wv)
+                    let image: NSImage?
+                    var snapErr: Error?
+                    if fullPage {
+                        image = await self.captureFullPagePNG(on: wv)
                     } else {
-                        rep = nil
+                        let cfg = WKSnapshotConfiguration()
+                        cfg.afterScreenUpdates = true
+                        var targetClipSize: (width: Int, height: Int)?
+                        if let parsedClip = Self.parseClipRect(rawClip) {
+                            switch Self.makeClipConfiguration(
+                                parsedClip: parsedClip,
+                                scale: Self.parseClipScale(rawClip),
+                                bounds: wv.bounds.size,
+                                backingScaleFactor: wv.window?.backingScaleFactor ?? 1.0
+                            ) {
+                            case .success(let clipCfg):
+                                cfg.rect = clipCfg.rect
+                                cfg.snapshotWidth = NSNumber(value: clipCfg.snapshotWidth)
+                                targetClipSize = (clipCfg.targetWidth, clipCfg.targetHeight)
+                            case .failure(let err):
+                                finish(["ok": false, "error": err.message])
+                                return
+                            }
+                        }
+                        let res = await self.takeSnapshotImage(on: wv, configuration: cfg)
+                        if let rawImg = res.image, let targetClipSize {
+                            image = Self.resampleSnapshotImage(rawImg, toPixelWidth: targetClipSize.width, pixelHeight: targetClipSize.height)
+                        } else {
+                            image = res.image
+                        }
+                        snapErr = res.error
                     }
-                    guard let png = rep?.representation(using: .png, properties: [:]) else {
-                        finish(["ok": false, "error": err?.localizedDescription ?? "Snapshot failed"]); return
+                    guard let image, let png = Self.encodeSnapshotImage(image, format: "png", quality: 100.0) else {
+                        finish(["ok": false, "error": snapErr?.localizedDescription ?? "Snapshot failed"]); return
                     }
                     let path = NSTemporaryDirectory() + "kestrel-snapshot-\(UUID().uuidString).png"
                     do {
                         try png.write(to: URL(fileURLWithPath: path), options: .atomic)
                         chmod(path, 0o600)
-                        finish(["ok": true, "path": path, "bytes": png.count, "note": "Prefer ax_snapshot to save ~1,380 tokens/step"])
+                        var payload: [String: Any] = [
+                            "ok": true,
+                            "path": path,
+                            "bytes": png.count,
+                            "note": "Prefer ax_snapshot to save ~1,380 tokens/step",
+                        ]
+                        if inlineImage && png.count <= 2 * 1024 * 1024 {
+                            payload["inline_png_base64"] = png.base64EncodedString()
+                        }
+                        finish(payload)
+                    } catch {
+                        finish(["ok": false, "error": error.localizedDescription])
+                    }
+                }
+            case "record_start":
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView, let tid = resolved.tabID else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
+                }
+                let rawFormat = ((args["format"] as? String) ?? "gif").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard rawFormat == "gif" else {
+                    finish(["ok": false, "error": EvidenceRecorderError.unsupportedFormat(rawFormat).localizedDescription]); return
+                }
+                let rawFPS = (args["fps"] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.doubleValue }
+                let clampedFPS = EvidenceRecorder.clampFPS(rawFPS)
+                let clampedWidth = EvidenceRecorder.clampMaxWidth(AgentEngine.parseEpochArg(args["max_width"]))
+                let recID = self.evidenceRecorder.start(
+                    tabID: tid,
+                    webView: wv,
+                    fps: clampedFPS,
+                    maxWidth: clampedWidth,
+                    format: rawFormat
+                )
+                store.recordEvent(
+                    actor: "mcp",
+                    action: "record_start",
+                    target: wv.url?.absoluteString ?? tid.uuidString,
+                    status: "ok",
+                    detail: "id=\(recID) fps=\(clampedFPS) maxWidth=\(clampedWidth)",
+                    tokens: 0,
+                    owasp: nil
+                )
+                finish([
+                    "ok": true,
+                    "recording_id": recID,
+                    "tab_id": tid.uuidString,
+                    "fps": clampedFPS,
+                    "max_width": clampedWidth,
+                    "format": rawFormat,
+                    "max_frames": EvidenceRecorder.maxFrames,
+                    "max_duration_seconds": EvidenceRecorder.maxDurationSeconds,
+                ])
+            case "record_stop":
+                let recID = args["recording_id"] as? String
+                Task { @MainActor [weak self] in
+                    guard let self else { finish(["ok": false, "error": "AgentEngine unavailable"]); return }
+                    do {
+                        let summary = try await self.evidenceRecorder.stopAsync(recordingID: recID)
+                        store.recordEvent(
+                            actor: "mcp",
+                            action: "record_stop",
+                            target: summary.path,
+                            status: "ok",
+                            detail: "id=\(summary.recordingID) frames=\(summary.frameCount) bytes=\(summary.bytes) durationMs=\(summary.durationMs)",
+                            tokens: 0,
+                            owasp: nil
+                        )
+                        finish(summary.dictionary)
                     } catch {
                         finish(["ok": false, "error": error.localizedDescription])
                     }
@@ -1273,11 +1438,11 @@ final class AgentEngine {
         switch tool {
         case "click_ref", "fill_ref", "select_option", "press_key", "autofill_login":
             return 30
-        case "cdp_navigate", "cdp_create_target", "cdp_reload", "cdp_screenshot", "cdp_print_pdf":
+        case "cdp_navigate", "cdp_create_target", "cdp_reload", "cdp_screenshot", "cdp_print_pdf", "screenshot", "record_stop":
             return 15
         case "navigate", "tab_new", "batch_extract", "filters_update", "handoff_to_human", "wait_for_selector":
             return 12
-        case "cdp_eval", "cdp_get_content":
+        case "cdp_eval", "cdp_get_content", "cdp_set_viewport", "cdp_clear_viewport":
             return 10
         default:
             return 6

@@ -513,17 +513,57 @@ enum KestrelWebScripts {
     })();
     """#
 
-    /// Lightweight console capture bridge forwarding warnings/errors to Agent Drawer Diagnostics.
+    /// Lightweight console capture bridge forwarding bounded, rate-limited warnings/errors to
+    /// Agent Drawer Diagnostics without stalling social media SPAs on large/circular objects.
     static let consoleCaptureJS = #"""
     (() => {
       if (location.protocol === 'kestrel:' || window.__kestrelConsoleHooked) return;
       window.__kestrelConsoleHooked = true;
-      ['warn', 'error'].forEach((lvl) => {
+      const WINDOW_MS = 1000;
+      const MAX_PER_WINDOW = 10;
+      const buckets = {
+        info: { winStart: 0, winCount: 0, lastMsg: '' },
+        error: { winStart: 0, winCount: 0, lastMsg: '' }
+      };
+      const formatArg = (a) => {
+        if (typeof a === 'string') return a.slice(0, 160);
+        if (a === null || a === undefined) return String(a);
+        if (typeof a !== 'object') return String(a).slice(0, 80);
+        if (a instanceof Error) return (a.name + ': ' + (a.message || '')).slice(0, 160);
+        if (typeof Node !== 'undefined' && a instanceof Node) return '[Node ' + (a.nodeName || '') + ']';
+        try {
+          const seen = new WeakSet();
+          return JSON.stringify(a, (_, v) => {
+            if (v && typeof v === 'object') {
+              if (seen.has(v)) return '[Circular]';
+              seen.add(v);
+            }
+            return v;
+          }).slice(0, 160);
+        } catch (_) {
+          return '[Object]';
+        }
+      };
+      ['log', 'info', 'warn', 'error'].forEach((lvl) => {
         const orig = console[lvl];
+        const bucket = (lvl === 'warn' || lvl === 'error') ? buckets.error : buckets.info;
         console[lvl] = function(...args) {
           try {
-            const msg = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ').slice(0, 240);
-            window.webkit?.messageHandlers?.kestrel?.postMessage({ type: 'consoleLog', level: lvl, message: msg, source: location.host });
+            const now = Date.now();
+            if (now - bucket.winStart >= WINDOW_MS) {
+              bucket.winStart = now;
+              bucket.winCount = 0;
+              bucket.lastMsg = '';
+            }
+            if (bucket.winCount < MAX_PER_WINDOW) {
+              const msg = args.slice(0, 6).map(formatArg).join(' ').slice(0, 240);
+              const sig = lvl + ':' + msg;
+              if (sig !== bucket.lastMsg) {
+                bucket.lastMsg = sig;
+                bucket.winCount += 1;
+                window.webkit?.messageHandlers?.kestrel?.postMessage({ type: 'consoleLog', level: lvl, message: msg, source: location.host });
+              }
+            }
           } catch (_) {}
           return orig && orig.apply(console, args);
         };
@@ -532,38 +572,76 @@ enum KestrelWebScripts {
     """#
 
     /// Status-only fetch/XHR capture bridge feeding Agent Drawer Diagnostics and post-action
-    /// verification deltas. Never reads or forwards headers, cookies, or request/response bodies.
+    /// verification deltas. Skips high-frequency binary media chunks & static assets and coalesces
+    /// outbound IPC into bounded batches so social media feeds stay fast and cool.
+    /// Never reads or forwards headers, cookies, or request/response bodies.
     static let networkCaptureJS = #"""
     (() => {
       if (location.protocol === 'kestrel:' || window.__kestrelNetworkHooked) return;
       window.__kestrelNetworkHooked = true;
-      const post = (rawUrl, method, status, source) => {
+      const STATIC_EXT_RE = /\.(?:mp4|m4s|m4a|m4v|ts|webm|aac|mp3|ogg|m3u8|mpd|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|ico|svg)(?:$|\?)/i;
+      const STREAM_PATH_RE = /\/videoplayback\b/i;
+      const MAX_QUEUE = 40;
+      const MAX_BATCH = 20;
+      const FLUSH_MS = 250;
+      let queue = [];
+      let flushTimer = null;
+      let lastKey = '';
+
+      const flush = () => {
+        flushTimer = null;
+        if (!queue.length) return;
+        const batch = queue.splice(0, MAX_BATCH);
+        try {
+          window.webkit?.messageHandlers?.kestrel?.postMessage({
+            type: 'networkEventBatch',
+            events: batch
+          });
+        } catch (_) {}
+        if (queue.length) {
+          flushTimer = setTimeout(flush, FLUSH_MS);
+        }
+      };
+
+      const enqueue = (rawUrl, method, status, source) => {
         try {
           const u = new URL(String(rawUrl || ''), location.href);
           if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+          if (STATIC_EXT_RE.test(u.pathname) || STREAM_PATH_RE.test(u.pathname)) return;
           u.username = '';
           u.password = '';
           u.search = '';
           u.hash = '';
+          const cleanUrl = u.toString().slice(0, 512);
           const m = String(method || 'GET').toUpperCase().slice(0, 12);
           const s = String(status || 'network_error').slice(0, 24);
-          window.webkit?.messageHandlers?.kestrel?.postMessage({
-            type: 'networkEvent',
-            url: u.toString().slice(0, 512),
-            method: m,
-            status: s,
-            source
-          });
+          const key = m + ' ' + s + ' ' + cleanUrl + ' ' + source;
+          if (key === lastKey && queue.length > 0) return;
+          lastKey = key;
+          if (queue.length >= MAX_QUEUE) queue.shift();
+          queue.push({ url: cleanUrl, method: m, status: s, source });
+          if (flushTimer === null) {
+            flushTimer = setTimeout(flush, FLUSH_MS);
+          }
         } catch (_) {}
       };
+
+      window.addEventListener('pagehide', () => {
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        flush();
+      });
+
       if (typeof window.fetch === 'function') {
         const origFetch = window.fetch;
         window.fetch = function(input, init) {
           const rawUrl = (typeof input === 'string' || input instanceof URL) ? String(input) : (input && input.url ? String(input.url) : '');
           const method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
           return origFetch.apply(this, arguments).then(
-            (res) => { post(res && res.url ? res.url : rawUrl, method, res ? res.status : 'network_error', 'fetch'); return res; },
-            (err) => { post(rawUrl, method, err && err.name === 'AbortError' ? 'aborted' : 'network_error', 'fetch'); throw err; }
+            (res) => { enqueue(res && res.url ? res.url : rawUrl, method, res ? res.status : 'network_error', 'fetch'); return res; },
+            (err) => { enqueue(rawUrl, method, err && err.name === 'AbortError' ? 'aborted' : 'network_error', 'fetch'); throw err; }
           );
         };
       }
@@ -582,7 +660,7 @@ enum KestrelWebScripts {
             const report = (st) => {
               if (reported) return;
               reported = true;
-              post(this.responseURL || info.url, info.method, st, 'xhr');
+              enqueue(this.responseURL || info.url, info.method, st, 'xhr');
             };
             this.addEventListener('load', () => report(this.status || 'network_error'), { once: true });
             this.addEventListener('error', () => report('network_error'), { once: true });
@@ -654,11 +732,15 @@ enum KestrelWebScripts {
         document.addEventListener(evt, (e) => {
           const el = e.target;
           if (!isMedia(el)) return;
-          if (evt === 'volumechange' && window.__kestrelMuted === true && !el.muted) {
-            if (el.dataset.__kestrelWasMuted === undefined) {
-              el.dataset.__kestrelWasMuted = '0';
+          if (evt === 'volumechange') {
+            if (window.__kestrelMuted === true && !el.muted) {
+              if (el.dataset.__kestrelWasMuted === undefined) {
+                el.dataset.__kestrelWasMuted = '0';
+              }
+              el.muted = true;
+            } else if (el.paused || el.ended) {
+              return;
             }
-            el.muted = true;
           }
           scheduleEmit();
         }, true);
@@ -967,10 +1049,12 @@ enum KestrelWebScripts {
           savedScroll = { x: window.scrollX || 0, y: window.scrollY || 0 };
         }
         el.setAttribute('data-kestrel-fs-el', '1');
-        let p = el.parentElement;
+        // Walk across ShadowRoot boundaries so Shadow DOM video players (X, Reddit, custom players)
+        // don't get clipped by ancestor transforms/overflow/containment.
+        let p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
         while (p && p !== document.documentElement) {
-          p.setAttribute('data-kestrel-fs-ancestor', '1');
-          p = p.parentElement;
+          if (p.setAttribute) p.setAttribute('data-kestrel-fs-ancestor', '1');
+          p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
         }
         document.documentElement.setAttribute('data-kestrel-fs', '1');
       };
@@ -1155,6 +1239,27 @@ enum KestrelWebScripts {
           requestExit();
         }
       }, true);
+
+      // Release fullscreen if an SPA route change (popstate, hashchange, pushState, replaceState)
+      // detaches the fullscreen element (prevents stuck scroll lock).
+      const checkDetachedFullscreen = () => {
+        if (fsElement && !fsElement.isConnected) {
+          requestExit();
+        }
+      };
+      window.addEventListener('popstate', checkDetachedFullscreen);
+      window.addEventListener('hashchange', checkDetachedFullscreen);
+      if (typeof history !== 'undefined') {
+        ['pushState', 'replaceState'].forEach((fn) => {
+          const orig = history[fn];
+          if (typeof orig !== 'function') return;
+          history[fn] = function() {
+            const ret = orig.apply(this, arguments);
+            if (fsElement) setTimeout(checkDetachedFullscreen, 0);
+            return ret;
+          };
+        });
+      }
 
       // Ensure native window chrome always restores if the page unloads while fullscreen.
       window.addEventListener('pagehide', () => {

@@ -82,6 +82,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     var hosts: [UUID: TabWebViewHost] = [:]
     private var lastRenderedLayout: SplitLayout?
     private var lastRenderedTabIDs: [UUID] = []
+    private var lastPushedRuleListsVersion: Int = -1
     var palette: CommandPaletteController?
     private var peekController: PeekOverlayController?
     private var appearanceObservation: NSKeyValueObservation?
@@ -134,6 +135,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         tabSwitcherHUD?.dismiss()
         readingListPopover?.close()
         if store.isPrivate {
+            let tabIDs = Set(hosts.keys).union(agentEngine.cdpViewportWindows.keys).union(store.tabs.map(\.id))
+            for tabID in tabIDs {
+                agentEngine.cleanupCDPInteractionState(for: tabID)
+            }
+            agentEngine.evidenceRecorder.cancelAll()
+            for tabID in Array(agentEngine.cdpViewportWindows.keys) {
+                agentEngine.closeCDPViewportWindow(for: tabID)
+            }
             for host in hosts.values { host.teardown() }
             hosts.removeAll()
             store.shutdown()
@@ -148,7 +157,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
     func webView(forTabID id: UUID?) -> WKWebView? {
         guard let id else { return activeWebView() }
-        guard let tab = store.tabs.first(where: { $0.id == id }) else { return activeWebView() }
+        guard let tab = store.tabs.first(where: { $0.id == id }) else { return nil }
         return host(for: tab).webView
     }
 
@@ -441,6 +450,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         store.onDirty = { [weak self] flags in self?.handleStoreDirty(flags) }
         store.onCloseTab = { [weak self] tabID in
             guard let self else { return }
+            self.agentEngine.cleanupCDPInteractionState(for: tabID)
+            self.agentEngine.evidenceRecorder.cancelForTab(tabID: tabID)
+            self.agentEngine.closeCDPViewportWindow(for: tabID)
             if self.fullscreenState.owningTabID == tabID {
                 self.requestExitElementFullscreen(tabID: tabID)
             }
@@ -460,6 +472,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         store.hibernationVeto = { [weak self] tabID in
             guard let self else { return true }
             if self.fullscreenState.owningTabID == tabID { return true }
+            if self.agentEngine.cdpViewportWindows[tabID] != nil { return true }
             if !self.store.isPrivate && self.agentEngine.activeTaskCount > 0,
                self.store.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true {
                 return true
@@ -559,21 +572,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
     }
 
-    private func handleStoreDirty(_ flags: StoreDirtyFlags) {
-        if flags.contains(.tabs) || flags.contains(.space) {
-            refreshAll()
-            if flags.contains(.bookmarks) {
-                updateBookmarkIndicator()
-                for host in hosts.values { host.pushBookmarksToInternalPage() }
-            }
-            if flags.contains(.history) {
-                for host in hosts.values where host.webView.url?.fragment == "history" {
-                    host.pushHistoryToInternalPage()
-                }
-            }
-            return
+    private func pushCompiledRuleListsToOpenHostsIfNeeded() {
+        let currentVersion = store.compiledRuleListsVersion
+        guard currentVersion > 0, currentVersion != lastPushedRuleListsVersion else { return }
+        lastPushedRuleListsVersion = currentVersion
+        let ruleLists = store.compiledRuleLists
+        for (tabID, host) in hosts {
+            let hostName = host.webView.url?.host
+                ?? store.tabs.first(where: { $0.id == tabID }).flatMap({ URL(string: $0.urlString)?.host })
+            let enabled = store.isShieldEnabled(for: hostName)
+            host.applyShieldRules(enabled: enabled, ruleLists: ruleLists, version: currentVersion)
         }
-        if flags.contains(.shield) || flags.contains(.agents) {
+    }
+
+    private func handleStoreDirty(_ flags: StoreDirtyFlags) {
+        let refreshedAll = flags.contains(.tabs) || flags.contains(.space)
+        if refreshedAll {
+            refreshAll()
+        }
+        if flags.contains(.shield) {
+            pushCompiledRuleListsToOpenHostsIfNeeded()
+        }
+        if !refreshedAll && (flags.contains(.shield) || flags.contains(.agents)) {
             updateToolbarBadges()
         }
         if isDrawerOpen && (flags.contains(.agents) || flags.contains(.logs) || flags.contains(.handoff)) {
@@ -763,6 +783,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     private func evictHostForHibernation(tabID: UUID) {
+        agentEngine.evidenceRecorder.cancelForTab(tabID: tabID)
+        agentEngine.closeCDPViewportWindow(for: tabID)
         if fullscreenState.owningTabID == tabID {
             requestExitElementFullscreen(tabID: tabID)
         }
@@ -853,6 +875,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         updateToolbarBadges()
     }
 
+    func detachTabForCDPViewport(tabID: UUID) {
+        if fullscreenState.owningTabID == tabID {
+            requestExitElementFullscreen(tabID: tabID)
+        }
+        if lastRenderedTabIDs.contains(tabID) {
+            hosts[tabID]?.webView.removeFromSuperview()
+            lastRenderedTabIDs = []
+        }
+    }
+
+    func restoreTabFromCDPViewport(tabID: UUID) {
+        let shouldReattach = store.activeTabID == tabID || store.splitTabIDs.contains(tabID)
+        if shouldReattach {
+            lastRenderedTabIDs = []
+            refreshAll()
+        }
+    }
+
     @discardableResult
     private func renderActiveWebViews() -> SplitLayout {
         guard let active = store.activeTab else {
@@ -890,17 +930,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
 
         // Preserve WKWebView first responder, active typing, IME, scroll, and constraints when layout hasn't changed.
-        if desiredLayout == lastRenderedLayout && desiredIDs == lastRenderedTabIDs {
+        let renderedIDs = desiredIDs.filter { agentEngine.cdpViewportWindows[$0] == nil }
+        if desiredLayout == lastRenderedLayout && renderedIDs == lastRenderedTabIDs {
             return desiredLayout
         }
         lastRenderedLayout = desiredLayout
-        lastRenderedTabIDs = desiredIDs
+        lastRenderedTabIDs = renderedIDs
 
         webContainer.subviews.forEach { $0.removeFromSuperview() }
 
-        let tabModels = desiredIDs.compactMap { id in store.tabs.first(where: { $0.id == id }) }
+        let tabModels = renderedIDs.compactMap { id in store.tabs.first(where: { $0.id == id }) }
         let views = tabModels.map { tab -> NSView in
             let wv = host(for: tab).webView
+            wv.translatesAutoresizingMaskIntoConstraints = false
             wv.wantsLayer = true
             if desiredLayout != .single && tab.id == active.id {
                 wv.layer?.borderWidth = 1.5
@@ -1138,7 +1180,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
               let hostName = URL(string: tab.urlString)?.host,
               !hostName.isEmpty else { return }
         let enabled = store.toggleShieldForHost(hostName)
-        hosts[tab.id]?.applyShieldRules(enabled: enabled, ruleLists: store.compiledRuleLists)
+        hosts[tab.id]?.applyShieldRules(enabled: enabled, ruleLists: store.compiledRuleLists, version: store.compiledRuleListsVersion)
         hosts[tab.id]?.webView.reload()
         refreshAll()
     }
@@ -1548,19 +1590,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
     }
     func requestOpenNewTab(url: String) { store.openTab(urlString: url) }
-    func requestOpenChildTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID) }
-    func requestOpenBackgroundTab(url: String, parentID: UUID) { store.openTab(urlString: url, parentID: parentID, activate: false) }
+    func requestOpenChildTab(url: String, parentID: UUID) {
+        let parentTab = store.tabs.first(where: { $0.id == parentID })
+        store.openTab(urlString: url, spaceID: parentTab?.spaceID, parentID: parentID, browserContextID: parentTab?.browserContextID)
+    }
+    func requestOpenBackgroundTab(url: String, parentID: UUID) {
+        let parentTab = store.tabs.first(where: { $0.id == parentID })
+        store.openTab(urlString: url, spaceID: parentTab?.spaceID, parentID: parentID, activate: false, browserContextID: parentTab?.browserContextID)
+    }
     func requestCreatePopupWebView(configuration: WKWebViewConfiguration, url: String, parentID: UUID) -> WKWebView? {
         // Defer onChange until popupHost is registered so refreshAll() does not allocate and
         // load a throwaway TabWebViewHost for the same tab ID.
-        let tab = store.openTab(urlString: url, parentID: parentID, notify: false)
+        let parentTab = store.tabs.first(where: { $0.id == parentID })
+        let tab = store.openTab(urlString: url, spaceID: parentTab?.spaceID, parentID: parentID, notify: false, browserContextID: parentTab?.browserContextID)
         let space = store.spaces.first(where: { $0.id == tab.spaceID }) ?? store.activeSpace
         let popupHost = TabWebViewHost(
             tab: tab,
             space: space,
             store: store,
             existingConfig: configuration,
-            webExtensionController: extensionHost.sharedController,
+            webExtensionController: (tab.browserContextID == nil && !store.forceEphemeralStores) ? extensionHost.sharedController : nil,
             actionHandler: self
         )
         hosts[tab.id] = popupHost
@@ -1755,6 +1804,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
     }
 
     func tabDidCommitMainFrameNavigation(tabID: UUID) {
+        agentEngine.clearCDPQueuedFiles(for: tabID)
         if fullscreenState.owningTabID == tabID {
             requestExitElementFullscreen(tabID: tabID)
         }
@@ -1792,6 +1842,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             hosts[ownerID]?.notifyFullscreenResizeInJS()
         }
         executeWindowFullScreenAction(action)
+    }
+
+    func interceptCDPDialog(
+        tabID: UUID,
+        type: String,
+        message: String,
+        defaultPrompt: String?,
+        url: String,
+        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
+    ) -> Bool {
+        agentEngine.interceptCDPDialog(
+            tabID: tabID,
+            type: type,
+            message: message,
+            defaultPrompt: defaultPrompt,
+            url: url,
+            completion: completion
+        )
+    }
+
+    func consumeCDPQueuedFiles(tabID: UUID) -> [URL]? {
+        agentEngine.consumeCDPQueuedFiles(tabID: tabID)
     }
 
     func windowWillExitFullScreen(_ notification: Notification) {

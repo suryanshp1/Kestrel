@@ -244,6 +244,19 @@ html, body {
   letter-spacing: -0.01em;
 }
 
+.ntp-monogram-icon {
+  background: var(--surface-subtle);
+  padding: 6px;
+}
+
+.ntp-favicon {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  object-fit: contain;
+  display: block;
+}
+
 .ntp-tile-label {
   max-width: 100%;
   overflow: hidden;
@@ -662,6 +675,10 @@ html, body {
   padding: 0.72rem 0.95rem;
 }
 
+.k-row-head-3 {
+  grid-template-columns: minmax(11rem, 0.9fr) minmax(0, 2.3fr) auto;
+}
+
 .k-row-title {
   font-weight: 500;
   color: var(--ink);
@@ -801,6 +818,26 @@ html, body {
   margin: 0;
   font-size: 1.02rem;
   font-weight: 560;
+}
+
+.k-section-head-action {
+  align-items: center;
+}
+
+.k-section-head-action > div:first-child {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.k-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+#shield-test-result:empty {
+  display: none;
 }
 
 .k-note {

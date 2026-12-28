@@ -56,6 +56,7 @@ final class FaviconService {
     nonisolated static let maxRedirects = 3
     nonisolated static let maxSourceDimension = 4096
     nonisolated static let targetPixels = 32
+    nonisolated static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
     let isPrivate: Bool
     let cacheDirectory: URL
@@ -66,12 +67,24 @@ final class FaviconService {
     private let session: URLSession
     private let ioQueue = DispatchQueue(label: "dev.kestrel.favicons", qos: .utility)
 
-    nonisolated static var diskCacheDirectory: URL {
+    nonisolated static func resolveDiskCacheDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let raw = environment["KESTREL_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+                .appendingPathComponent("favicons", isDirectory: true)
+        }
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let bundle = Bundle.main.bundleIdentifier ?? "dev.kestrel.browser"
         return base.appendingPathComponent(bundle, isDirectory: true)
             .appendingPathComponent("favicons", isDirectory: true)
+    }
+
+    nonisolated static var diskCacheDirectory: URL {
+        resolveDiskCacheDirectory()
     }
 
     init(isPrivate: Bool, cacheDirectory: URL? = nil) {
@@ -158,6 +171,40 @@ final class FaviconService {
         CGImageDestinationAddImage(dest, cg, nil)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
+    }
+
+    nonisolated static func hostCandidates(for host: String) -> [String] {
+        let normalized = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, normalized.count <= 253 else { return [] }
+        let alt = normalized.hasPrefix("www.") ? String(normalized.dropFirst(4)) : "www.\(normalized)"
+        return alt.isEmpty || alt == normalized ? [normalized] : [normalized, alt]
+    }
+
+    nonisolated private static func isValidPNGData(_ data: Data) -> Bool {
+        guard data.count >= pngSignature.count, data.count <= maxDownloadBytes else { return false }
+        return data.prefix(pngSignature.count).elementsEqual(pngSignature)
+    }
+
+    /// Returns a strictly validated `data:image/png;base64,...` URL from local cache only
+    /// (zero outbound requests; private windows never touch disk).
+    func cachedIconDataURL(forHost host: String) -> String? {
+        for candidate in Self.hostCandidates(for: host) {
+            if !isPrivate, !missingDiskHosts.contains(candidate) {
+                let path = cacheDirectory.appendingPathComponent(Self.cacheFilename(forHost: candidate))
+                if let data = try? Data(contentsOf: path), Self.isValidPNGData(data) {
+                    return "data:image/png;base64," + data.base64EncodedString()
+                }
+                recordMissingDiskHost(candidate)
+            }
+            if let img = memoryCache.object(forKey: candidate as NSString),
+               let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]),
+               Self.isValidPNGData(png) {
+                return "data:image/png;base64," + png.base64EncodedString()
+            }
+        }
+        return nil
     }
 
     func cachedIcon(forHost host: String) -> NSImage? {

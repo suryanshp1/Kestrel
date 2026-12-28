@@ -110,7 +110,7 @@ struct OptimizationTests {
     }
 
     @Test @MainActor func storeCoalescesDirtyFlagsOnMainActor() async {
-        let store = BrowserStore(isPrivate: true)
+        let store = BrowserStore(isPrivate: true, compileRuleListsOnInit: false)
         var batches: [StoreDirtyFlags] = []
         store.onDirty = { flags in batches.append(flags) }
 
@@ -126,6 +126,23 @@ struct OptimizationTests {
         #expect(batches[0].contains(.shield))
         #expect(!batches[0].contains(.tabs))
         #expect(!batches[0].contains(.space))
+        store.shutdown()
+    }
+
+    @Test @MainActor func ruleListsVersionInitializesCleanlyAndTabTracksAppliedVersion() {
+        let store = BrowserStore(isPrivate: true, compileRuleListsOnInit: false)
+        #expect(store.compiledRuleListsVersion == 0)
+        guard let tab = store.activeTab else {
+            Issue.record("expected initial tab")
+            store.shutdown()
+            return
+        }
+        let host = TabWebViewHost(tab: tab, space: store.activeSpace, store: store, actionHandler: nil)
+        #expect(host.lastAppliedRuleListsVersion == 0)
+        host.applyShieldRules(enabled: true, ruleLists: [], version: 3)
+        #expect(host.lastAppliedRuleListsVersion == 3)
+        #expect(host.lastAppliedShieldEnabled == true)
+        host.teardown()
         store.shutdown()
     }
 

@@ -61,13 +61,15 @@ pub const DEFAULT_FILTER_RULES: &str = r#"! Kestrel Default 3-Layer Shield Pack 
 ||newrelic.com^
 ||bam.nr-data.net^
 ||bugsnag.com^
-||connect.facebook.net^
-||pixel.facebook.com^
-||analytics.tiktok.com^
-||ads-twitter.com^
-||ads.linkedin.com^
-||px.ads.linkedin.com^
-||snap.licdn.com^
+||connect.facebook.net^$third-party
+@@||connect.facebook.net^$domain=facebook.com|instagram.com|messenger.com|threads.net|threads.com|fb.com
+||pixel.facebook.com^$third-party
+||analytics.tiktok.com^$third-party
+||ads-twitter.com^$third-party
+||ads.linkedin.com^$third-party
+||px.ads.linkedin.com^$third-party
+||snap.licdn.com^$third-party
+@@||snap.licdn.com^$domain=linkedin.com|licdn.com
 ||bat.bing.com^
 ||tr.outbrain.com^
 ||trc.taboola.com^
@@ -156,61 +158,146 @@ pub const DEFAULT_SCRIPTLET_JS: &str = r#"(() => {
 
   const host = (location.hostname || '').toLowerCase();
 
-  // YouTube pre-roll / mid-roll acceleration & enforcement dismissal (debounced to avoid CPU burn).
+  // YouTube pre-roll / mid-roll acceleration & enforcement dismissal.
+  // Event-driven with zero background-tab polling so feeds and idle tabs stay cool.
   if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
     let ytScheduled = false;
+    let ytAdPollTimer = null;
     let ytNeedDialogSweep = true;
+
+    const isWatchRoute = () => {
+      const p = location.pathname || '';
+      return p === '/watch' || p.startsWith('/shorts/') || p.startsWith('/live/');
+    };
+
+    const stopAdPoll = () => {
+      if (ytAdPollTimer !== null) {
+        clearInterval(ytAdPollTimer);
+        ytAdPollTimer = null;
+      }
+    };
+
     const sweepYouTube = () => {
       ytScheduled = false;
+      if (document.hidden) {
+        stopAdPoll();
+        return;
+      }
       try {
-        const player = document.querySelector('.html5-video-player');
-        const video = document.querySelector('video.html5-main-video');
+        const player = isWatchRoute() ? document.querySelector('.html5-video-player') : null;
         const adShowing = !!(player && player.classList.contains('ad-showing'));
+        const video = adShowing ? document.querySelector('video.html5-main-video') : null;
         if (adShowing && video) {
           video.muted = true;
-          if (Number.isFinite(video.duration) && video.duration > 0) {
+          if (Number.isFinite(video.duration) && video.duration >= 1) {
             video.currentTime = Math.max(0, video.duration - 0.1);
           }
           const skip = document.querySelector(
             '.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button'
           );
           if (skip && typeof skip.click === 'function') skip.click();
+          if (ytAdPollTimer === null) {
+            ytAdPollTimer = setInterval(sweepYouTube, 500);
+          }
+        } else {
+          stopAdPoll();
         }
         if (ytNeedDialogSweep || adShowing) {
           ytNeedDialogSweep = false;
-          document.querySelectorAll('ytd-enforcement-message-view-model, tp-yt-paper-dialog').forEach((el) => {
-            if (el.textContent && /ad\s*blocker|allow\s*youtube\s*ads/i.test(el.textContent)) {
-              el.remove();
-              if (video && video.paused) video.play().catch(() => {});
-            }
+          document.querySelectorAll('ytd-enforcement-message-view-model').forEach((el) => {
+            const dialog = el.closest ? el.closest('tp-yt-paper-dialog') : null;
+            (dialog || el).remove();
+            const v = document.querySelector('video.html5-main-video');
+            if (v && v.paused) v.play().catch(() => {});
           });
         }
       } catch (_) {}
     };
+
+    let observedPlayer = null;
+    const playerObs = new MutationObserver((mutations) => {
+      if (document.hidden) return;
+      for (const m of mutations) {
+        if (m.type === 'attributes' && m.target && m.target.classList && m.target.classList.contains('ad-showing')) {
+          scheduleSweep(null);
+          return;
+        }
+      }
+    });
+    const attachPlayerObserver = () => {
+      if (!isWatchRoute()) {
+        if (observedPlayer) {
+          playerObs.disconnect();
+          observedPlayer = null;
+        }
+        return;
+      }
+      const p = document.querySelector('.html5-video-player');
+      if (p && p !== observedPlayer) {
+        playerObs.disconnect();
+        observedPlayer = p;
+        playerObs.observe(p, { attributes: true, attributeFilter: ['class'] });
+      }
+    };
+
     const scheduleSweep = (mutations) => {
+      if (document.hidden) return;
       if (mutations) {
+        let relevant = false;
+        let checkPlayer = false;
         for (const m of mutations) {
-          for (const n of m.addedNodes) {
-            if (n.nodeType === 1) {
-              const tag = n.tagName;
-              if (tag === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL' || tag === 'TP-YT-PAPER-DIALOG') {
-                ytNeedDialogSweep = true;
-                break;
+          if (m.type === 'childList') {
+            for (const n of m.addedNodes) {
+              if (n.nodeType === 1) {
+                const tag = n.tagName;
+                if (tag === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL' || tag === 'TP-YT-PAPER-DIALOG') {
+                  ytNeedDialogSweep = true;
+                  relevant = true;
+                  break;
+                }
+                if (tag === 'YTD-WATCH-FLEXY') {
+                  checkPlayer = true;
+                  relevant = true;
+                  break;
+                }
+                if (!observedPlayer && isWatchRoute() && n.querySelector && n.querySelector('.html5-video-player')) {
+                  checkPlayer = true;
+                  relevant = true;
+                  break;
+                }
               }
             }
           }
-          if (ytNeedDialogSweep) break;
+          if (relevant) break;
         }
+        if (checkPlayer) attachPlayerObserver();
+        if (!relevant) return;
+      } else {
+        attachPlayerObserver();
       }
       if (ytScheduled) return;
       ytScheduled = true;
-      setTimeout(sweepYouTube, 250);
+      setTimeout(sweepYouTube, 200);
     };
+
     const obs = new MutationObserver(scheduleSweep);
     if (document.documentElement) {
-      obs.observe(document.documentElement, { childList: true, subtree: true });
+      obs.observe(document.documentElement, {
+        childList: true,
+        subtree: true
+      });
     }
-    setInterval(() => scheduleSweep(null), 1000);
+    window.addEventListener('yt-navigate-finish', () => { ytNeedDialogSweep = true; scheduleSweep(null); });
+    window.addEventListener('popstate', () => scheduleSweep(null));
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopAdPoll();
+      else scheduleSweep(null);
+    });
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => scheduleSweep(null), { once: true });
+    } else {
+      scheduleSweep(null);
+    }
   }
 
   // Cookie banner auto-reject (clicks explicit reject/necessary-only controls only).
@@ -842,6 +929,48 @@ mod tests {
         let c = get_cosmetic_resources("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
         assert!(c.css.contains("ytd-ad-slot-renderer") || c.hide_selector_count > 0);
         assert!(c.scriptlet_js.contains("kestrelShieldActive"));
+        assert!(c.scriptlet_js.contains("document.hidden"));
+        assert!(c.scriptlet_js.contains("video.duration >= 1"));
+        assert!(c.scriptlet_js.contains("playerObs.observe(p, { attributes: true, attributeFilter: ['class'] })"));
+        assert!(!c.scriptlet_js.contains("obs.observe(document.documentElement, {\n        childList: true,\n        subtree: true,\n        attributes: true"));
+    }
+
+    #[test]
+    fn blocks_social_trackers_third_party_without_breaking_first_party() {
+        let third_party = check_url(
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "https://news.example.com/article",
+            "script",
+        );
+        assert!(third_party.blocked, "Expected third-party Facebook pixel/SDK blocked");
+
+        let fb_first_party = check_url(
+            "https://connect.facebook.net/en_US/sdk.js",
+            "https://www.facebook.com/",
+            "script",
+        );
+        assert!(!fb_first_party.blocked, "Expected Meta SDK allowed on facebook.com");
+
+        let ig_first_party = check_url(
+            "https://connect.facebook.net/en_US/sdk.js",
+            "https://www.instagram.com/",
+            "script",
+        );
+        assert!(!ig_first_party.blocked, "Expected Meta SDK allowed on instagram.com");
+
+        let li_third_party = check_url(
+            "https://snap.licdn.com/li.lms-analytics/insight.min.js",
+            "https://news.example.com/article",
+            "script",
+        );
+        assert!(li_third_party.blocked, "Expected third-party LinkedIn insight tag blocked");
+
+        let li_first_party = check_url(
+            "https://snap.licdn.com/li.lms-analytics/insight.min.js",
+            "https://www.linkedin.com/feed/",
+            "script",
+        );
+        assert!(!li_first_party.blocked, "Expected LinkedIn CDN asset allowed on linkedin.com");
     }
 
     #[test]

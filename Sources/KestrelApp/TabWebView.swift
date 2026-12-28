@@ -169,6 +169,76 @@ private struct TLSEvaluationResult: Sendable {
     let errorReason: String?
 }
 
+/// Lightweight compatibility policies for real-time social, messaging, and streaming web apps.
+enum SocialMediaCompat {
+    /// Hosts that rely on live WebSocket keepalives, WebRTC voice/stage sessions, or incoming
+    /// call chimes where aggressive background JS timer throttling degrades functionality.
+    private nonisolated static let unthrottledHosts: Set<String> = [
+        "web.whatsapp.com",
+        "discord.com",
+        "app.slack.com",
+        "web.telegram.org",
+        "messenger.com",
+        "www.messenger.com",
+        "teams.microsoft.com",
+        "meet.google.com",
+        "twitch.tv",
+        "www.twitch.tv",
+        "music.youtube.com",
+        "open.spotify.com",
+    ]
+
+    nonisolated static func shouldAvoidTimerThrottle(urlString: String) -> Bool {
+        guard let host = URL(string: urlString)?.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        return unthrottledHosts.contains(host) || host.hasSuffix(".slack.com")
+    }
+
+    nonisolated static func isAllowedExternalContactScheme(_ scheme: String?) -> Bool {
+        guard let s = scheme?.lowercased() else { return false }
+        return s == "mailto" || s == "tel" || s == "sms"
+    }
+
+    nonisolated static func shouldOpenExternalContactLink(
+        scheme: String?,
+        isUserLinkActivation: Bool,
+        isAgentOwned: Bool,
+        isLockdown: Bool
+    ) -> Bool {
+        isUserLinkActivation
+            && !isAgentOwned
+            && !isLockdown
+            && isAllowedExternalContactScheme(scheme)
+    }
+}
+
+/// Lightweight fixed-window rate limiter enforced natively in `TabRPCDispatcher`
+/// so untrusted `.page` scripts cannot bypass JS-side caps via direct `messageHandlers` calls.
+struct FixedWindowRateLimiter {
+    let windowSeconds: TimeInterval
+    let maxPerWindow: Int
+    private var windowStart: Date = .distantPast
+    private var count: Int = 0
+
+    init(windowSeconds: TimeInterval = 1.0, maxPerWindow: Int) {
+        self.windowSeconds = windowSeconds
+        self.maxPerWindow = max(1, maxPerWindow)
+    }
+
+    mutating func allow(cost: Int = 1, now: Date = Date()) -> Int {
+        guard cost > 0 else { return 0 }
+        if now.timeIntervalSince(windowStart) >= windowSeconds {
+            windowStart = now
+            count = 0
+        }
+        let remaining = max(0, maxPerWindow - count)
+        let granted = min(cost, remaining)
+        count += granted
+        return granted
+    }
+}
+
 /// Manages a single tab's WKWebView with 3-layer adblock, W3C WebMCP, Shift+Click Peek,
 /// Widevine native-app fallback, JS dialogs, file uploads, downloads, error pages, and Lockdown mode.
 @MainActor
@@ -258,6 +328,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var tlsCertificatesByHost: [String: SiteCertificateSummary] = [:]
     private var tlsCertificateOrder: [String] = []
     private var pendingMainFrameEndpoint: TLSEndpoint?
+    private var pendingInternalLoadURL: String?
     private var lastMainFrameMIMEType: String?
     private var lastMainFrameMIMEURL: URL?
     private var lastTLSInterstitial: (endpoint: TLSEndpoint, expiresAt: Date)?
@@ -266,6 +337,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var lastMediaStateEmitAt: Date = .distantPast
     private var pendingMediaPlaying: Bool?
     private var mediaStateTrailingTask: Task<Void, Never>?
+    private(set) var lastAppliedShieldEnabled: Bool?
+    private(set) var lastAppliedRuleListsVersion: Int = -1
+    var consoleRateLimiter = FixedWindowRateLimiter(windowSeconds: 1.0, maxPerWindow: 15)
+    var networkEventRateLimiter = FixedWindowRateLimiter(windowSeconds: 1.0, maxPerWindow: 60)
     private var loadWaiters: [(id: UUID, timeout: Task<Void, Never>, cont: CheckedContinuation<Bool, Never>)] = []
 
     nonisolated static func shouldAutoRetryCrash(
@@ -333,6 +408,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func cancelPendingLoadWaiters() {
         isCurrentlyLoading = false
+        pendingInternalLoadURL = nil
         store?.setTabLoading(id: tabID, isLoading: false)
         let waiters = loadWaiters
         loadWaiters.removeAll()
@@ -344,6 +420,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     private func resolveAllLoadWaiters(succeeded: Bool) {
         isCurrentlyLoading = false
+        pendingInternalLoadURL = nil
         hasCompletedAnyLoad = true
         lastLoadSucceeded = succeeded
         store?.setTabLoading(id: tabID, isLoading: false)
@@ -377,7 +454,11 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let isPopupConfig = (existingConfig != nil)
         let config = existingConfig ?? WKWebViewConfiguration()
         if !isPopupConfig {
-            config.websiteDataStore = store.dataStore(for: space)
+            if let ctxID = tab.browserContextID, !ctxID.isEmpty, ctxID != "kestrel-default-context" {
+                config.websiteDataStore = store.dataStore(forContextID: ctxID)
+            } else {
+                config.websiteDataStore = store.dataStore(for: space)
+            }
         }
         // WebKit clones the opener's WKWebViewConfiguration for window.open() / target="_blank"
         // popups with `kestrel` already registered. Re-registering throws an uncatchable Obj-C
@@ -403,15 +484,20 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             config.applicationNameForUserAgent = KestrelUserAgent.applicationNameForUserAgent
         }
         if !isPopupConfig {
-            // Throttle background JS timers/rendering on human tabs to cut idle CPU & battery use;
-            // keep agent-owned tabs unthrottled so automated DOM/network waits don't stall.
-            config.preferences.inactiveSchedulingPolicy = tab.isAgentOwned ? .none : .throttle
+            // Throttle background JS timers/rendering on standard human tabs to cut idle CPU & battery use;
+            // keep agent-owned and real-time messaging/streaming tabs unthrottled so waits, WebSockets,
+            // WebRTC voice, and incoming call chimes don't stall.
+            let unthrottled = tab.isAgentOwned || SocialMediaCompat.shouldAvoidTimerThrottle(urlString: tab.urlString)
+            config.preferences.inactiveSchedulingPolicy = unthrottled ? .none : .throttle
             config.preferences.isElementFullscreenEnabled = true
+            config.preferences.isSiteSpecificQuirksModeEnabled = true
+            config.allowsAirPlayForMediaPlayback = true
+            config.allowsInlinePredictions = true
         }
         let initialHost = URL(string: tab.urlString)?.host
         let initialCustom = store.siteCustomization(forHost: initialHost)
         config.defaultWebpagePreferences.allowsContentJavaScript = !(tab.isLockdown || initialCustom.blockJS)
-        if !isPopupConfig, !space.isEphemeral, #available(macOS 15.4, *),
+        if !isPopupConfig, !space.isEphemeral, tab.browserContextID == nil, !store.forceEphemeralStores, #available(macOS 15.4, *),
            let extCtrl = webExtensionController as? WKWebExtensionController {
             config.webExtensionController = extCtrl
         }
@@ -479,7 +565,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
 
         let host = URL(string: tab.urlString)?.host
-        let rules = store.isShieldEnabled(for: host) ? store.compiledRuleLists : []
+        let shieldOn = store.isShieldEnabled(for: host)
+        self.lastAppliedShieldEnabled = shieldOn
+        self.lastAppliedRuleListsVersion = store.compiledRuleListsVersion
+        let rules = shieldOn ? store.compiledRuleLists : []
         Self.attachScripts(to: config.userContentController, handler: self, ruleLists: rules, shieldWorld: shieldWorld)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -530,11 +619,30 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
     }
 
-    func applyShieldRules(enabled: Bool, ruleLists: [WKContentRuleList]) {
+    func applyShieldRules(enabled: Bool, ruleLists: [WKContentRuleList], version: Int? = nil) {
+        lastAppliedShieldEnabled = enabled
+        if let version {
+            lastAppliedRuleListsVersion = version
+        }
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
         if enabled {
             for list in ruleLists { controller.add(list) }
+        }
+    }
+
+    private func reconcileShieldAndSchedulingPolicy(for url: URL?) {
+        guard let store else { return }
+        let desiredShield = store.isShieldEnabled(for: url?.host)
+        if lastAppliedShieldEnabled != desiredShield || lastAppliedRuleListsVersion != store.compiledRuleListsVersion {
+            applyShieldRules(enabled: desiredShield, ruleLists: store.compiledRuleLists, version: store.compiledRuleListsVersion)
+        }
+        let isAgent = store.tabs.first(where: { $0.id == tabID })?.isAgentOwned ?? false
+        let urlString = url?.absoluteString ?? ""
+        let unthrottled = isAgent || SocialMediaCompat.shouldAvoidTimerThrottle(urlString: urlString)
+        let desiredPolicy: WKPreferences.InactiveSchedulingPolicy = unthrottled ? .none : .throttle
+        if webView.configuration.preferences.inactiveSchedulingPolicy != desiredPolicy {
+            webView.configuration.preferences.inactiveSchedulingPolicy = desiredPolicy
         }
     }
 
@@ -648,7 +756,43 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let h = url.host?.lowercased(), let appName = KestrelTheme.widevineAppHints[h] {
             actionHandler?.suggestNativeApp(appName: appName, url: url)
         }
+        // Handle same-document kestrel:// fragment switches via JS hashchange instead of
+        // calling webView.load() (custom-scheme fragment loads can stall didFinish / leave
+        // the active panel stuck on the previous view).
+        if url.scheme?.lowercased() == "kestrel",
+           let current = webView.url,
+           current.scheme?.lowercased() == "kestrel",
+           current.host?.lowercased() == url.host?.lowercased(),
+           current.path == url.path {
+            let frag = url.fragment ?? ""
+            let fragJSON = (try? JSONSerialization.data(withJSONObject: [frag]))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+            let js = """
+            (() => {
+              const f = (\(fragJSON))[0];
+              if (f) {
+                const target = '#' + f;
+                if (location.hash === target) {
+                  window.dispatchEvent(new HashChangeEvent('hashchange'));
+                } else {
+                  location.hash = target;
+                }
+              } else {
+                if (history && history.replaceState) history.replaceState(null, '', location.pathname);
+                window.dispatchEvent(new HashChangeEvent('hashchange'));
+              }
+            })()
+            """
+            let nextTitle = Self.internalDashboardTitle(for: url.absoluteString, isPrivate: store?.isPrivate == true)
+            pendingInternalLoadURL = nil
+            store?.updateTab(id: tabID, url: url.absoluteString, title: nextTitle)
+            actionHandler?.tabDidUpdate(tabID: tabID)
+            webView.evaluateJavaScript(js, completionHandler: nil)
+            resolveAllLoadWaiters(succeeded: true)
+            return
+        }
         pendingMainFrameEndpoint = TLSEndpoint.from(url: url)
+        pendingInternalLoadURL = url.scheme?.lowercased() == "kestrel" ? url.absoluteString : nil
         lastTLSInterstitial = nil
         isCurrentlyLoading = true
         hasCompletedAnyLoad = false
@@ -915,6 +1059,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
         // Do NOT clear lastTLSInterstitial here: loadHTMLString fires didCommit for the
         // diagnostic interstitial itself before WebKit delivers the cancelled provisional error.
+        reconcileShieldAndSchedulingPolicy(for: webView.url)
         actionHandler?.tabDidCommitMainFrameNavigation(tabID: tabID)
         guard let currentURL = webView.url?.absoluteString else { return }
         if currentURL.hasPrefix("kestrel://") {
@@ -955,12 +1100,27 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
     }
 
+    nonisolated static func internalDashboardTitle(for urlString: String, isPrivate: Bool) -> String {
+        if isPrivate && urlString == "kestrel://start" {
+            return "Private Tab"
+        }
+        return BrowserStore.friendlyDashboardTitle(for: urlString)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let currentURL = webView.url?.absoluteString ?? ""
+        if currentURL == "about:blank", pendingInternalLoadURL != nil {
+            // Stale about:blank load completing while a kestrel:// navigation is still pending.
+            return
+        }
         if !currentURL.isEmpty && currentURL != "about:blank" {
             lastFailedURL = nil
         }
-        if !currentURL.isEmpty {
+        if currentURL.hasPrefix("kestrel://") {
+            pendingInternalLoadURL = nil
+            let derivedTitle = Self.internalDashboardTitle(for: currentURL, isPrivate: store?.isPrivate == true)
+            store?.updateTab(id: tabID, url: currentURL, title: derivedTitle)
+        } else if !currentURL.isEmpty {
             store?.updateTab(id: tabID, url: currentURL, title: webView.title)
         } else {
             store?.updateTab(id: tabID, title: webView.title)
@@ -1110,10 +1270,10 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         resolveAllLoadWaiters(succeeded: false)
     }
 
-    private func validatedExternalURL(for url: URL, sourceURL: String?) -> String? {
+    private func validatedExternalURL(for url: URL, sourceURL: String?, resourceType: String = "document") -> String? {
         let s = url.absoluteString
         if store?.isShieldEnabled(for: url.host) == true, let src = sourceURL, !src.isEmpty {
-            let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: "document")
+            let check = KestrelCoreBridge.checkShieldURL(url: s, sourceURL: src, type: resourceType)
             if check.blocked {
                 store?.updateTab(id: tabID, incrementBlocked: 1)
                 store?.recordShieldBlock(url: s, rule: check.filter ?? "adblock-rust rule", layer: "Layer 1", latencyUs: check.latency_us)
@@ -1200,7 +1360,26 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             }
         }
 
-        guard let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) else {
+        // Hand off explicit human clicks on mailto:/tel:/sms: links (e.g. social bios/profiles) to macOS;
+        // block in agent-owned and Lockdown tabs to prevent host app launches outside the sandbox.
+        let currentTab = store?.tabs.first(where: { $0.id == tabID })
+        if SocialMediaCompat.shouldOpenExternalContactLink(
+            scheme: url.scheme,
+            isUserLinkActivation: navigationAction.navigationType == .linkActivated,
+            isAgentOwned: currentTab?.isAgentOwned ?? false,
+            isLockdown: currentTab?.isLockdown ?? false
+        ) {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+
+        let isSubFrame = (navigationAction.targetFrame?.isMainFrame == false)
+        guard let allowedURL = validatedExternalURL(
+            for: url,
+            sourceURL: webView.url?.absoluteString,
+            resourceType: isSubFrame ? "sub_frame" : "document"
+        ) else {
             decisionHandler(.cancel)
             return
         }
@@ -1210,7 +1389,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
         if navigationAction.targetFrame?.isMainFrame == true {
-            pendingMainFrameEndpoint = TLSEndpoint.from(url: URL(string: allowedURL) ?? url)
+            let nextURL = URL(string: allowedURL) ?? url
+            // Apply WebKit content rule lists before the main frame commits so first subresources
+            // are blocked; timer scheduling is reconciled on didCommit (avoids mutating state on
+            // cancelled navigations, downloads, or 204 responses).
+            if let store {
+                let desiredShield = store.isShieldEnabled(for: nextURL.host)
+                if lastAppliedShieldEnabled != desiredShield || lastAppliedRuleListsVersion != store.compiledRuleListsVersion {
+                    applyShieldRules(enabled: desiredShield, ruleLists: store.compiledRuleLists, version: store.compiledRuleListsVersion)
+                }
+            }
+            pendingMainFrameEndpoint = TLSEndpoint.from(url: nextURL)
         }
         decisionHandler(.allow)
     }
@@ -1364,20 +1553,48 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     // Standard JS dialogs (alert / confirm / prompt)
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable () -> Void) {
-        let alert = NSAlert()
-        alert.messageText = frame.request.url?.host ?? "Page alert"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        if let win = webView.window {
-            alert.beginSheetModal(for: win) { _ in completionHandler() }
-        } else {
-            alert.runModal()
-            completionHandler()
+    // Use the async WKUIDelegate requirement for alert(): Swift 6.2 CLT emits the exact
+    // Obj-C selector without the completionHandler @MainActor @Sendable mismatch that
+    // silently dropped alert() dispatch in release builds.
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if store?.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true,
+               actionHandler?.interceptCDPDialog(
+                   tabID: tabID,
+                   type: "alert",
+                   message: message,
+                   defaultPrompt: nil,
+                   url: frame.request.url?.absoluteString ?? webView.url?.absoluteString ?? "",
+                   completion: { _, _ in cont.resume() }
+               ) == true {
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = frame.request.url?.host ?? "Page alert"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            if let win = webView.window {
+                alert.beginSheetModal(for: win) { _ in cont.resume() }
+            } else {
+                alert.runModal()
+                cont.resume()
+            }
         }
     }
 
+    @objc(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:)
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {
+        if store?.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true,
+           actionHandler?.interceptCDPDialog(
+               tabID: tabID,
+               type: "confirm",
+               message: message,
+               defaultPrompt: nil,
+               url: frame.request.url?.absoluteString ?? webView.url?.absoluteString ?? "",
+               completion: { accept, _ in completionHandler(accept) }
+           ) == true {
+            return
+        }
         let alert = NSAlert()
         alert.messageText = frame.request.url?.host ?? "Confirm"
         alert.informativeText = message
@@ -1390,7 +1607,21 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
     }
 
+    @objc(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:)
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (String?) -> Void) {
+        if store?.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true,
+           actionHandler?.interceptCDPDialog(
+               tabID: tabID,
+               type: "prompt",
+               message: prompt,
+               defaultPrompt: defaultText,
+               url: frame.request.url?.absoluteString ?? webView.url?.absoluteString ?? "",
+               completion: { accept, promptText in
+                   completionHandler(accept ? (promptText ?? defaultText ?? "") : nil)
+               }
+           ) == true {
+            return
+        }
         let alert = NSAlert()
         alert.messageText = frame.request.url?.host ?? "Prompt"
         alert.informativeText = prompt
@@ -1411,6 +1642,16 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     // File upload <input type="file">
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
+        if store?.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true {
+            if let urls = actionHandler?.consumeCDPQueuedFiles(tabID: tabID) {
+                let selected = parameters.allowsMultipleSelection ? urls : Array(urls.prefix(1))
+                completionHandler(selected.isEmpty ? nil : selected)
+                return
+            }
+            // Never hang on a native NSOpenPanel for an agent-owned tab.
+            completionHandler(nil)
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = parameters.allowsDirectories
@@ -1629,4 +1870,13 @@ protocol TabHostActionDelegate: AnyObject {
     func requestChooseDownloadFolder(completion: @escaping @MainActor (URL?) -> Void)
     func requestRetryDownload(id: UUID)
     func requestExportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void)
+    func interceptCDPDialog(
+        tabID: UUID,
+        type: String,
+        message: String,
+        defaultPrompt: String?,
+        url: String,
+        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
+    ) -> Bool
+    func consumeCDPQueuedFiles(tabID: UUID) -> [URL]?
 }
