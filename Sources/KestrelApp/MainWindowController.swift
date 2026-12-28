@@ -1031,13 +1031,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
                 permissions: [:]
             )
         }
+        let activeURLString = hosts[tab.id]?.webView.url?.absoluteString ?? tab.urlString
         let hostName = hosts[tab.id]?.webView.url?.host ?? URL(string: tab.urlString)?.host
+        let originKey = BrowserStore.normalizePermissionOrigin(urlString: activeURLString)
+        let savedPerms = originKey.map { store.sitePermissions(forOrigin: $0) } ?? [:]
         return SiteInfoSnapshot.build(
-            urlString: tab.urlString,
+            urlString: activeURLString,
             isShieldEnabled: store.isShieldEnabled(for: hostName),
             isLockdown: tab.isLockdown,
             certificateSummary: hosts[tab.id]?.certificateSummary(forHost: hostName),
-            permissions: store.sitePermissions(forHost: hostName),
+            permissions: savedPerms,
             customization: store.siteCustomization(forHost: hostName)
         )
     }
@@ -1074,7 +1077,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             }
             pop.onResetPermissions = { [weak self] host in
                 guard let self else { return }
-                self.store.resetSitePermissions(forHost: host)
+                let activeURL = self.store.activeTab.flatMap { self.hosts[$0.id]?.webView.url?.absoluteString ?? $0.urlString }
+                if let originKey = BrowserStore.normalizePermissionOrigin(urlString: activeURL),
+                   URL(string: originKey)?.host?.lowercased() == host.lowercased() {
+                    self.store.resetSitePermissions(forOrigin: originKey)
+                } else {
+                    self.store.resetSitePermissions(forHost: host)
+                }
                 self.store.recordEvent(actor: "privacy", action: "reset_permissions", target: host, status: "ok", detail: "Cleared saved site permissions", tokens: 0, owasp: nil)
                 self.siteInfoPopover?.update(snapshot: self.buildActiveSiteInfoSnapshot())
                 self.siteInfoPopover?.setFeedback("Permissions reset for \(host).")

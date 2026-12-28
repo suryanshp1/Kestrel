@@ -7,13 +7,53 @@ import WebKit
 @Suite("Live User Scenario QA Probes", .serialized)
 @MainActor
 struct TmpUserScenarioTests {
-    private func startLoopbackServer(directory: String) throws -> (Process, Int) {
+    private static let fixtureHTML = """
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><title>Kestrel QA Fixture</title></head>
+    <body>
+    <script>
+      window.__kestrelRunAutoProbes = async () => {
+        const data = {
+          isSecureContext: window.isSecureContext,
+          geolocationAPI: !!navigator.geolocation,
+          mediaDevicesAPI: !!navigator.mediaDevices,
+          getUserMediaAPI: typeof navigator.mediaDevices?.getUserMedia === 'function',
+          getDisplayMediaAPI: typeof navigator.mediaDevices?.getDisplayMedia === 'function',
+          enumerateDevicesAPI: typeof navigator.mediaDevices?.enumerateDevices === 'function',
+          notificationAPI: typeof Notification !== 'undefined',
+          clipboardAPI: !!navigator.clipboard,
+          fullscreenEnabled: !!document.fullscreenEnabled,
+          rtcPeerConnection: typeof RTCPeerConnection === 'function',
+          webMCP: typeof document.modelContext === 'object' && !!document.modelContext,
+          permissionsAPI: typeof navigator.permissions?.query === 'function'
+        };
+        if (navigator.permissions?.query) {
+          data.permissionsStates = {};
+          for (const name of ['geolocation', 'camera', 'microphone', 'notifications']) {
+            try {
+              data.permissionsStates[name] = (await navigator.permissions.query({ name })).state;
+            } catch (e) {
+              data.permissionsStates[name] = 'unsupported:' + e.name;
+            }
+          }
+        }
+        return data;
+      };
+    </script>
+    </body></html>
+    """
+
+    private func startLoopbackServer() throws -> (Process, Int, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-qa-fixture-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Self.fixtureHTML.write(to: dir.appendingPathComponent("user-scenarios.html"), atomically: true, encoding: .utf8)
+
         let server = Process()
         server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         server.arguments = ["-c", """
 import http.server, socketserver
 class Q(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *a, **kw): super().__init__(*a, directory=\(String(reflecting: directory)), **kw)
+    def __init__(self, *a, **kw): super().__init__(*a, directory=\(String(reflecting: dir.path)), **kw)
     def log_message(self, *a): pass
 with socketserver.TCPServer(("127.0.0.1", 0), Q) as httpd:
     print(httpd.server_address[1], flush=True)
@@ -25,7 +65,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Q) as httpd:
         let portData = pipe.fileHandleForReading.availableData
         let portStr = String(data: portData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let port = try #require(Int(portStr), "Expected ephemeral port, got '\(portStr)'")
-        return (server, port)
+        return (server, port, dir)
     }
 
     private func evalAsyncJSON(_ webView: WKWebView, _ body: String) async throws -> String {
@@ -42,10 +82,11 @@ with socketserver.TCPServer(("127.0.0.1", 0), Q) as httpd:
     }
 
     @Test func liveWebKitAPIAndPermissionsMatrix() async throws {
-        let htmlPath = "/Users/surajpandey/.gemini/antigravity/brain/1bd11fc2-e802-436f-b5d2-84874c1cc6df/scratch/user-scenarios.html"
-        let scratchDir = URL(fileURLWithPath: htmlPath).deletingLastPathComponent().path
-        let (server, port) = try startLoopbackServer(directory: scratchDir)
-        defer { server.terminate() }
+        let (server, port, dir) = try startLoopbackServer()
+        defer {
+            server.terminate()
+            try? FileManager.default.removeItem(at: dir)
+        }
 
         let url = "http://127.0.0.1:\(port)/user-scenarios.html"
         let store = BrowserStore(isPrivate: true)
@@ -56,136 +97,73 @@ with socketserver.TCPServer(("127.0.0.1", 0), Q) as httpd:
 
         host.load(urlString: url)
         let loaded = await host.awaitLoadCompletion(timeoutSeconds: 10)
-        #expect(loaded, "Expected local QA page to finish loading")
+        #expect(loaded, "Expected local QA fixture to finish loading")
 
         let probeJSON = try await evalAsyncJSON(host.webView, "return await window.__kestrelRunAutoProbes().then(d => JSON.stringify(d));")
-        print("LIVE_WEBKIT_PROBES=\(probeJSON)")
-
         let data = try #require(probeJSON.data(using: String.Encoding.utf8))
         let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(obj["isSecureContext"] as? Bool == true)
         #expect(obj["geolocationAPI"] as? Bool == true)
         #expect(obj["mediaDevicesAPI"] as? Bool == true)
         #expect(obj["getUserMediaAPI"] as? Bool == true)
+        #expect(obj["getDisplayMediaAPI"] as? Bool == true)
         #expect(obj["clipboardAPI"] as? Bool == true)
         #expect(obj["fullscreenEnabled"] as? Bool == true)
         #expect(obj["webMCP"] as? Bool == true)
 
-        // Check geolocation & media on insecure non-loopback HTTP context
+        // Check insecure non-loopback HTTP context gates mediaDevices & clipboard
         let insecureHost = TabWebViewHost(tab: tab, space: store.activeSpace, store: store, actionHandler: nil)
         defer { insecureHost.teardown() }
         insecureHost.webView.loadHTMLString("<!doctype html><html><body>insecure</body></html>", baseURL: URL(string: "http://example.invalid/"))
-        try await Task.sleep(nanoseconds: 600_000_000)
-        let insecureProbe = try await insecureHost.webView.evaluateJavaScript("""
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let insecureJSON = (try await insecureHost.webView.evaluateJavaScript("""
         JSON.stringify({
           isSecureContext: window.isSecureContext,
-          geolocationAPI: !!navigator.geolocation,
           mediaDevicesAPI: !!navigator.mediaDevices,
-          getUserMediaAPI: typeof navigator.mediaDevices?.getUserMedia === 'function',
-          clipboardAPI: !!navigator.clipboard,
-          notificationAPI: typeof Notification !== 'undefined',
-          webMCP: !!document.modelContext
+          clipboardAPI: !!navigator.clipboard
         })
-        """) as? String ?? "{}"
-        print("INSECURE_HTTP_PROBES=\(insecureProbe)")
+        """)) as? String ?? "{}"
+        let insecureObj = try #require(JSONSerialization.jsonObject(with: Data(insecureJSON.utf8)) as? [String: Any])
+        #expect(insecureObj["isSecureContext"] as? Bool == false)
+        #expect(insecureObj["mediaDevicesAPI"] as? Bool == false)
+        #expect(insecureObj["clipboardAPI"] as? Bool == false)
     }
 
-    @Test func liveMediaPermissionDelegateViaRealGetUserMedia() async throws {
-        let htmlPath = "/Users/surajpandey/.gemini/antigravity/brain/1bd11fc2-e802-436f-b5d2-84874c1cc6df/scratch/user-scenarios.html"
-        let scratchDir = URL(fileURLWithPath: htmlPath).deletingLastPathComponent().path
-        let (server, port) = try startLoopbackServer(directory: scratchDir)
-        defer { server.terminate() }
-        let url = "http://127.0.0.1:\(port)/user-scenarios.html"
-
+    @Test func originScopedPermissionsAndPeekDelegates() throws {
         let store = BrowserStore(isPrivate: true)
         defer { store.shutdown() }
 
-        // 1. Agent-owned tab calling real getUserMedia (video, audio, both) MUST be denied & audited
-        let agentTab = store.openTab(urlString: url, agentOwned: true)
-        let agentHost = TabWebViewHost(tab: agentTab, space: store.activeSpace, store: store, actionHandler: nil)
-        defer { agentHost.teardown() }
-        agentHost.load(urlString: url)
-        let agentLoaded = await agentHost.awaitLoadCompletion(timeoutSeconds: 10)
-        #expect(agentLoaded)
+        // Origin-scoped permissions must NEVER leak across schemes or ports
+        store.setSitePermission(.allow, forOrigin: "http://127.0.0.1:54639", kind: .camera)
+        #expect(store.sitePermission(forOrigin: "http://127.0.0.1:54639", kind: .camera) == .allow)
+        #expect(store.sitePermission(forOrigin: "https://127.0.0.1:54639", kind: .camera) == nil)
+        #expect(store.sitePermission(forOrigin: "http://127.0.0.1:9999", kind: .camera) == nil)
+        #expect(store.sitePermission(forOrigin: "https://127.0.0.1:9999", kind: .camera) == nil)
 
-        let agentMediaRes = try await evalAsyncJSON(agentHost.webView, """
-        const attempt = async (c) => {
-          try {
-            const s = await navigator.mediaDevices.getUserMedia(c);
-            s.getTracks().forEach(t => t.stop());
-            return 'GRANTED';
-          } catch (e) {
-            return e.name + ':' + e.message;
-          }
-        };
-        return JSON.stringify({
-          cam: await attempt({ video: true, audio: false }),
-          mic: await attempt({ video: false, audio: true }),
-          both: await attempt({ video: true, audio: true })
-        });
-        """)
-        print("AGENT_REAL_GETUSERMEDIA=\(agentMediaRes)")
-        let hasMediaAudit = store.agentEvents.contains { $0.action == "media_capture_blocked" && $0.owaspID == "ASI05" }
-        print("AGENT_MEDIA_AUDIT_LOGGED=\(hasMediaAudit), eventCount=\(store.agentEvents.filter { $0.action == "media_capture_blocked" }.count)")
+        // Default ports normalize cleanly
+        store.setSitePermission(.deny, forOrigin: "https://example.com:443", kind: .microphone)
+        #expect(store.sitePermission(forOrigin: "https://example.com", kind: .microphone) == .deny)
+        #expect(store.sitePermission(forOrigin: "http://example.com", kind: .microphone) == nil)
 
-        // 2. Human windowless tab calling real getUserMedia with NO saved permission -> denied safely
-        let humanTab = store.openTab(urlString: url, agentOwned: false)
-        let humanHost = TabWebViewHost(tab: humanTab, space: store.activeSpace, store: store, actionHandler: nil)
-        defer { humanHost.teardown() }
-        humanHost.load(urlString: url)
-        _ = await humanHost.awaitLoadCompletion(timeoutSeconds: 10)
+        // Legacy bare-host permission never leaks into an explicit origin lookup
+        store.setSitePermission(.allow, forHost: "legacy.example", kind: .camera)
+        #expect(store.sitePermission(forOrigin: "https://legacy.example", kind: .camera) == nil)
+        // Resetting the origin cleans up legacy bare-host entries for that host too
+        store.resetSitePermissions(forOrigin: "https://legacy.example")
+        #expect(store.sitePermission(forHost: "legacy.example", kind: .camera) == nil)
 
-        let humanNoWinRes = try await evalAsyncJSON(humanHost.webView, """
-        try {
-          const s = await navigator.mediaDevices.getUserMedia({ video: true });
-          s.getTracks().forEach(t => t.stop());
-          return 'GRANTED';
-        } catch (e) {
-          return e.name + ':' + e.message;
-        }
-        """)
-        print("HUMAN_WINDOWLESS_GETUSERMEDIA=\(humanNoWinRes)")
-
-        // 3. Human tab calling navigator.geolocation on agent-owned tab (verify no block hook)
-        let agentGeoStatus = try await evalAsyncJSON(agentHost.webView, """
-        try {
-          const p = await navigator.permissions.query({ name: 'geolocation' });
-          return 'perm:' + p.state;
-        } catch (e) {
-          return 'err:' + e.name + ':' + e.message;
-        }
-        """)
-        print("AGENT_GEO_PERMISSION_QUERY=\(agentGeoStatus)")
-
-        // 4. Confirm host-only permission scoping (different port / scheme share key)
-        store.setSitePermission(.allow, forHost: "127.0.0.1", kind: .camera)
-        let sameHostOtherPort = store.sitePermission(forHost: URL(string: "https://127.0.0.1:9999")?.host, kind: .camera)
-        print("HOST_ONLY_COLLISION=https://127.0.0.1:9999 sees \(String(describing: sameHostOtherPort)) from http://127.0.0.1:\(port)")
-        #expect(sameHostOtherPort == .allow)
-
-        // 5. Confirm PeekOverlayController delegate gaps & TabWebViewHost geolocation absence
+        // PeekOverlayController must implement all WKUIDelegate safety/UX hooks
         let peekSelMedia = #selector(WKUIDelegate.webView(_:requestMediaCapturePermissionFor:initiatedByFrame:type:decisionHandler:))
         let peekSelOpen = #selector(WKUIDelegate.webView(_:runOpenPanelWith:initiatedByFrame:completionHandler:))
         let peekSelAlert = #selector(WKUIDelegate.webView(_:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))
         let peekSelConfirm = #selector(WKUIDelegate.webView(_:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))
         let peekSelPrompt = #selector(WKUIDelegate.webView(_:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))
-        let tabRespondsGeo = TabWebViewHost.instancesRespond(to: NSSelectorFromString("webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:"))
-        print("DELEGATE_GAPS=peekMedia:\(PeekOverlayController.instancesRespond(to: peekSelMedia)),peekOpen:\(PeekOverlayController.instancesRespond(to: peekSelOpen)),peekAlert:\(PeekOverlayController.instancesRespond(to: peekSelAlert)),peekConfirm:\(PeekOverlayController.instancesRespond(to: peekSelConfirm)),peekPrompt:\(PeekOverlayController.instancesRespond(to: peekSelPrompt)),tabGeo:\(tabRespondsGeo)")
-
-        // 6. Test Notification.requestPermission and Clipboard in WebKit
-        let notifClipRes = try await evalAsyncJSON(humanHost.webView, """
-        let notif = 'unavailable';
-        if (typeof Notification !== 'undefined') {
-          try { notif = await Notification.requestPermission(); } catch (e) { notif = 'err:' + e.name; }
-        }
-        let clipW = 'unavailable', clipR = 'unavailable';
-        if (navigator.clipboard) {
-          try { await navigator.clipboard.writeText('qa-test'); clipW = 'ok'; } catch (e) { clipW = 'err:' + e.name + ':' + e.message; }
-          try { const t = await navigator.clipboard.readText(); clipR = 'ok:' + t; } catch (e) { clipR = 'err:' + e.name + ':' + e.message; }
-        }
-        return JSON.stringify({ notif, clipW, clipR });
-        """)
-        print("NOTIF_AND_CLIPBOARD=\(notifClipRes)")
+        #expect(PeekOverlayController.instancesRespond(to: peekSelMedia))
+        #expect(PeekOverlayController.instancesRespond(to: peekSelOpen))
+        #expect(PeekOverlayController.instancesRespond(to: peekSelAlert))
+        #expect(PeekOverlayController.instancesRespond(to: peekSelConfirm))
+        #expect(PeekOverlayController.instancesRespond(to: peekSelPrompt))
+        #expect(TabWebViewHost.instancesRespond(to: peekSelAlert))
     }
 
     @Test func liveSelfSignedTLSCertIsRejectedAndShowsInterstitial() async throws {
@@ -239,15 +217,13 @@ with socketserver.TCPServer(("127.0.0.1", 0), H) as httpd:
         let loaded = await host.awaitLoadCompletion(timeoutSeconds: 8)
         try await Task.sleep(nanoseconds: 500_000_000)
         let bodyText = (try? await host.webView.evaluateJavaScript("document.body.innerText")) as? String ?? ""
-        let certSummary = host.certificateSummary(forHost: "127.0.0.1")
         let rejectedEvent = store.agentEvents.contains { $0.actor == "tls" && $0.action == "reject_cert" }
-        print("TLS_SELF_SIGNED=loaded:\(loaded),rejectedEvent:\(rejectedEvent),certTrusted:\(String(describing: certSummary?.isTrusted)),containsSecret:\(bodyText.contains("SHOULD_NOT_LOAD")),titleSnippet:\(bodyText.prefix(80).replacingOccurrences(of: "\n", with: " "))")
         #expect(!loaded)
         #expect(!bodyText.contains("SHOULD_NOT_LOAD"))
         #expect(rejectedEvent)
     }
 
-    @Test func liveLockdownAndExternalKestrelSchemeGuard() async throws {
+    @Test func liveLockdownAndExternalSchemeGuards() throws {
         let store = BrowserStore(isPrivate: true)
         defer { store.shutdown() }
         var tab = store.openTab(urlString: "about:blank")
@@ -256,23 +232,12 @@ with socketserver.TCPServer(("127.0.0.1", 0), H) as httpd:
         defer { host.teardown() }
         #expect(host.webView.configuration.defaultWebpagePreferences.allowsContentJavaScript == false)
 
-        // Verify resolvePopupTargetURL blocks external page opening kestrel://start
-        let blockedInternal = host.resolvePopupTargetURL(
-            url: URL(string: "kestrel://start"),
-            sourceURL: URL(string: "https://evil.example/")
-        )
-        let blockedJS = host.resolvePopupTargetURL(
-            url: URL(string: "javascript:alert(1)"),
-            sourceURL: URL(string: "https://evil.example/")
-        )
-        let blockedFile = host.resolvePopupTargetURL(
-            url: URL(string: "file:///etc/passwd"),
-            sourceURL: URL(string: "https://evil.example/")
-        )
-        print("POPUP_GUARDS=kestrel:\(String(describing: blockedInternal)),js:\(String(describing: blockedJS)),file:\(String(describing: blockedFile))")
-        #expect(blockedInternal == nil)
-        #expect(blockedJS == nil)
-        #expect(blockedFile == nil)
+        // External origins must never open kestrel://, javascript:, or file:// popups
+        #expect(host.resolvePopupTargetURL(url: URL(string: "kestrel://start"), sourceURL: URL(string: "https://evil.example/")) == nil)
+        #expect(host.resolvePopupTargetURL(url: URL(string: "javascript:alert(1)"), sourceURL: URL(string: "https://evil.example/")) == nil)
+        #expect(host.resolvePopupTargetURL(url: URL(string: "file:///etc/passwd"), sourceURL: URL(string: "https://evil.example/")) == nil)
+        // Same-scheme file:// popup stays allowed for local human docs
+        #expect(host.resolvePopupTargetURL(url: URL(string: "file:///tmp/b.html"), sourceURL: URL(string: "file:///tmp/a.html")) == "file:///tmp/b.html")
     }
 
     @Test func liveKestrelSchemeWebMCPDemo() async throws {
@@ -283,9 +248,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), H) as httpd:
         defer { host.teardown() }
         host.load(urlString: "kestrel://webmcp-demo")
         let ok = await host.awaitLoadCompletion(timeoutSeconds: 8)
-        let title = try? await host.webView.evaluateJavaScript("document.title") as? String
         let hasModelContext = try? await host.webView.evaluateJavaScript("typeof document.modelContext === 'object'") as? Bool
-        print("WEBMCP_DEMO=ok:\(ok),title:\(title ?? ""),hasModelContext:\(String(describing: hasModelContext))")
         #expect(ok)
         #expect(hasModelContext == true)
     }

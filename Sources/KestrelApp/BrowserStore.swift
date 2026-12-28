@@ -499,10 +499,43 @@ final class BrowserStore {
         scheduleSave()
     }
 
+    nonisolated static func normalizePermissionOrigin(protocol proto: String?, host: String?, port: Int?) -> String? {
+        guard let rawProto = proto?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              rawProto == "http" || rawProto == "https",
+              let rawHost = normalizeZoomHost(host) else {
+            return nil
+        }
+        let formattedHost = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
+        let defaultPort = (rawProto == "https") ? 443 : 80
+        if let port, port > 0, port != defaultPort {
+            return "\(rawProto)://\(formattedHost):\(port)"
+        }
+        return "\(rawProto)://\(formattedHost)"
+    }
+
+    nonisolated static func normalizePermissionOrigin(urlString: String?) -> String? {
+        guard let raw = urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: raw) else {
+            return nil
+        }
+        return normalizePermissionOrigin(protocol: url.scheme, host: url.host, port: url.port)
+    }
+
+    nonisolated static func normalizePermissionKey(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.contains("://") {
+            return normalizePermissionOrigin(urlString: trimmed)
+        }
+        return normalizeZoomHost(trimmed)
+    }
+
     nonisolated static func sanitizeSitePermissions(_ raw: [String: [String: String]]) -> [String: [SitePermissionKind: SitePermissionDecision]] {
         var out: [String: [SitePermissionKind: SitePermissionDecision]] = [:]
         for key in raw.keys.sorted() {
-            guard let normKey = normalizeZoomHost(key), let entries = raw[key] else { continue }
+            guard let normKey = normalizePermissionKey(key), let entries = raw[key] else { continue }
             var parsed: [SitePermissionKind: SitePermissionDecision] = [:]
             for (kRaw, vRaw) in entries {
                 guard let kind = SitePermissionKind(rawValue: kRaw),
@@ -516,18 +549,50 @@ final class BrowserStore {
         return out
     }
 
+    func sitePermission(forOrigin origin: String?, kind: SitePermissionKind) -> SitePermissionDecision? {
+        guard let key = Self.normalizePermissionOrigin(urlString: origin) else { return nil }
+        return sitePermissions[key]?[kind]
+    }
+
+    func sitePermissions(forOrigin origin: String?) -> [SitePermissionKind: SitePermissionDecision] {
+        guard let key = Self.normalizePermissionOrigin(urlString: origin) else { return [:] }
+        return sitePermissions[key] ?? [:]
+    }
+
+    func setSitePermission(_ decision: SitePermissionDecision, forOrigin origin: String?, kind: SitePermissionKind) {
+        guard let key = Self.normalizePermissionOrigin(urlString: origin) else { return }
+        storeSitePermission(decision, key: key, kind: kind)
+    }
+
+    func resetSitePermissions(forOrigin origin: String?) {
+        guard let key = Self.normalizePermissionOrigin(urlString: origin) else { return }
+        var removed = sitePermissions.removeValue(forKey: key) != nil
+        sitePermissionOrder.removeAll { $0 == key }
+        if let legacyHost = URL(string: key)?.host.flatMap({ Self.normalizeZoomHost($0) }) {
+            if sitePermissions.removeValue(forKey: legacyHost) != nil {
+                sitePermissionOrder.removeAll { $0 == legacyHost }
+                removed = true
+            }
+        }
+        if removed { scheduleSave() }
+    }
+
     func sitePermission(forHost host: String?, kind: SitePermissionKind) -> SitePermissionDecision? {
-        guard let key = Self.normalizeZoomHost(host) else { return nil }
+        guard let key = Self.normalizePermissionKey(host) else { return nil }
         return sitePermissions[key]?[kind]
     }
 
     func sitePermissions(forHost host: String?) -> [SitePermissionKind: SitePermissionDecision] {
-        guard let key = Self.normalizeZoomHost(host) else { return [:] }
+        guard let key = Self.normalizePermissionKey(host) else { return [:] }
         return sitePermissions[key] ?? [:]
     }
 
     func setSitePermission(_ decision: SitePermissionDecision, forHost host: String?, kind: SitePermissionKind) {
-        guard let key = Self.normalizeZoomHost(host) else { return }
+        guard let key = Self.normalizePermissionKey(host) else { return }
+        storeSitePermission(decision, key: key, kind: kind)
+    }
+
+    private func storeSitePermission(_ decision: SitePermissionDecision, key: String, kind: SitePermissionKind) {
         var map = sitePermissions[key] ?? [:]
         map[kind] = decision
         sitePermissions[key] = map
@@ -541,7 +606,7 @@ final class BrowserStore {
     }
 
     func resetSitePermissions(forHost host: String?) {
-        guard let key = Self.normalizeZoomHost(host) else { return }
+        guard let key = Self.normalizePermissionKey(host) else { return }
         guard sitePermissions.removeValue(forKey: key) != nil else { return }
         sitePermissionOrder.removeAll { $0 == key }
         scheduleSave()

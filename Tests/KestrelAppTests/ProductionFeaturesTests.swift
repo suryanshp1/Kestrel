@@ -984,6 +984,18 @@ struct ProductionFeaturesTests {
         #expect(clean["valid.example"] == [.camera: .allow, .geolocation: .deny])
     }
 
+    @Test func normalizePermissionOriginHandlesDefaultsIPv6AndRejectsOpaque() {
+        #expect(BrowserStore.normalizePermissionOrigin(protocol: "HTTPS", host: "Example.COM", port: 443) == "https://example.com")
+        #expect(BrowserStore.normalizePermissionOrigin(protocol: "http", host: "localhost", port: 80) == "http://localhost")
+        #expect(BrowserStore.normalizePermissionOrigin(protocol: "http", host: "127.0.0.1", port: 8765) == "http://127.0.0.1:8765")
+        #expect(BrowserStore.normalizePermissionOrigin(protocol: "https", host: "::1", port: 8443) == "https://[::1]:8443")
+        #expect(BrowserStore.normalizePermissionOrigin(protocol: "file", host: "", port: 0) == nil)
+        #expect(BrowserStore.normalizePermissionOrigin(protocol: "data", host: "example.com", port: 0) == nil)
+        #expect(BrowserStore.normalizePermissionOrigin(urlString: "https://Example.COM:443/path?q=1") == "https://example.com")
+        #expect(BrowserStore.normalizePermissionOrigin(urlString: "http://127.0.0.1:3000/login") == "http://127.0.0.1:3000")
+        #expect(BrowserStore.normalizePermissionOrigin(urlString: "kestrel://start") == nil)
+    }
+
     @Test func tlsEndpointMatchingPreservesPortsAndClassifiesCertErrors() {
         let defaultHTTPS = TabWebViewHost.TLSEndpoint.from(url: URL(string: "https://Example.COM/path"))
         let explicit443 = TabWebViewHost.TLSEndpoint.fromChallenge(host: "example.com", port: 443)

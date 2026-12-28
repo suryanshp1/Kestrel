@@ -1180,6 +1180,26 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
 
+        if url.scheme?.lowercased() == "file" {
+            let srcScheme = webView.url?.scheme?.lowercased()
+            let initiatorProto = navigationAction.sourceFrame.securityOrigin.protocol.lowercased()
+            let isExternalInitiator = (!initiatorProto.isEmpty && initiatorProto != "file")
+                || (srcScheme != nil && srcScheme != "file")
+            if isExternalInitiator {
+                store?.recordEvent(
+                    actor: "url_guard",
+                    action: "block_nav",
+                    target: s,
+                    status: "blocked",
+                    detail: "Blocked cross-scheme navigation to file://",
+                    tokens: 0,
+                    owasp: "ASI03"
+                )
+                decisionHandler(.cancel)
+                return
+            }
+        }
+
         guard let allowedURL = validatedExternalURL(for: url, sourceURL: webView.url?.absoluteString) else {
             decisionHandler(.cancel)
             return
@@ -1306,8 +1326,13 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard let url else { return "about:blank" }
         let s = url.absoluteString
         if s.isEmpty || s.hasPrefix("about:") { return s.isEmpty ? "about:blank" : s }
-        if url.scheme?.lowercased() == "kestrel" {
-            return sourceURL?.scheme?.lowercased() == "kestrel" ? s : nil
+        let targetScheme = url.scheme?.lowercased()
+        let sourceScheme = sourceURL?.scheme?.lowercased()
+        if targetScheme == "kestrel" {
+            return sourceScheme == "kestrel" ? s : nil
+        }
+        if targetScheme == "file" {
+            return sourceScheme == "file" ? s : nil
         }
         return validatedExternalURL(for: url, sourceURL: sourceURL?.absoluteString)
     }
@@ -1339,7 +1364,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     // Standard JS dialogs (alert / confirm / prompt)
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @Sendable () -> Void) {
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable () -> Void) {
         let alert = NSAlert()
         alert.messageText = frame.request.url?.host ?? "Page alert"
         alert.informativeText = message
@@ -1432,9 +1457,19 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             mediaLabel = "your camera or microphone"
         }
 
-        let host = origin.host
+        let originKey = BrowserStore.normalizePermissionOrigin(
+            protocol: origin.protocol,
+            host: origin.host,
+            port: origin.port
+        )
+        guard let originKey else {
+            // Fail closed for non-HTTP(S) or malformed origins (opaque/null/data/file).
+            decisionHandler(.deny)
+            return
+        }
+
         if let store {
-            let decisions = requiredKinds.map { store.sitePermission(forHost: host, kind: $0) }
+            let decisions = requiredKinds.map { store.sitePermission(forOrigin: originKey, kind: $0) }
             if decisions.contains(.deny) {
                 decisionHandler(.deny)
                 return
@@ -1450,7 +1485,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Allow media access for \(host)?"
+        alert.messageText = "Allow media access for \(originKey)?"
         alert.informativeText = "This site is requesting access to \(mediaLabel). You can reset this permission anytime from the lock icon."
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
@@ -1458,7 +1493,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             let granted = resp == .alertSecondButtonReturn
             let decision: SitePermissionDecision = granted ? .allow : .deny
             for kind in requiredKinds {
-                self?.store?.setSitePermission(decision, forHost: host, kind: kind)
+                self?.store?.setSitePermission(decision, forOrigin: originKey, kind: kind)
             }
             decisionHandler(granted ? .grant : .deny)
         }
