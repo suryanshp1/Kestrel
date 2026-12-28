@@ -688,8 +688,18 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
         "Browser.getWindowBounds" => Ok(json!({
             "bounds": { "left": 0, "top": 0, "width": 1280, "height": 800, "windowState": "normal" }
         })),
-        "Browser.setDownloadBehavior" | "Browser.grantPermissions" | "Browser.resetPermissions" | "Browser.close" => {
-            Ok(json!({}))
+        "Browser.setDownloadBehavior" => {
+            // Playwright issues Browser.setDownloadBehavior during default context init;
+            // keep it explicit as unsupported when a custom behavior is requested.
+            let behavior = params.get("behavior").and_then(Value::as_str).unwrap_or("default");
+            if behavior == "default" {
+                Ok(json!({}))
+            } else {
+                Err((-32601, format!("Browser.setDownloadBehavior('{behavior}') is not supported on native Kestrel WKWebView CDP")))
+            }
+        }
+        "Browser.grantPermissions" | "Browser.resetPermissions" | "Browser.close" => {
+            Err((-32601, format!("Method not supported on native Kestrel WKWebView CDP: {method}")))
         }
 
         // --- Target domain ---
@@ -876,8 +886,25 @@ fn dispatch_cdp_message(raw: &str, state: &mut CdpConnState) -> String {
             }
             Ok(json!({}))
         }
-        "Page.disable" | "Page.stopLoading" | "Page.bringToFront" | "Page.setBypassCSP" | "Page.handleJavaScriptDialog" => {
-            Ok(json!({}))
+        "Page.disable" => Ok(json!({})),
+        "Page.bringToFront" => {
+            let tid = state.resolve_target(session_id, &params).unwrap_or_default();
+            if tid.is_empty() {
+                Err((-32000, "No target available for Page.bringToFront".into()))
+            } else {
+                call_gui("cdp_activate_target", json!({ "target_id": tid }))
+                    .map(|_| json!({}))
+                    .map_err(|e| (-32000, e))
+            }
+        }
+        "Page.stopLoading" => {
+            let tid = state.resolve_target(session_id, &params);
+            eval_on_gui(tid.as_deref(), "window.stop(); true", false)
+                .map(|_| json!({}))
+                .map_err(|e| (-32000, e))
+        }
+        "Page.setBypassCSP" | "Page.handleJavaScriptDialog" => {
+            Err((-32601, format!("Method not supported on native Kestrel WKWebView CDP: {method}")))
         }
         "Page.setLifecycleEventsEnabled" => {
             state.lifecycle_enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -1540,5 +1567,34 @@ mod tests {
         assert!(buf2.starts_with("HTTP/1.1 401"), "expected 401, got: {}", buf2);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unsupported_mutating_cdp_methods_return_method_not_found() {
+        let mut state = CdpConnState::new(9222, None);
+        for method in [
+            "Page.setBypassCSP",
+            "Page.handleJavaScriptDialog",
+            "Browser.grantPermissions",
+            "Browser.resetPermissions",
+            "Browser.close",
+        ] {
+            let msg = json!({ "id": 7, "method": method, "params": {} }).to_string();
+            let raw = dispatch_cdp_message(&msg, &mut state);
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["error"]["code"], -32601,
+                "expected -32601 for unsupported method {method}, got {parsed}"
+            );
+        }
+
+        let dl_msg = json!({
+            "id": 8,
+            "method": "Browser.setDownloadBehavior",
+            "params": { "behavior": "allow", "downloadPath": "/tmp" }
+        })
+        .to_string();
+        let dl_parsed: Value = serde_json::from_str(&dispatch_cdp_message(&dl_msg, &mut state)).unwrap();
+        assert_eq!(dl_parsed["error"]["code"], -32601);
     }
 }

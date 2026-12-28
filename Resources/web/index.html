@@ -344,6 +344,19 @@
         <div id="search-engine-feedback" class="k-feedback" hidden role="status"></div>
 
         <div class="k-section-head">
+          <h2>Saved logins (macOS Keychain)</h2>
+          <p class="k-note">Stored exclusively in macOS Keychain under HTTPS origins. Passwords are never shown here or exposed to AI agents.</p>
+        </div>
+        <div class="k-list" id="passwords-list" aria-label="Saved logins"></div>
+        <form class="k-form-row" id="password-save-form" autocomplete="off">
+          <input id="pw-origin" class="k-input k-input-grow k-mono" type="url" placeholder="https://example.com" aria-label="HTTPS origin" required>
+          <input id="pw-username" class="k-input" type="text" placeholder="Username or email" aria-label="Username" autocomplete="off" required>
+          <input id="pw-secret" class="k-input" type="password" placeholder="Password" aria-label="Password" autocomplete="new-password" required>
+          <button type="submit" class="k-btn k-btn-primary">Save</button>
+        </form>
+        <div id="passwords-feedback" class="k-feedback" hidden role="status"></div>
+
+        <div class="k-section-head">
           <h2>Default browser</h2>
           <p class="k-note">Open web links from other apps in Kestrel. macOS will ask you to confirm.</p>
         </div>

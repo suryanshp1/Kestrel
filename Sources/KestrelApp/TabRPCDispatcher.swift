@@ -126,6 +126,48 @@ extension TabWebViewHost {
             sendFeedback(id: "search-engine-feedback", message: "Search engine set to \(store.searchEngine.activeDisplayName).", kind: "ok")
         case "isDefaultBrowser":
             pushDefaultBrowserToInternalPage()
+        case "passwordAction":
+            guard let store, !store.isPrivate else {
+                sendFeedback(id: "passwords-feedback", message: "Switch to a normal window to manage saved logins.", kind: "warn")
+                return
+            }
+            guard let action = body["action"] as? String else { return }
+            switch action {
+            case "list":
+                pushPasswordsToInternalPage()
+            case "save":
+                let origin = (body["origin"] as? String) ?? ""
+                let username = (body["username"] as? String) ?? ""
+                let password = (body["password"] as? String) ?? ""
+                let normalized = KeychainAutofill.normalizeOrigin(origin)
+                guard !normalized.isEmpty else {
+                    sendFeedback(id: "passwords-feedback", message: "Enter a valid https:// origin (for example https://example.com).", kind: "err")
+                    return
+                }
+                guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !password.isEmpty else {
+                    sendFeedback(id: "passwords-feedback", message: "Enter both a username and password.", kind: "err")
+                    return
+                }
+                guard KeychainAutofill.save(origin: normalized, username: username, password: password) else {
+                    sendFeedback(id: "passwords-feedback", message: "Could not save login to macOS Keychain.", kind: "err")
+                    return
+                }
+                store.recordEvent(actor: "keychain", action: "password_saved", target: normalized, status: "ok", detail: "Saved credential in macOS Keychain (secret omitted)", tokens: 0, owasp: "ASI03")
+                pushPasswordsToInternalPage()
+                sendFeedback(id: "passwords-feedback", message: "Saved login for \(normalized) in macOS Keychain.", kind: "ok")
+            case "delete":
+                let origin = (body["origin"] as? String) ?? ""
+                guard KeychainAutofill.delete(origin: origin) else {
+                    sendFeedback(id: "passwords-feedback", message: "Could not remove login from macOS Keychain.", kind: "err")
+                    return
+                }
+                let normalized = KeychainAutofill.normalizeOrigin(origin)
+                store.recordEvent(actor: "keychain", action: "password_deleted", target: normalized, status: "ok", detail: "Removed credential from macOS Keychain", tokens: 0, owasp: "ASI03")
+                pushPasswordsToInternalPage()
+                sendFeedback(id: "passwords-feedback", message: "Removed login for \(normalized).", kind: "ok")
+            default:
+                break
+            }
         case "setDefaultBrowser":
             guard let store, !store.isPrivate else {
                 sendFeedback(id: "default-browser-feedback", message: "Switch to a normal window to change the default browser.", kind: "warn")

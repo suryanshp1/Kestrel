@@ -38,6 +38,12 @@ chmod +x "$APP_DIR/Contents/MacOS/KestrelApp" "$APP_DIR/Contents/MacOS/kestrel" 
 install_name_tool -id "@rpath/libkestrel_core.dylib" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/KestrelApp" 2>/dev/null || true
 install_name_tool -delete_rpath "$ROOT/target/release" "$APP_DIR/Contents/MacOS/kestrel" 2>/dev/null || true
+# Archive debug symbols outside the .app bundle so release crashes stay symbolicated without bloating dist/.app.
+DSYM_DIR="$ROOT/dist/dSYM"
+rm -rf "$DSYM_DIR"
+mkdir -p "$DSYM_DIR"
+dsymutil "$APP_DIR/Contents/MacOS/KestrelApp" -o "$DSYM_DIR/KestrelApp.dSYM" 2>/dev/null || true
+dsymutil "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib" -o "$DSYM_DIR/libkestrel_core.dylib.dSYM" 2>/dev/null || true
 strip "$APP_DIR/Contents/MacOS/KestrelApp"
 strip -x "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 

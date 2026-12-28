@@ -60,6 +60,10 @@
     </array>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>Kestrel requests your location only when a website asks for it and you approve access.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Kestrel requests camera access only when a website asks for it and you approve access.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Kestrel requests microphone access only when a website asks for it and you approve access.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

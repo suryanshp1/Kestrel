@@ -10,8 +10,8 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Kestrel Engineering"]
-repository = "https://github.com/kestrel-browser/kestrel"
-homepage = "https://github.com/kestrel-browser/kestrel"
+repository = "https://github.com/suryanshp1/Kestrel"
+homepage = "https://github.com/suryanshp1/Kestrel"
 
 # Unwinding is required so `std::panic::catch_unwind` at `kestrel-core::ffi`
 # boundaries degrades panics into structured JSON errors instead of aborting Swift.

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Security
 import Testing
@@ -1627,5 +1628,72 @@ struct ProductionFeaturesTests {
         // Oversized payload returns nil.
         let oversized = Data(count: UpdateChecker.maxAppcastBytes + 1)
         #expect(UpdateChecker.parseLatestRelease(from: oversized) == nil)
+    }
+
+    @Test func updateCheckerVerifiesEd25519SignatureAndUsesGitHubFeed() throws {
+        #expect(UpdateChecker.defaultAppcastURLString.contains("github.com/suryanshp1/Kestrel/releases"))
+        let url = try #require(URL(string: "https://github.com/suryanshp1/Kestrel/releases/download/v0.2.0/Kestrel-0.2.0-arm64.dmg"))
+        let release = UpdateRelease(shortVersion: "0.2.0", build: "2", downloadURL: url)
+        let priv = Curve25519.Signing.PrivateKey()
+        let sig = try priv.signature(for: release.canonicalManifestPayload).base64EncodedString()
+        let pub = priv.publicKey.rawRepresentation.base64EncodedString()
+
+        #expect(UpdateChecker.verifyEd25519Signature(message: release.canonicalManifestPayload, signatureBase64: sig, publicKeyBase64: pub))
+        #expect(!UpdateChecker.verifyEd25519Signature(message: Data("tampered".utf8), signatureBase64: sig, publicKeyBase64: pub))
+        #expect(!UpdateChecker.verifyEd25519Signature(message: release.canonicalManifestPayload, signatureBase64: "not-base64", publicKeyBase64: pub))
+    }
+
+    @Test func agentEngineDeniesCrossSpaceTabTargeting() {
+        let spaceA = UUID()
+        let spaceB = UUID()
+        let tabA = BrowserTabModel(id: UUID(), spaceID: spaceA, title: "A", urlString: "https://example.com", isPinned: false, isHibernated: false, isLockdown: false, isAgentOwned: false, parentTabID: nil, lastActiveAt: Date(), blockedCount: 0, webMCPTools: [])
+        let tabB = BrowserTabModel(id: UUID(), spaceID: spaceB, title: "B", urlString: "https://secret.example", isPinned: false, isHibernated: false, isLockdown: false, isAgentOwned: false, parentTabID: nil, lastActiveAt: Date(), blockedCount: 0, webMCPTools: [])
+        let tabs = [tabA, tabB]
+
+        let ok = AgentEngine.resolveSpaceScopedTabID(rawTabID: tabA.id.uuidString, tabs: tabs, activeSpaceID: spaceA, activeTabID: tabA.id)
+        #expect(ok == .success(tabA.id))
+
+        let fallback = AgentEngine.resolveSpaceScopedTabID(rawTabID: nil, tabs: tabs, activeSpaceID: spaceA, activeTabID: tabA.id)
+        #expect(fallback == .success(tabA.id))
+
+        let cross = AgentEngine.resolveSpaceScopedTabID(rawTabID: tabB.id.uuidString, tabs: tabs, activeSpaceID: spaceA, activeTabID: tabA.id)
+        if case .failure(let err) = cross {
+            #expect(err.isCrossSpace)
+        } else {
+            Issue.record("Expected cross-Space tab access to fail closed")
+        }
+
+        let bad = AgentEngine.resolveSpaceScopedTabID(rawTabID: "not-a-uuid", tabs: tabs, activeSpaceID: spaceA, activeTabID: tabA.id)
+        if case .failure(let err) = bad {
+            #expect(!err.isCrossSpace)
+        } else {
+            Issue.record("Expected malformed UUID to fail")
+        }
+    }
+
+    @Test func infoPlistAndEntitlementsDeclareWebRTCMediaKeys() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistData = try Data(contentsOf: repoRoot.appendingPathComponent("Resources/Info.plist"))
+        let plist = try #require(PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])
+        #expect((plist["NSCameraUsageDescription"] as? String)?.isEmpty == false)
+        #expect((plist["NSMicrophoneUsageDescription"] as? String)?.isEmpty == false)
+
+        let entData = try Data(contentsOf: repoRoot.appendingPathComponent("Resources/Kestrel.entitlements"))
+        let ent = try #require(PropertyListSerialization.propertyList(from: entData, format: nil) as? [String: Any])
+        #expect(ent["com.apple.security.device.camera"] as? Bool == true)
+        #expect(ent["com.apple.security.device.audio-input"] as? Bool == true)
+    }
+
+    @Test func keychainSummaryOmitsPasswordAndNormalizesHTTPS() {
+        let summary = KeychainAutofill.StoredCredentialSummary(origin: "https://example.com", username: "alice@example.com")
+        let dict = summary.toPayloadDictionary()
+        #expect(dict["origin"] == "https://example.com")
+        #expect(dict["username"] == "alice@example.com")
+        #expect(dict["password"] == nil)
+        #expect(KeychainAutofill.normalizeOrigin("http://example.com") == "")
+        #expect(KeychainAutofill.normalizeOrigin("https://example.com:8443/login") == "https://example.com:8443")
     }
 }

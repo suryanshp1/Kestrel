@@ -21,6 +21,7 @@
     view: 'home',
     isPrivate: false,
     isDefaultBrowser: false,
+    passwords: [],
     searchEngine: {
       preset: 'duckduckgo',
       customTemplate: '',
@@ -264,6 +265,12 @@
     if (!incoming || typeof incoming !== 'object') return;
     state.searchEngine = { ...state.searchEngine, ...incoming };
     renderSearchEngine();
+  };
+
+  window.__kestrelUpdatePasswords = (incoming) => {
+    if (!Array.isArray(incoming)) return;
+    state.passwords = incoming;
+    renderPasswords();
   };
 
   window.__kestrelUpdateDownloads = (incomingDownloads) => {
@@ -824,6 +831,67 @@
     customForm.hidden = preset !== 'custom';
   }
 
+  function renderPasswords() {
+    const list = document.getElementById('passwords-list');
+    const form = document.getElementById('password-save-form');
+    if (!list) return;
+    list.textContent = '';
+    if (form) form.hidden = Boolean(state.isPrivate);
+    if (state.isPrivate) {
+      const row = document.createElement('div');
+      row.className = 'k-row';
+      const msg = document.createElement('span');
+      msg.className = 'k-note';
+      msg.textContent = 'Unavailable in Private windows.';
+      row.appendChild(msg);
+      list.appendChild(row);
+      return;
+    }
+    const items = Array.isArray(state.passwords) ? state.passwords : [];
+    if (items.length === 0) {
+      const row = document.createElement('div');
+      row.className = 'k-row';
+      const msg = document.createElement('span');
+      msg.className = 'k-note';
+      msg.textContent = 'No logins saved yet. Add an HTTPS origin below to enable Touch ID autofill.';
+      row.appendChild(msg);
+      list.appendChild(row);
+      return;
+    }
+    for (const entry of items) {
+      const origin = String(entry.origin || '');
+      const username = String(entry.username || '(saved login)');
+      const row = document.createElement('div');
+      row.className = 'k-row';
+      const info = document.createElement('div');
+      info.className = 'k-row-main';
+      const title = document.createElement('div');
+      title.className = 'k-row-title k-mono';
+      title.textContent = origin;
+      const sub = document.createElement('div');
+      sub.className = 'k-row-sub';
+      sub.textContent = username + ' · ••••••••';
+      info.appendChild(title);
+      info.appendChild(sub);
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'k-btn';
+      delBtn.textContent = 'Remove';
+      delBtn.addEventListener('click', () => {
+        if (hasNativeBridge) {
+          postNative('passwordAction', { action: 'delete', origin });
+        } else {
+          state.passwords = state.passwords.filter((p) => p.origin !== origin);
+          renderPasswords();
+          window.__kestrelFeedback('passwords-feedback', 'Preview: removed ' + origin + '.', 'ok');
+        }
+      });
+      row.appendChild(info);
+      row.appendChild(delBtn);
+      list.appendChild(row);
+    }
+  }
+
   function renderDefaultBrowser() {
     const statusEl = document.getElementById('default-browser-status');
     const btn = document.getElementById('btn-set-default-browser');
@@ -1212,6 +1280,7 @@
     renderFacts();
     renderTheme();
     renderSearchEngine();
+    renderPasswords();
     renderDefaultBrowser();
     renderBookmarks();
     renderHistory();
@@ -1462,6 +1531,40 @@
       state.searchEngine = { ...state.searchEngine, preset: 'custom', customTemplate, displayName: 'Custom' };
       renderSearchEngine();
       window.__kestrelFeedback('search-engine-feedback', 'Preview: custom search engine saved.', 'ok');
+    }
+  });
+
+  document.getElementById('password-save-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (state.isPrivate) {
+      window.__kestrelFeedback('passwords-feedback', 'Switch to a normal window to manage saved logins.', 'warn');
+      return;
+    }
+    const originInput = document.getElementById('pw-origin');
+    const userInput = document.getElementById('pw-username');
+    const pwInput = document.getElementById('pw-secret');
+    const origin = String(originInput?.value || '').trim();
+    const username = String(userInput?.value || '').trim();
+    const password = String(pwInput?.value || '');
+    if (pwInput) pwInput.value = '';
+    if (!/^https:\/\/[^/@\s]+/i.test(origin)) {
+      window.__kestrelFeedback('passwords-feedback', 'Enter a valid https:// origin (for example https://example.com).', 'err');
+      return;
+    }
+    if (!username || !password) {
+      window.__kestrelFeedback('passwords-feedback', 'Enter both a username and password.', 'err');
+      return;
+    }
+    if (hasNativeBridge) {
+      postNative('passwordAction', { action: 'save', origin, username, password });
+      if (originInput) originInput.value = '';
+      if (userInput) userInput.value = '';
+    } else {
+      state.passwords = [...state.passwords.filter((p) => p.origin !== origin), { origin, username }];
+      renderPasswords();
+      if (originInput) originInput.value = '';
+      if (userInput) userInput.value = '';
+      window.__kestrelFeedback('passwords-feedback', 'Preview: saved login for ' + origin + '.', 'ok');
     }
   });
 

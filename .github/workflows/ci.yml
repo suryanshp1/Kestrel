@@ -41,10 +41,23 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
 
+      - name: Verify C ABI header parity
+        run: |
+          chmod +x scripts/check-abi.sh
+          ./scripts/check-abi.sh
+
       - name: Run clippy
         run: |
           cargo build -p kestrel-core
           cargo clippy --workspace --all-targets
+
+      - name: Advisory Rust vulnerability audit
+        continue-on-error: true
+        run: |
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install cargo-audit --locked
+          fi
+          cargo audit
 
       - name: Run Rust workspace tests
         env:

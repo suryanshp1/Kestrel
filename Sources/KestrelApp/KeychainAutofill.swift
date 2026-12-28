@@ -13,10 +13,22 @@ enum KeychainAutofill {
         let password: String
     }
 
+    struct StoredCredentialSummary: Equatable, Sendable {
+        let origin: String
+        let username: String
+
+        func toPayloadDictionary() -> [String: String] {
+            ["origin": origin, "username": username]
+        }
+    }
+
     static func save(origin: String, username: String, password: String) -> Bool {
         let normalized = normalizeOrigin(origin)
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty,
-              let payload = try? JSONSerialization.data(withJSONObject: ["u": username, "p": password]) else {
+              !trimmedUser.isEmpty,
+              !password.isEmpty,
+              let payload = try? JSONSerialization.data(withJSONObject: ["u": trimmedUser, "p": password]) else {
             return false
         }
         let query: [String: Any] = [
@@ -26,9 +38,43 @@ enum KeychainAutofill {
         ]
         SecItemDelete(query as CFDictionary)
         var add = query
+        add[kSecAttrLabel as String] = trimmedUser
         add[kSecValueData as String] = payload
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func delete(origin: String) -> Bool {
+        let normalized = normalizeOrigin(origin)
+        guard !normalized.isEmpty else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: normalized
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// Returns origin + username metadata ONLY; passwords are never returned from this helper.
+    static func listEntries() -> [StoredCredentialSummary] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item -> StoredCredentialSummary? in
+            guard let origin = item[kSecAttrAccount as String] as? String, !origin.isEmpty else { return nil }
+            let username = (item[kSecAttrLabel as String] as? String) ?? "(saved login)"
+            return StoredCredentialSummary(origin: origin, username: username)
+        }
+        .sorted { $0.origin.localizedCaseInsensitiveCompare($1.origin) == .orderedAscending }
     }
 
     static func load(origin: String) -> Credential? {

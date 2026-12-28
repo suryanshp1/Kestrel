@@ -1340,6 +1340,142 @@ enum KestrelWebScripts {
         """
     }
 
+    static func hoverRefJS(
+        _ refID: String,
+        expectedEpoch: Int? = nil,
+        expectedLabel: String? = nil
+    ) -> String {
+        let refExpr = jsonLiteral(refID)
+        let epochExpr = expectedEpoch.map(String.init) ?? "null"
+        let labelExpr = expectedLabel.map(jsonLiteral) ?? "null"
+        return """
+        (() => {
+          const ref = \(refExpr);
+          const expectedEpoch = \(epochExpr);
+          const expectedLabel = \(labelExpr);
+          const currentEpoch = Number(window.__kestrelSnapshotEpoch || 0);
+          if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
+            return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
+          }
+        \(findRefHelperJS)
+          const el = findRefEl(ref);
+          if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
+          const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
+          if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
+            return JSON.stringify({ ok: false, reason: 'label_mismatch', actual_label: actualLabel });
+          }
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const opts = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window };
+          el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: false, clientX: cx, clientY: cy }));
+          el.dispatchEvent(new PointerEvent('pointerover', opts));
+          el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, clientX: cx, clientY: cy }));
+          el.dispatchEvent(new MouseEvent('mouseover', opts));
+          el.dispatchEvent(new MouseEvent('mousemove', opts));
+          return JSON.stringify({ ok: true, reason: 'hovered', actual_epoch: currentEpoch });
+        })();
+        """
+    }
+
+    static func selectOptionJS(
+        _ refID: String,
+        value: String?,
+        label: String?,
+        expectedEpoch: Int? = nil,
+        expectedLabel: String? = nil
+    ) -> String {
+        let refExpr = jsonLiteral(refID)
+        let valExpr = value.map(jsonLiteral) ?? "null"
+        let lblExpr = label.map(jsonLiteral) ?? "null"
+        let epochExpr = expectedEpoch.map(String.init) ?? "null"
+        let expLabelExpr = expectedLabel.map(jsonLiteral) ?? "null"
+        return """
+        (() => {
+          const ref = \(refExpr);
+          const wantedVal = \(valExpr);
+          const wantedLabel = \(lblExpr);
+          const expectedEpoch = \(epochExpr);
+          const expectedLabel = \(expLabelExpr);
+          const currentEpoch = Number(window.__kestrelSnapshotEpoch || 0);
+          if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
+            return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
+          }
+        \(findRefHelperJS)
+          const el = findRefEl(ref);
+          if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
+          if (el.tagName !== 'SELECT') return JSON.stringify({ ok: false, reason: 'not_a_select' });
+          const actualLabel = (el.getAttribute('aria-label') || el.getAttribute('name') || el.id || '').trim().slice(0, 72);
+          if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
+            return JSON.stringify({ ok: false, reason: 'label_mismatch', actual_label: actualLabel });
+          }
+          if (el.disabled) return JSON.stringify({ ok: false, reason: 'disabled_or_readonly' });
+          const opts = Array.from(el.options || []);
+          const target = opts.find((o) => {
+            if (wantedVal !== null && o.value === wantedVal) return true;
+            if (wantedLabel !== null && (o.textContent || '').trim().toLowerCase() === wantedLabel.trim().toLowerCase()) return true;
+            return false;
+          });
+          if (!target) return JSON.stringify({ ok: false, reason: 'option_not_found' });
+          if (target.disabled) return JSON.stringify({ ok: false, reason: 'option_disabled' });
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+          if (setter) setter.call(el, target.value); else el.value = target.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return JSON.stringify({ ok: true, reason: 'selected', value: el.value, label: (target.textContent || '').trim(), actual_epoch: currentEpoch });
+        })();
+        """
+    }
+
+    static func pressKeyJS(
+        key: String,
+        refID: String? = nil,
+        expectedEpoch: Int? = nil,
+        expectedLabel: String? = nil
+    ) -> String {
+        let keyExpr = jsonLiteral(key)
+        let refExpr = refID.map(jsonLiteral) ?? "null"
+        let epochExpr = expectedEpoch.map(String.init) ?? "null"
+        let labelExpr = expectedLabel.map(jsonLiteral) ?? "null"
+        return """
+        (() => {
+          const allowed = ['Enter', 'Escape', 'Tab', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', ' ', 'Space', 'Backspace', 'Home', 'End', 'PageDown', 'PageUp'];
+          const rawKey = \(keyExpr);
+          if (!allowed.includes(rawKey)) {
+            return JSON.stringify({ ok: false, reason: 'unsupported_key', key: rawKey });
+          }
+          const key = rawKey === 'Space' ? ' ' : rawKey;
+          const ref = \(refExpr);
+          const expectedEpoch = \(epochExpr);
+          const expectedLabel = \(labelExpr);
+          const currentEpoch = Number(window.__kestrelSnapshotEpoch || 0);
+          if (expectedEpoch !== null && currentEpoch !== expectedEpoch) {
+            return JSON.stringify({ ok: false, reason: 'stale_epoch', actual_epoch: currentEpoch });
+          }
+        \(findRefHelperJS)
+          let el = document.activeElement || document.body;
+          if (ref !== null) {
+            el = findRefEl(ref);
+            if (!el) return JSON.stringify({ ok: false, reason: 'not_found', actual_epoch: currentEpoch });
+            const actualLabel = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 72);
+            if (expectedLabel && (!actualLabel || !actualLabel.toLowerCase().includes(expectedLabel.toLowerCase()))) {
+              return JSON.stringify({ ok: false, reason: 'label_mismatch', actual_label: actualLabel });
+            }
+            el.focus();
+          }
+          const codeMap = { ' ': 'Space', Enter: 'Enter', Escape: 'Escape', Tab: 'Tab', ArrowDown: 'ArrowDown', ArrowUp: 'ArrowUp', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight', Backspace: 'Backspace', Home: 'Home', End: 'End', PageDown: 'PageDown', PageUp: 'PageUp' };
+          const evInit = { key, code: codeMap[key] || key, bubbles: true, cancelable: true };
+          const notCancelled = el.dispatchEvent(new KeyboardEvent('keydown', evInit));
+          if (key === 'Enter' && notCancelled && el.tagName === 'INPUT' && el.form) {
+            if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+          }
+          el.dispatchEvent(new KeyboardEvent('keyup', evInit));
+          return JSON.stringify({ ok: true, reason: 'key_pressed', key: rawKey, actual_epoch: currentEpoch });
+        })();
+        """
+    }
+
     /// Builds a user-initiated Wayback Machine lookup URL for public HTTP(S) pages only.
     static func waybackURL(for rawURL: String) -> String? {
         guard let validated = BookmarksStore.validateHTTPURL(rawURL),

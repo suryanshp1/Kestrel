@@ -436,7 +436,11 @@ final class AgentEngine {
         let waitTimeoutMs = AgentEngine.parseEpochArg(args["timeout_ms"]) ?? 5000
         let handoffReason = args["reason"] as? String
         let handoffTabID = args["tab_id"] as? String
+        let requestedTabID = args["tab_id"] as? String
         let handoffIDFilter = args["handoff_id"] as? String
+        let selectValue = args["value"] as? String
+        let selectLabel = args["label"] as? String
+        let pressKeyName = args["key"] as? String
         let camelGoal = (args["goal"] as? String) ?? "Read page"
         let camelURL = (args["url"] as? String) ?? "https://example.com"
         let camelDomText = (args["dom_text"] as? String) ?? ""
@@ -486,17 +490,102 @@ final class AgentEngine {
                 return
             }
 
+            let resolveTargetWebView: @MainActor () -> (webView: WKWebView?, tabID: UUID?, error: String?) = {
+                guard let wc = self.windowController else {
+                    return (nil, nil, "No browser window available")
+                }
+                let scoped = AgentEngine.resolveSpaceScopedTabID(
+                    rawTabID: requestedTabID,
+                    tabs: store.tabs,
+                    activeSpaceID: store.activeSpaceID,
+                    activeTabID: store.activeTab?.id
+                )
+                switch scoped {
+                case .success(let tid):
+                    guard let wv = wc.webView(forTabID: tid) else {
+                        return (nil, tid, "No WKWebView for target tab")
+                    }
+                    return (wv, tid, nil)
+                case .failure(let msg):
+                    return (nil, nil, msg.message)
+                }
+            }
+
             switch tool {
             case "tabs_list":
                 finish([
                     "space": store.activeSpace.name,
-                    "tabs": store.tabsInActiveSpace.map { ["id": $0.id.uuidString, "title": $0.title, "url": $0.urlString, "hibernated": $0.isHibernated] }
+                    "tabs": store.tabsInActiveSpace.map { ["id": $0.id.uuidString, "title": $0.title, "url": $0.urlString, "hibernated": $0.isHibernated, "active": $0.id == store.activeTabID] }
                 ])
+            case "tab_new":
+                let targetRaw = navURL ?? "kestrel://start"
+                let v = KestrelCoreBridge.validateURL(targetRaw, profile: store.activeSpace.policy.rawValue)
+                guard v.allowed, let norm = v.normalized_url else {
+                    store.recordDataAccess(origin: targetRaw, cookiesSpace: nil, blocked: true)
+                    finish(["ok": false, "blocked": true, "reason": v.reason ?? "blocked", "owasp": v.owasp_id ?? "ASI01"])
+                    return
+                }
+                Task { @MainActor in
+                    let tab = store.openTab(urlString: norm, agentOwned: true)
+                    let loaded = if let wc = self.windowController {
+                        await wc.awaitExistingTabLoad(tabID: tab.id, timeoutSeconds: 8.0)
+                    } else {
+                        true
+                    }
+                    store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
+                    finish(["ok": true, "tab_id": tab.id.uuidString, "url": norm, "loaded": loaded])
+                }
+            case "tab_switch":
+                let scoped = AgentEngine.resolveSpaceScopedTabID(
+                    rawTabID: requestedTabID,
+                    tabs: store.tabs,
+                    activeSpaceID: store.activeSpaceID,
+                    activeTabID: nil
+                )
+                switch scoped {
+                case .success(let tid):
+                    store.activeTabID = tid
+                    self.windowController?.refreshAll()
+                    let title = store.tabs.first(where: { $0.id == tid })?.title ?? ""
+                    let url = store.tabs.first(where: { $0.id == tid })?.urlString ?? ""
+                    finish(["ok": true, "tab_id": tid.uuidString, "title": title, "url": url])
+                case .failure(let err):
+                    finish(["ok": false, "blocked": err.isCrossSpace, "error": err.message, "owasp": err.isCrossSpace ? "ASI05" : NSNull()])
+                }
+            case "tab_close":
+                let scoped = AgentEngine.resolveSpaceScopedTabID(
+                    rawTabID: requestedTabID,
+                    tabs: store.tabs,
+                    activeSpaceID: store.activeSpaceID,
+                    activeTabID: nil
+                )
+                switch scoped {
+                case .success(let tid):
+                    store.closeTab(id: tid)
+                    self.windowController?.refreshAll()
+                    finish(["ok": true, "closed_tab_id": tid.uuidString])
+                case .failure(let err):
+                    finish(["ok": false, "blocked": err.isCrossSpace, "error": err.message, "owasp": err.isCrossSpace ? "ASI05" : NSNull()])
+                }
             case "shield_stats":
                 let s = KestrelCoreBridge.shieldStats()
                 finish(["backend": s.backend, "compiled_rules": s.compiled_rule_count, "slots": s.slot_count, "blocked": s.blocked_requests])
             case "webmcp_tools":
-                let tools = store.activeTab?.webMCPTools.map {
+                let scoped = AgentEngine.resolveSpaceScopedTabID(
+                    rawTabID: requestedTabID,
+                    tabs: store.tabs,
+                    activeSpaceID: store.activeSpaceID,
+                    activeTabID: store.activeTab?.id
+                )
+                let targetTab: BrowserTabModel?
+                switch scoped {
+                case .success(let tid):
+                    targetTab = store.tabs.first(where: { $0.id == tid })
+                case .failure(let err):
+                    finish(["ok": false, "blocked": err.isCrossSpace, "error": err.message])
+                    return
+                }
+                let tools = targetTab?.webMCPTools.map {
                     [
                         "name": $0.name,
                         "description": $0.description,
@@ -505,7 +594,7 @@ final class AgentEngine {
                         "schemaHash": $0.schemaHash
                     ] as [String: Any]
                 } ?? []
-                finish(["tools": tools])
+                finish(["tab_id": targetTab?.id.uuidString ?? NSNull(), "tools": tools])
             case "agent_kill":
                 self.killAll()
                 finish(["ok": true, "killed": true])
@@ -513,17 +602,38 @@ final class AgentEngine {
                 if let u = navURL {
                     let v = KestrelCoreBridge.validateURL(u, profile: store.activeSpace.policy.rawValue)
                     if v.allowed, let norm = v.normalized_url {
-                        Task { @MainActor in
-                            let loaded = if let wc = self.windowController {
-                                await wc.openTabAndAwaitLoad(urlString: norm, agentOwned: true, timeoutSeconds: 8.0)
-                            } else {
-                                true
+                        if let rawTID = requestedTabID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTID.isEmpty {
+                            let scoped = AgentEngine.resolveSpaceScopedTabID(
+                                rawTabID: rawTID,
+                                tabs: store.tabs,
+                                activeSpaceID: store.activeSpaceID,
+                                activeTabID: nil
+                            )
+                            switch scoped {
+                            case .success(let tid):
+                                Task { @MainActor in
+                                    let loaded = if let wc = self.windowController {
+                                        await wc.navigateAndAwaitLoad(tabID: tid, urlString: norm, timeoutSeconds: 8.0)
+                                    } else {
+                                        true
+                                    }
+                                    store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
+                                    finish(["ok": true, "tab_id": tid.uuidString, "url": norm, "loaded": loaded])
+                                }
+                            case .failure(let err):
+                                finish(["ok": false, "blocked": err.isCrossSpace, "error": err.message, "owasp": err.isCrossSpace ? "ASI05" : NSNull()])
                             }
-                            if self.windowController == nil {
-                                store.openTab(urlString: norm, agentOwned: true)
+                        } else {
+                            Task { @MainActor in
+                                let tab = store.openTab(urlString: norm, agentOwned: true)
+                                let loaded = if let wc = self.windowController {
+                                    await wc.awaitExistingTabLoad(tabID: tab.id, timeoutSeconds: 8.0)
+                                } else {
+                                    true
+                                }
+                                store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
+                                finish(["ok": true, "tab_id": tab.id.uuidString, "url": norm, "loaded": loaded])
                             }
-                            store.recordDataAccess(origin: norm, cookiesSpace: store.activeSpace.name)
-                            finish(["ok": true, "url": norm, "loaded": loaded])
                         }
                     } else {
                         store.recordDataAccess(origin: u, cookiesSpace: nil, blocked: true)
@@ -533,8 +643,9 @@ final class AgentEngine {
                     finish(["ok": false, "error": "Missing url"])
                 }
             case "ax_snapshot":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 let js = KestrelWebScripts.axSnapshotJS(
                     query: axQuery,
@@ -547,9 +658,10 @@ final class AgentEngine {
                     do {
                         let res = try await wv.evaluateJavaScript(js)
                         if let s = res as? String, let d = s.data(using: .utf8),
-                           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                           var obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                             let toks = (obj["token_estimate"] as? Int) ?? 0
                             let targetURL = wv.url?.absoluteString ?? store.activeTab?.urlString ?? ""
+                            if let tid = resolved.tabID { obj["tab_id"] = tid.uuidString }
                             store.recordEvent(actor: "mcp", action: "ax_snapshot", target: targetURL, status: "ok", detail: "Live AXTree captured", tokens: toks, owasp: nil)
                             store.recordDataAccess(origin: targetURL, cookiesSpace: store.activeSpace.name)
                             finish(obj)
@@ -561,8 +673,9 @@ final class AgentEngine {
                     }
                 }
             case "scroll_and_wait":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 let js = KestrelWebScripts.scrollAndWaitJS(direction: scrollDirection, pixels: scrollPixels)
                 Task { @MainActor in
@@ -574,8 +687,9 @@ final class AgentEngine {
                     }
                 }
             case "wait_for_selector":
-                guard let wv = self.windowController?.activeWebView(), let sel = waitSelector, !sel.isEmpty else {
-                    finish(["ok": false, "error": "Missing webview or selector"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView, let sel = waitSelector, !sel.isEmpty else {
+                    finish(["ok": false, "error": resolved.error ?? "Missing webview or selector"]); return
                 }
                 let js = KestrelWebScripts.waitForSelectorJS(selector: sel, timeoutMs: waitTimeoutMs)
                 Task { @MainActor in
@@ -587,8 +701,9 @@ final class AgentEngine {
                     }
                 }
             case "extract_markdown":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 Task { @MainActor in
                     let res = try? await wv.evaluateJavaScript(KestrelWebScripts.extractMarkdownJS)
@@ -608,6 +723,7 @@ final class AgentEngine {
                         )
                     }
                     finish([
+                        "tab_id": resolved.tabID?.uuidString ?? NSNull(),
                         "url": targetURL,
                         "markdown": quarantined.markdown,
                         "stripped_injections": quarantined.stripped_injections,
@@ -615,20 +731,22 @@ final class AgentEngine {
                     ])
                 }
             case "browser_links":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 Task { @MainActor in
                     let res = (try? await wv.evaluateJavaScript(KestrelWebScripts.extractLinksJS)) as? String ?? "[]"
-                    finish(["ok": true, "links_json": res])
+                    finish(["ok": true, "tab_id": resolved.tabID?.uuidString ?? NSNull(), "links_json": res])
                 }
             case "browser_detect_forms":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 Task { @MainActor in
                     let res = (try? await wv.evaluateJavaScript(KestrelWebScripts.detectFormsJS)) as? String ?? "[]"
-                    finish(["ok": true, "forms_json": res])
+                    finish(["ok": true, "tab_id": resolved.tabID?.uuidString ?? NSNull(), "forms_json": res])
                 }
             case "browser_network_requests":
                 let items = store.networkLog.prefix(50).map { ["url": $0.url, "method": $0.method, "status": $0.status, "source": $0.source, "detail": $0.detail] }
@@ -636,9 +754,50 @@ final class AgentEngine {
             case "browser_console_messages":
                 let items = store.consoleLog.prefix(50).map { ["level": $0.level, "message": $0.message, "source": $0.source] }
                 finish(["ok": true, "messages": items])
-            case "click_ref", "fill_ref":
-                guard let wv = self.windowController?.activeWebView(), let r = refID else {
-                    finish(["ok": false, "error": "Missing webview or ref_id"]); return
+            case "click_ref", "fill_ref", "select_option", "press_key", "hover_ref":
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
+                }
+                let expectedEpoch = AgentEngine.parseEpochArg(args["epoch"])
+                let expectedLabel = args["expected_label"] as? String
+                if tool == "hover_ref" {
+                    guard let r = refID else { finish(["ok": false, "error": "Missing ref_id"]); return }
+                    let js = KestrelWebScripts.hoverRefJS(r, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
+                    Task { @MainActor in
+                        let res = try? await wv.evaluateJavaScript(js)
+                        finish(AgentEngine.parseActionResult(res))
+                    }
+                    return
+                }
+                let actionLabel: String
+                let payloadPreview: String
+                let actionJS: String
+                switch tool {
+                case "click_ref":
+                    guard let r = refID else { finish(["ok": false, "error": "Missing ref_id"]); return }
+                    actionLabel = "click"
+                    payloadPreview = r
+                    actionJS = KestrelWebScripts.clickRefJS(r, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel, force: false)
+                case "fill_ref":
+                    guard let r = refID else { finish(["ok": false, "error": "Missing ref_id"]); return }
+                    actionLabel = "fill"
+                    payloadPreview = valueStr ?? r
+                    actionJS = KestrelWebScripts.fillRefJS(r, value: valueStr ?? "", expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
+                case "select_option":
+                    guard let r = refID, (selectValue != nil || selectLabel != nil) else {
+                        finish(["ok": false, "error": "Missing ref_id or value/label"]); return
+                    }
+                    actionLabel = "fill"
+                    payloadPreview = selectValue ?? selectLabel ?? r
+                    actionJS = KestrelWebScripts.selectOptionJS(r, value: selectValue, label: selectLabel, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
+                default: // press_key
+                    guard let k = pressKeyName, !k.isEmpty else {
+                        finish(["ok": false, "error": "Missing key"]); return
+                    }
+                    actionLabel = "click"
+                    payloadPreview = k
+                    actionJS = KestrelWebScripts.pressKeyJS(key: k, refID: refID, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
                 }
                 let url = wv.url?.absoluteString ?? store.activeTab?.urlString ?? ""
                 let approvedOrigin = KeychainAutofill.normalizeOrigin(url, allowLoopbackHTTP: true)
@@ -651,22 +810,16 @@ final class AgentEngine {
                 )
                 let decision = KestrelCoreBridge.evaluateCamel(
                     sessionID: sessionID, profile: store.activeSpace.policy.rawValue,
-                    action: tool == "click_ref" ? "click" : "fill",
-                    targetURL: url, payload: valueStr ?? refID ?? "",
+                    action: actionLabel,
+                    targetURL: url, payload: payloadPreview,
                     sourceOrigins: readOrigins, sensitivity: sensitivity
                 )
-                let expectedEpoch = AgentEngine.parseEpochArg(args["epoch"])
-                let expectedLabel = args["expected_label"] as? String
-                let isFill = tool == "fill_ref"
-                // Enforce MCP schema contract server-side: never allow MCP callers to bypass occlusion guard.
-                let js = isFill
-                    ? KestrelWebScripts.fillRefJS(r, value: valueStr ?? "", expectedEpoch: expectedEpoch, expectedLabel: expectedLabel)
-                    : KestrelWebScripts.clickRefJS(r, expectedEpoch: expectedEpoch, expectedLabel: expectedLabel, force: false)
+                let isFill = tool == "fill_ref" || tool == "select_option"
                 let executeRefAction: @MainActor (Bool) -> Void = { approvedHITL in
                     Task { @MainActor in
                         let urlBefore = wv.url?.absoluteString ?? ""
                         let seqMark = store.networkSeq
-                        let res = try? await wv.evaluateJavaScript(js)
+                        let res = try? await wv.evaluateJavaScript(actionJS)
                         var parsed = AgentEngine.parseActionResult(res)
                         if approvedHITL {
                             parsed = AgentEngine.mergeHITLApproval(parsed)
@@ -684,18 +837,22 @@ final class AgentEngine {
                 }
                 if !decision.allowed {
                     if decision.requires_hitl, let sheet = decision.hitl_sheet {
-                        let preflightJS = KestrelWebScripts.preflightRefJS(
-                            r,
-                            isFill: isFill,
-                            expectedEpoch: expectedEpoch,
-                            expectedLabel: expectedLabel
-                        )
+                        let preflightJS: String? = refID.map {
+                            KestrelWebScripts.preflightRefJS(
+                                $0,
+                                isFill: isFill,
+                                expectedEpoch: expectedEpoch,
+                                expectedLabel: expectedLabel
+                            )
+                        }
                         Task { @MainActor in
-                            let preRes = try? await wv.evaluateJavaScript(preflightJS)
-                            let preParsed = AgentEngine.parseActionResult(preRes)
-                            guard (preParsed["ok"] as? Bool) == true else {
-                                finish(preParsed)
-                                return
+                            if let preflightJS {
+                                let preRes = try? await wv.evaluateJavaScript(preflightJS)
+                                let preParsed = AgentEngine.parseActionResult(preRes)
+                                guard (preParsed["ok"] as? Bool) == true else {
+                                    finish(preParsed)
+                                    return
+                                }
                             }
                             self.requestTouchIDApproval(sheet: sheet) { approved in
                                 guard approved else {
@@ -710,11 +867,13 @@ final class AgentEngine {
                                     return
                                 }
                                 Task { @MainActor in
-                                    let recheckRes = try? await wv.evaluateJavaScript(preflightJS)
-                                    let recheckParsed = AgentEngine.parseActionResult(recheckRes)
-                                    guard (recheckParsed["ok"] as? Bool) == true else {
-                                        finish(recheckParsed)
-                                        return
+                                    if let preflightJS {
+                                        let recheckRes = try? await wv.evaluateJavaScript(preflightJS)
+                                        let recheckParsed = AgentEngine.parseActionResult(recheckRes)
+                                        guard (recheckParsed["ok"] as? Bool) == true else {
+                                            finish(recheckParsed)
+                                            return
+                                        }
                                     }
                                     executeRefAction(true)
                                 }
@@ -728,8 +887,9 @@ final class AgentEngine {
                 }
                 executeRefAction(false)
             case "webmcp_invoke":
-                guard let wv = self.windowController?.activeWebView(), let name = toolName else {
-                    finish(["ok": false, "error": "Missing webview or WebMCP tool name"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView, let name = toolName else {
+                    finish(["ok": false, "error": resolved.error ?? "Missing webview or WebMCP tool name"]); return
                 }
                 let targetURL = wv.url?.absoluteString ?? store.activeTab?.urlString ?? ""
                 let readOrigins = store.currentRunAccess.originsRead.isEmpty
@@ -793,8 +953,9 @@ final class AgentEngine {
                 }
                 runInvoke()
             case "screenshot":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 wv.takeSnapshot(with: nil) { image, err in
                     guard let image else {
@@ -871,8 +1032,9 @@ final class AgentEngine {
                     }
                 }
             case "autofill_login":
-                guard let wv = self.windowController?.activeWebView() else {
-                    finish(["ok": false, "error": "No active WKWebView"]); return
+                let resolved = resolveTargetWebView()
+                guard let wv = resolved.webView else {
+                    finish(["ok": false, "error": resolved.error ?? "No active WKWebView"]); return
                 }
                 let targetOrigin = KeychainAutofill.normalizeOrigin(wv.url?.absoluteString ?? "")
                 guard !targetOrigin.isEmpty else {
@@ -1077,13 +1239,43 @@ final class AgentEngine {
 
     var activeTaskCount: Int { activeAgentTasks }
 
+    struct TabScopeError: Error, Equatable {
+        let message: String
+        let isCrossSpace: Bool
+    }
+
+    nonisolated static func resolveSpaceScopedTabID(
+        rawTabID: String?,
+        tabs: [BrowserTabModel],
+        activeSpaceID: UUID,
+        activeTabID: UUID?
+    ) -> Result<UUID, TabScopeError> {
+        guard let raw = rawTabID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            if let fallback = activeTabID,
+               tabs.contains(where: { $0.id == fallback && $0.spaceID == activeSpaceID }) {
+                return .success(fallback)
+            }
+            return .failure(TabScopeError(message: "Missing tab_id and no active tab in Space", isCrossSpace: false))
+        }
+        guard let parsed = UUID(uuidString: raw) else {
+            return .failure(TabScopeError(message: "Invalid tab_id UUID", isCrossSpace: false))
+        }
+        guard let tab = tabs.first(where: { $0.id == parsed }) else {
+            return .failure(TabScopeError(message: "Tab not found", isCrossSpace: false))
+        }
+        guard tab.spaceID == activeSpaceID else {
+            return .failure(TabScopeError(message: "Cross-Space tab access denied", isCrossSpace: true))
+        }
+        return .success(tab.id)
+    }
+
     nonisolated static func mcpTimeoutSeconds(for tool: String) -> Double {
         switch tool {
-        case "click_ref", "fill_ref", "autofill_login":
+        case "click_ref", "fill_ref", "select_option", "press_key", "autofill_login":
             return 30
         case "cdp_navigate", "cdp_create_target", "cdp_reload", "cdp_screenshot", "cdp_print_pdf":
             return 15
-        case "navigate", "batch_extract", "filters_update", "handoff_to_human", "wait_for_selector":
+        case "navigate", "tab_new", "batch_extract", "filters_update", "handoff_to_human", "wait_for_selector":
             return 12
         case "cdp_eval", "cdp_get_content":
             return 10

@@ -11,15 +11,47 @@ pub(crate) fn tool_definitions(slim: bool) -> Value {
     }
 }
 
+fn tool_annotations(name: &str) -> Value {
+    let (read_only, destructive, idempotent, open_world) = match name {
+        "ax_snapshot"
+        | "extract_markdown"
+        | "tabs_list"
+        | "webmcp_tools"
+        | "shield_stats"
+        | "screenshot"
+        | "browser_links"
+        | "browser_detect_forms"
+        | "browser_network_requests"
+        | "browser_console_messages"
+        | "handoff_status"
+        | "wait_for_selector" => (true, false, true, true),
+        "navigate" | "tab_new" | "tab_switch" | "scroll_and_wait" | "hover_ref" | "batch_extract"
+        | "camel_plan" | "camel_ai_plan" => (false, false, false, true),
+        "tab_close" | "agent_kill" => (false, true, true, false),
+        "click_ref" | "fill_ref" | "select_option" | "press_key" | "webmcp_invoke"
+        | "autofill_login" => (false, true, false, true),
+        "filters_update" => (false, false, true, true),
+        "handoff_to_human" => (false, false, false, false),
+        _ => (false, true, false, true),
+    };
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world
+    })
+}
+
 fn build_tool_definitions(slim: bool) -> Value {
-    let all = json!([
+    let mut all = json!([
         {
             "name": "navigate",
-            "description": "Navigate active Kestrel tab or zero-paint lane after URL Guard & CaMeL policy checks.",
+            "description": "Navigate active Kestrel tab (or scoped tab_id in active Space) after URL Guard & CaMeL policy checks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string" },
+                    "tab_id": { "type": "string" },
                     "profile": { "type": "string", "enum": ["readonly", "trusted", "lockdown"] }
                 },
                 "required": ["url"]
@@ -33,6 +65,7 @@ fn build_tool_definitions(slim: bool) -> Value {
                 "properties": {
                     "html": { "type": "string" },
                     "url": { "type": "string" },
+                    "tab_id": { "type": "string" },
                     "query": { "type": "string" },
                     "viewport_only": { "type": "boolean" },
                     "offset": { "type": "integer", "minimum": 0 },
@@ -49,6 +82,7 @@ fn build_tool_definitions(slim: bool) -> Value {
                 "properties": {
                     "ref_id": { "type": "string" },
                     "url": { "type": "string" },
+                    "tab_id": { "type": "string" },
                     "epoch": { "type": "integer", "minimum": 1 },
                     "expected_label": { "type": "string" }
                 },
@@ -64,10 +98,56 @@ fn build_tool_definitions(slim: bool) -> Value {
                     "ref_id": { "type": "string" },
                     "value": { "type": "string" },
                     "url": { "type": "string" },
+                    "tab_id": { "type": "string" },
                     "epoch": { "type": "integer", "minimum": 1 },
                     "expected_label": { "type": "string" }
                 },
                 "required": ["ref_id", "value"]
+            }
+        },
+        {
+            "name": "select_option",
+            "description": "Select an option on a native <select> element by @eN ref ID using value or visible label (gated by CaMeL).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref_id": { "type": "string" },
+                    "value": { "type": "string" },
+                    "label": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "epoch": { "type": "integer", "minimum": 1 },
+                    "expected_label": { "type": "string" }
+                },
+                "required": ["ref_id"]
+            }
+        },
+        {
+            "name": "hover_ref",
+            "description": "Dispatch pointer/mouse hover events on an element by @eN ref ID to reveal menus or tooltips.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref_id": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "epoch": { "type": "integer", "minimum": 1 },
+                    "expected_label": { "type": "string" }
+                },
+                "required": ["ref_id"]
+            }
+        },
+        {
+            "name": "press_key",
+            "description": "Dispatch a keyboard key press (Enter, Escape, Tab, ArrowDown, ArrowUp, Space, Backspace) optionally targeting an @eN ref (gated by CaMeL).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "epoch": { "type": "integer", "minimum": 1 },
+                    "expected_label": { "type": "string" }
+                },
+                "required": ["key"]
             }
         },
         {
@@ -77,7 +157,8 @@ fn build_tool_definitions(slim: bool) -> Value {
                 "type": "object",
                 "properties": {
                     "html": { "type": "string" },
-                    "url": { "type": "string" }
+                    "url": { "type": "string" },
+                    "tab_id": { "type": "string" }
                 }
             }
         },
@@ -87,9 +168,47 @@ fn build_tool_definitions(slim: bool) -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "tab_new",
+            "description": "Open a new agent-owned tab in the active Kestrel Space after URL Guard checks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "profile": { "type": "string", "enum": ["readonly", "trusted", "lockdown"] }
+                }
+            }
+        },
+        {
+            "name": "tab_switch",
+            "description": "Activate an existing tab in the active Kestrel Space by tab_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "tab_close",
+            "description": "Close a tab in the active Kestrel Space by tab_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
             "name": "webmcp_tools",
             "description": "List same-origin W3C WebMCP imperative tools registered via document.modelContext.registerTool().",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "webmcp_invoke",
@@ -98,7 +217,8 @@ fn build_tool_definitions(slim: bool) -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "input": { "type": "object" }
+                    "input": { "type": "object" },
+                    "tab_id": { "type": "string" }
                 },
                 "required": ["name"]
             }
@@ -132,7 +252,12 @@ fn build_tool_definitions(slim: bool) -> Value {
         {
             "name": "autofill_login",
             "description": "Inject same-origin macOS Keychain credentials directly into the active login form after Touch ID approval (secret never returned to LLM).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "camel_ai_plan",
@@ -163,17 +288,32 @@ fn build_tool_definitions(slim: bool) -> Value {
         {
             "name": "screenshot",
             "description": "Opt-in visual snapshot (discouraged vs ax_snapshot to save ~1,380 tokens/step).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "browser_links",
             "description": "Extract visible hyperlinks (text and href) from the active Kestrel tab.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "browser_detect_forms",
             "description": "Detect HTML forms and field metadata on the active Kestrel tab.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" }
+                }
+            }
         },
         {
             "name": "browser_network_requests",
@@ -192,7 +332,8 @@ fn build_tool_definitions(slim: bool) -> Value {
                 "type": "object",
                 "properties": {
                     "direction": { "type": "string", "enum": ["down", "up"] },
-                    "pixels": { "type": "integer", "minimum": 100, "maximum": 4000 }
+                    "pixels": { "type": "integer", "minimum": 100, "maximum": 4000 },
+                    "tab_id": { "type": "string" }
                 }
             }
         },
@@ -203,7 +344,8 @@ fn build_tool_definitions(slim: bool) -> Value {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 10000 }
+                    "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 10000 },
+                    "tab_id": { "type": "string" }
                 },
                 "required": ["selector"]
             }
@@ -231,6 +373,14 @@ fn build_tool_definitions(slim: bool) -> Value {
             }
         }
     ]);
+    if let Some(arr) = all.as_array_mut() {
+        for item in arr.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                obj.insert("annotations".into(), tool_annotations(name));
+            }
+        }
+    }
     if !slim {
         return all;
     }
@@ -242,6 +392,8 @@ fn build_tool_definitions(slim: bool) -> Value {
         "extract_markdown",
         "tabs_list",
         "webmcp_invoke",
+        "handoff_to_human",
+        "handoff_status",
         "agent_kill",
     ];
     let filtered: Vec<Value> = all

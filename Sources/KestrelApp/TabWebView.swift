@@ -808,6 +808,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 _ = try? await self.webView.evaluateJavaScript("window.__kestrelHydrate && window.__kestrelHydrate(\(json));")
             }
             self.pushStorageUsageToInternalPage()
+            self.pushPasswordsToInternalPage()
         }
     }
 
@@ -864,6 +865,16 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard let data = try? JSONSerialization.data(withJSONObject: store.searchEngine.toPayloadDictionary()),
               let json = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.__kestrelUpdateSearchEngine && window.__kestrelUpdateSearchEngine(\(json));")
+    }
+
+    func pushPasswordsToInternalPage() {
+        guard webView.url?.absoluteString.hasPrefix("kestrel://") == true else { return }
+        let entries: [[String: String]] = (store?.isPrivate == true)
+            ? []
+            : KeychainAutofill.listEntries().map { $0.toPayloadDictionary() }
+        guard let data = try? JSONSerialization.data(withJSONObject: entries),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__kestrelUpdatePasswords && window.__kestrelUpdatePasswords(\(json));")
     }
 
     func pushHistoryToInternalPage() {
@@ -1389,6 +1400,21 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+        // Fail closed for agent-owned tabs: agents must never request camera/microphone access.
+        if let store, store.tabs.first(where: { $0.id == tabID })?.isAgentOwned == true {
+            store.recordEvent(
+                actor: "security",
+                action: "media_capture_blocked",
+                target: origin.host,
+                status: "blocked",
+                detail: "Denied camera/microphone request on agent-owned tab",
+                tokens: 0,
+                owasp: "ASI05"
+            )
+            decisionHandler(.deny)
+            return
+        }
+
         let requiredKinds: [SitePermissionKind]
         let mediaLabel: String
         switch type {

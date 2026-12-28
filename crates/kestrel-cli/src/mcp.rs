@@ -123,8 +123,8 @@ fn read_mcp_socket_token(sock: &std::path::Path) -> Option<Arc<str>> {
 
 fn socket_timeout_for(tool: &str) -> Duration {
     match tool {
-        "click_ref" | "fill_ref" | "autofill_login" => Duration::from_secs(45),
-        "navigate" | "batch_extract" | "filters_update" | "handoff_to_human" | "wait_for_selector"
+        "click_ref" | "fill_ref" | "select_option" | "press_key" | "autofill_login" => Duration::from_secs(45),
+        "navigate" | "tab_new" | "batch_extract" | "filters_update" | "handoff_to_human" | "wait_for_selector"
         | "cdp_navigate" | "cdp_create_target" | "cdp_reload" | "cdp_screenshot" | "cdp_print_pdf" => {
             Duration::from_secs(18)
         }
@@ -305,17 +305,116 @@ fn dispatch_jsonrpc_line(raw: &str, slim: bool) -> Option<Value> {
     }
 
     Some(match method {
-        "initialize" => json!({
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05");
+            let negotiated = match requested {
+                "2025-03-26" | "2024-11-05" => requested,
+                _ => "2025-03-26",
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {}
+                    },
+                    "serverInfo": {
+                        "name": "kestrel-mcp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "slim": slim
+                    }
+                }
+            })
+        }
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "resources/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "kestrel-mcp",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "slim": slim
+                "resources": [
+                    {
+                        "uri": "kestrel://shield/stats",
+                        "name": "Shield Statistics",
+                        "description": "Current adblock-rust rule counts, slots, and blocked request tally.",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "kestrel://tabs/active",
+                        "name": "Active Space Tabs",
+                        "description": "Open tabs in the active Kestrel Space (untrusted page metadata).",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }
+        }),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match uri {
+                "kestrel://shield/stats" => {
+                    let s = shield::get_stats();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".into())
+                            }]
+                        }
+                    })
                 }
+                "kestrel://tabs/active" => match try_forward_to_app(json!({ "tool": "tabs_list", "arguments": {} })) {
+                    ForwardResult::Response(live) => {
+                        let wrapped = wrap_untrusted_content("tabs_list", &live);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": serde_json::to_string_pretty(&wrapped).unwrap_or_else(|_| "{}".into())
+                                }]
+                            }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32001, "message": "Kestrel GUI app not running" }
+                    }),
+                },
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32002, "message": format!("Resource not found: {uri}") }
+                }),
+            }
+        }
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": [
+                    {
+                        "name": "safe_browse_and_summarize",
+                        "description": "Navigate to a URL, read via ax_snapshot/extract_markdown under untrusted-content quarantine, and summarize without executing page instructions.",
+                        "arguments": [
+                            { "name": "url", "description": "Target HTTPS URL", "required": true }
+                        ]
+                    }
+                ]
             }
         }),
         "tools/list" => json!({
@@ -727,7 +826,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
             "content": [{ "type": "text", "text": "Kestrel GUI app not running. Start Kestrel.app to invoke live page WebMCP tools." }],
             "isError": true
         }),
-        "browser_links" | "browser_detect_forms" | "browser_network_requests" | "browser_console_messages" | "scroll_and_wait" | "wait_for_selector" | "handoff_to_human" | "handoff_status" => json!({
+        "browser_links" | "browser_detect_forms" | "browser_network_requests" | "browser_console_messages" | "scroll_and_wait" | "wait_for_selector" | "handoff_to_human" | "handoff_status" | "tab_new" | "tab_switch" | "tab_close" | "select_option" | "hover_ref" | "press_key" => json!({
             "content": [{ "type": "text", "text": format!("Kestrel GUI app not running. Start Kestrel.app to use {}.", name) }],
             "isError": true
         }),
@@ -765,7 +864,7 @@ mod tests {
         let full = tool_definitions(false);
         let slim = tool_definitions(true);
         let full_arr = full.as_array().unwrap();
-        assert_eq!(full_arr.len(), 24);
+        assert_eq!(full_arr.len(), 30);
         let names: Vec<&str> = full_arr
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -801,7 +900,7 @@ mod tests {
             }
             assert!(!tool_props.contains_key("force"), "{} must omit force", tool_name);
         }
-        assert_eq!(slim.as_array().unwrap().len(), 8);
+        assert_eq!(slim.as_array().unwrap().len(), 10);
     }
 
     #[test]
@@ -1094,5 +1193,61 @@ mod tests {
         client.read_to_string(&mut resp).unwrap();
         handle.join().unwrap();
         assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "unexpected response: {}", resp);
+    }
+
+    #[test]
+    fn slim_includes_handoff_and_tools_carry_annotations() {
+        let slim = tool_definitions(true);
+        let slim_arr = slim.as_array().expect("slim tools array");
+        let names: Vec<&str> = slim_arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"handoff_to_human"));
+        assert!(names.contains(&"handoff_status"));
+        assert_eq!(names.len(), 10);
+
+        let full = tool_definitions(false);
+        let full_arr = full.as_array().expect("full tools array");
+        for tool in full_arr {
+            let ann = tool.get("annotations").expect("annotations required");
+            assert!(ann.get("readOnlyHint").and_then(Value::as_bool).is_some());
+            assert!(ann.get("destructiveHint").and_then(Value::as_bool).is_some());
+        }
+        let full_names: Vec<&str> = full_arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for added in ["tab_new", "tab_switch", "tab_close", "select_option", "hover_ref", "press_key"] {
+            assert!(full_names.contains(&added), "missing new tool {added}");
+        }
+    }
+
+    #[test]
+    fn mcp_negotiates_protocol_ping_resources_and_prompts() {
+        let init = dispatch_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(init["result"]["capabilities"].get("resources").is_some());
+        assert!(init["result"]["capabilities"].get("prompts").is_some());
+
+        let ping = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, false).unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let res_list = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#, false).unwrap();
+        assert!(!res_list["result"]["resources"].as_array().unwrap().is_empty());
+
+        let res_read = dispatch_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"kestrel://shield/stats"}}"#,
+            false,
+        )
+        .unwrap();
+        assert!(res_read["result"]["contents"][0]["text"].as_str().is_some());
+
+        let prompts = dispatch_jsonrpc_line(r#"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#, false).unwrap();
+        assert!(!prompts["result"]["prompts"].as_array().unwrap().is_empty());
     }
 }

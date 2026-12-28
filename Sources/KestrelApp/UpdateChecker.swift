@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 /// Represents a validated release entry parsed from a Sparkle-compatible `appcast.xml`.
@@ -6,6 +7,28 @@ struct UpdateRelease: Equatable, Sendable {
     let shortVersion: String
     let build: String?
     let downloadURL: URL
+    let edSignature: String?
+    let sha256: String?
+
+    init(
+        shortVersion: String,
+        build: String? = nil,
+        downloadURL: URL,
+        edSignature: String? = nil,
+        sha256: String? = nil
+    ) {
+        self.shortVersion = shortVersion
+        self.build = build
+        self.downloadURL = downloadURL
+        self.edSignature = edSignature
+        self.sha256 = sha256
+    }
+
+    /// Canonical signed payload verified when `KestrelUpdatePublicKey` is pinned in Info.plist.
+    var canonicalManifestPayload: Data {
+        let joined = "\(shortVersion)|\(build ?? "")|\(downloadURL.absoluteString)"
+        return Data(joined.utf8)
+    }
 }
 
 private final class UpdateRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -45,6 +68,8 @@ private final class AppcastXMLParserDelegate: NSObject, XMLParserDelegate {
     private var itemShortVersion = ""
     private var itemBuild = ""
     private var itemEnclosureURL = ""
+    private var itemEdSignature = ""
+    private var itemSHA256 = ""
 
     func parser(
         _ parser: XMLParser,
@@ -59,6 +84,8 @@ private final class AppcastXMLParserDelegate: NSObject, XMLParserDelegate {
             itemShortVersion = ""
             itemBuild = ""
             itemEnclosureURL = ""
+            itemEdSignature = ""
+            itemSHA256 = ""
             currentElement = ""
             currentText = ""
             return
@@ -70,6 +97,12 @@ private final class AppcastXMLParserDelegate: NSObject, XMLParserDelegate {
         if name == "enclosure" || name.hasSuffix(":enclosure") {
             if let urlStr = attributeDict["url"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
                 itemEnclosureURL = urlStr
+            }
+            if let sig = attributeDict["sparkle:edSignature"]?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
+                itemEdSignature = sig
+            }
+            if let sum = attributeDict["kestrel:sha256"]?.trimmingCharacters(in: .whitespacesAndNewlines), !sum.isEmpty {
+                itemSHA256 = sum
             }
             if itemShortVersion.isEmpty,
                let attrShort = attributeDict["sparkle:shortVersionString"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -106,7 +139,9 @@ private final class AppcastXMLParserDelegate: NSObject, XMLParserDelegate {
                let url = URL(string: itemEnclosureURL),
                UpdateChecker.isAllowedHTTPSURL(url) {
                 let build = itemBuild.isEmpty ? nil : itemBuild
-                releases.append(UpdateRelease(shortVersion: itemShortVersion, build: build, downloadURL: url))
+                let sig = itemEdSignature.isEmpty ? nil : itemEdSignature
+                let sum = itemSHA256.isEmpty ? nil : itemSHA256
+                releases.append(UpdateRelease(shortVersion: itemShortVersion, build: build, downloadURL: url, edSignature: sig, sha256: sum))
             }
             inItem = false
         }
@@ -127,7 +162,28 @@ final class UpdateChecker {
     nonisolated static let maxAppcastBytes = 256 * 1024
     nonisolated static let maxRedirects = 3
     nonisolated static let requestTimeoutSeconds: TimeInterval = 8.0
-    nonisolated static let defaultAppcastURLString = "https://updates.kestrel.local/appcast.xml"
+    nonisolated static let defaultAppcastURLString = "https://github.com/suryanshp1/Kestrel/releases/latest/download/appcast.xml"
+
+    nonisolated static func verifyEd25519Signature(
+        message: Data,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) -> Bool {
+        guard let sigData = Data(base64Encoded: signatureBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let keyData = Data(base64Encoded: publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData) else {
+            return false
+        }
+        return publicKey.isValidSignature(sigData, for: message)
+    }
+
+    private static var configuredPublicKeyBase64: String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "KestrelUpdatePublicKey") as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     static let shared = UpdateChecker()
 
@@ -265,6 +321,13 @@ final class UpdateChecker {
                     return
                 }
                 if Self.compareVersions(latest.shortVersion, currentVersion) == .orderedDescending {
+                    if let pubKey = Self.configuredPublicKeyBase64 {
+                        guard let sig = latest.edSignature,
+                              Self.verifyEd25519Signature(message: latest.canonicalManifestPayload, signatureBase64: sig, publicKeyBase64: pubKey) else {
+                            self?.presentError("Update feed signature verification failed. Refusing to present unverified release.", attachedTo: targetWindow)
+                            return
+                        }
+                    }
                     self?.presentUpdateAvailable(latest: latest, currentVersion: currentVersion, attachedTo: targetWindow)
                 } else {
                     self?.presentUpToDate(currentVersion: currentVersion, attachedTo: targetWindow)
@@ -332,7 +395,10 @@ final class UpdateChecker {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Kestrel \(latest.shortVersion) is available"
-        alert.informativeText = "You are currently running Kestrel \(currentVersion). Open the release page to download the signed update."
+        let sigStatus = (Self.configuredPublicKeyBase64 != nil)
+            ? "Ed25519 signature verified."
+            : "Verify the DMG SHA-256 checksum on the GitHub Releases page before installing."
+        alert.informativeText = "You are currently running Kestrel \(currentVersion). Open the release page to download the update. \(sigStatus)"
         alert.addButton(withTitle: "Open Release Page")
         alert.addButton(withTitle: "Later")
 
