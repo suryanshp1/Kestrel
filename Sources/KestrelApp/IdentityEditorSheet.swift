@@ -59,6 +59,11 @@ final class IdentityEditorPresenter {
         warnLabel.font = KestrelTheme.uiFont(size: 11)
         warnLabel.textColor = KestrelTheme.inkMuted
 
+        let errorLabel = NSTextField(wrappingLabelWithString: "")
+        errorLabel.font = KestrelTheme.uiFont(size: 11, weight: .medium)
+        errorLabel.textColor = NSColor.systemRed
+        errorLabel.isHidden = true
+
         func labeled(_ label: String, _ field: NSView) -> NSStackView {
             let lbl = NSTextField(labelWithString: label)
             lbl.font = KestrelTheme.uiFont(size: 11.5, weight: .medium)
@@ -80,6 +85,7 @@ final class IdentityEditorPresenter {
             ephCheck,
             lanCheck,
             warnLabel,
+            errorLabel,
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -114,6 +120,27 @@ final class IdentityEditorPresenter {
         }
         var retained: Handler?
         let finish: (Bool) -> Void = { ok in
+            if ok {
+                let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if name.isEmpty {
+                    errorLabel.stringValue = "Enter a name for this Space."
+                    errorLabel.isHidden = false
+                    return
+                }
+                let proxy = proxyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !proxy.isEmpty, case .failure(let err) = SpaceProxyParser.parse(proxy) {
+                    errorLabel.stringValue = err.userMessage
+                    errorLabel.isHidden = false
+                    return
+                }
+                let tz = tzField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tz.isEmpty, SpaceTimezonePolicy.validatedIdentifier(tz) == nil {
+                    errorLabel.stringValue = "Unknown IANA timezone (example: America/New_York or UTC)."
+                    errorLabel.isHidden = false
+                    return
+                }
+                errorLabel.isHidden = true
+            }
             let r = retained; retained = nil; _ = r
             let done = {
                 if !ok {
@@ -129,13 +156,14 @@ final class IdentityEditorPresenter {
                 let proxy = proxyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 let ua = uaField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 let tz = tzField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let validatedTZ = SpaceTimezonePolicy.validatedIdentifier(tz)
                 completion(Result(
                     name: name,
                     policy: AgentPolicy.allCases[polIdx],
                     isEphemeral: ephCheck.state == .on,
                     proxyTemplate: proxy.isEmpty ? nil : proxy,
                     userAgentOverride: ua.isEmpty ? nil : ua,
-                    timezone: tz.isEmpty ? nil : tz,
+                    timezone: validatedTZ,
                     allowPrivateNetwork: lanCheck.state == .on
                 ))
             }

@@ -130,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: BrowserStore!
     private var agentEngine: AgentEngine!
     private var mainWindow: MainWindowController!
+    private var secondaryWindows: [MainWindowController] = []
     private var privateWindows: [MainWindowController] = []
     private var pendingOpenURLs: [URL] = []
     private var statusItem: NSStatusItem?
@@ -249,6 +250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             keyEventMonitor = nil
         }
+        for sw in secondaryWindows { sw.store.shutdown() }
+        secondaryWindows.removeAll()
         for pw in privateWindows { pw.store.shutdown() }
         privateWindows.removeAll()
         store.shutdown()
@@ -296,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "About Kestrel", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
         appMenu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: ""))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Hide Kestrel", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
@@ -333,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "Tabs")
         fileMenu.addItem(NSMenuItem(title: "New Tab", action: #selector(newTab), keyEquivalent: "t"))
+        fileMenu.addItem(NSMenuItem(title: "New Window", action: #selector(newWindow), keyEquivalent: "n"))
         let privateWinItem = NSMenuItem(title: "New Private Window", action: #selector(newPrivateWindow), keyEquivalent: "n")
         privateWinItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(privateWinItem)
@@ -422,6 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showBmItem.keyEquivalentModifierMask = [.command, .shift]
         bookmarksMenu.addItem(showBmItem)
         bookmarksMenu.addItem(NSMenuItem.separator())
+        bookmarksMenu.addItem(NSMenuItem(title: "Import Bookmarks (HTML)…", action: #selector(importBookmarksHTML), keyEquivalent: ""))
         bookmarksMenu.addItem(NSMenuItem(title: "Export Bookmarks (HTML)…", action: #selector(exportBookmarksHTML), keyEquivalent: ""))
         bookmarksItem.submenu = bookmarksMenu
         mainMenu.addItem(bookmarksItem)
@@ -505,6 +511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func windowController(for window: NSWindow?) -> MainWindowController? {
         guard let window else { return nil }
         if mainWindow?.window === window { return mainWindow }
+        if let sec = secondaryWindows.first(where: { $0.window === window }) { return sec }
         return privateWindows.first(where: { $0.window === window })
     }
 
@@ -517,6 +524,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let win = targetWindow
         win.store.openTab(urlString: "kestrel://start")
         win.focusAddressBar()
+    }
+    @objc private func openSettings() {
+        targetWindow.openOrFocusDashboard(url: "kestrel://start#profiles")
+    }
+    @objc private func newWindow() {
+        let secStore = BrowserStore(
+            isPrivate: false,
+            isSecondaryWindow: true,
+            sharedRuleLists: store.compiledRuleLists,
+            sharedShieldStats: store.latestShieldStats,
+            sharedDownloadManager: store.downloadManager,
+            sharedBookmarksStore: store.bookmarksStore,
+            sharedHistoryStore: store.historyStore,
+            sharedReadingListStore: store.readingListStore,
+            sharedFaviconService: store.faviconService
+        )
+        let secWin = MainWindowController(store: secStore, agentEngine: agentEngine)
+        secWin.onNewPrivateWindow = { [weak self] in self?.newPrivateWindow() }
+        secWin.onWindowClosed = { [weak self] closed in
+            self?.secondaryWindows.removeAll { $0 === closed }
+        }
+        secWin.window?.cascadeTopLeft(from: NSPoint(x: 90 + CGFloat(secondaryWindows.count * 26), y: 880 - CGFloat(secondaryWindows.count * 22)))
+        secondaryWindows.append(secWin)
+        secWin.showWindow(nil)
+        secWin.focusAddressBar()
     }
     @objc private func newPrivateWindow() {
         let privStore = BrowserStore(
@@ -579,6 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         targetWindow.openOrFocusDashboard(url: "kestrel://start#history")
     }
     @objc private func openDataPrivacy() { targetWindow.openOrFocusDashboard(url: "kestrel://start#data") }
+    @objc private func importBookmarksHTML() { targetWindow.importBookmarksHTML() }
     @objc private func exportBookmarksHTML() { targetWindow.exportBookmarksHTML() }
     @objc private func openDownloads() { targetWindow.openOrFocusDashboard(url: "kestrel://start#downloads") }
     @objc private func checkForUpdates() {

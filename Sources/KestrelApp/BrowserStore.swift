@@ -8,6 +8,7 @@ import WebKit
 @MainActor
 final class BrowserStore {
     let isPrivate: Bool
+    let isSecondaryWindow: Bool
     var spaces: [SpaceModel]
     var tabs: [BrowserTabModel] = []
     var activeSpaceID: UUID
@@ -134,25 +135,32 @@ final class BrowserStore {
 
     init(
         isPrivate: Bool = false,
+        isSecondaryWindow: Bool = false,
         sharedRuleLists: [WKContentRuleList] = [],
         sharedShieldStats: ShieldStatsDTO? = nil,
+        sharedDownloadManager: DownloadManager? = nil,
+        sharedBookmarksStore: BookmarksStore? = nil,
+        sharedHistoryStore: HistoryStore? = nil,
+        sharedReadingListStore: ReadingListStore? = nil,
+        sharedFaviconService: FaviconService? = nil,
         compileRuleListsOnInit: Bool = true,
         forceEphemeralStores: Bool = false
     ) {
         self.isPrivate = isPrivate
+        self.isSecondaryWindow = isSecondaryWindow
         self.forceEphemeralStores = forceEphemeralStores || (ProcessInfo.processInfo.environment["KESTREL_EPHEMERAL_STORES"] == "1")
         let mdmPolicy = MDMPolicy.current()
         self.mdm = mdmPolicy
         self.hibernationMinutes = mdmPolicy.hibernationMinutes
-        self.hasCompletedOnboarding = isPrivate
+        self.hasCompletedOnboarding = isPrivate || isSecondaryWindow
         self.themeAccentHex = KestrelTheme.currentAccentHex
         self.themeAppearance = KestrelTheme.currentAppearance
-        self.downloadManager = DownloadManager(isPrivate: isPrivate)
-        self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate, mdm: mdmPolicy)
-        self.faviconService = FaviconService(isPrivate: isPrivate)
-        self.bookmarksStore = BookmarksStore(isPrivate: isPrivate)
-        self.historyStore = HistoryStore(isPrivate: isPrivate)
-        self.readingListStore = ReadingListStore(isPrivate: isPrivate)
+        self.downloadManager = sharedDownloadManager ?? DownloadManager(isPrivate: isPrivate)
+        self.dataMaintenance = DataMaintenanceService(isPrivate: isPrivate || isSecondaryWindow, mdm: mdmPolicy)
+        self.faviconService = sharedFaviconService ?? FaviconService(isPrivate: isPrivate)
+        self.bookmarksStore = sharedBookmarksStore ?? BookmarksStore(isPrivate: isPrivate)
+        self.historyStore = sharedHistoryStore ?? HistoryStore(isPrivate: isPrivate)
+        self.readingListStore = sharedReadingListStore ?? ReadingListStore(isPrivate: isPrivate)
 
         if isPrivate {
             let privateID = UUID()
@@ -252,32 +260,51 @@ final class BrowserStore {
             }
         }
 
-        if self.tabs.isEmpty {
-            let home = makeTab(spaceID: personalID, title: "New Tab", url: "kestrel://start", pinned: false)
-            let docs = makeTab(spaceID: workID, title: "New Tab", url: "kestrel://start", pinned: false)
-            self.tabs = [home, docs]
-            self.activeTabID = home.id
+        if self.tabs.isEmpty || isSecondaryWindow {
+            if isSecondaryWindow {
+                let fresh = makeTab(spaceID: self.activeSpaceID, title: "New Tab", url: "kestrel://start", pinned: false)
+                self.tabs = [fresh]
+                self.activeTabID = fresh.id
+            } else {
+                let home = makeTab(spaceID: personalID, title: "New Tab", url: "kestrel://start", pinned: false)
+                let docs = makeTab(spaceID: workID, title: "New Tab", url: "kestrel://start", pinned: false)
+                self.tabs = [home, docs]
+                self.activeTabID = home.id
+            }
         }
 
-        if let proxy = KestrelCoreBridge.startProxy(allowlist: mdmPolicy.allowedDomains, profile: "lockdown") {
+        if !isSecondaryWindow, let proxy = KestrelCoreBridge.startProxy(allowlist: mdmPolicy.allowedDomains, profile: "lockdown") {
             self.proxyPort = proxy.port
             self.proxyToken = proxy.token
             recordEvent(actor: "system", action: "proxy_start", target: "127.0.0.1:\(proxy.port)", status: "ok", detail: "Authenticated loopback DLP proxy active for Agent Sandbox", tokens: 0, owasp: "ASI07")
         }
 
-        if mdmPolicy.isManaged {
+        if mdmPolicy.isManaged && !isSecondaryWindow {
             recordEvent(actor: "mdm", action: "policy_loaded", target: "dev.kestrel.browser", status: "ok", detail: "Managed MDM policy active (disableAgents=\(mdmPolicy.disableAgentMode))", tokens: 0, owasp: "ASI03")
         }
 
-        compileContentRuleLists()
+        if isSecondaryWindow && !sharedRuleLists.isEmpty {
+            self.compiledRuleLists = sharedRuleLists
+            self.compiledRuleListsVersion = 1
+            if let sharedShieldStats {
+                self.latestShieldStats = sharedShieldStats
+            }
+        } else if compileRuleListsOnInit {
+            compileContentRuleLists()
+        }
         startHibernationLoop()
-        dataMaintenance.startScheduler()
+        if !isSecondaryWindow {
+            dataMaintenance.startScheduler()
+        }
         refreshShieldStats(force: true)
     }
 
     func shutdown() {
         hibernationTimer?.invalidate()
         hibernationTimer = nil
+        if isSecondaryWindow {
+            return
+        }
         downloadManager.shutdown()
         if isPrivate {
             dataMaintenance.stopScheduler()
@@ -366,7 +393,7 @@ final class BrowserStore {
     }
 
     func scheduleSave() {
-        guard !isPrivate else { return }
+        guard !isPrivate && !isSecondaryWindow else { return }
         pendingSaveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in self?.saveState() }
@@ -376,7 +403,7 @@ final class BrowserStore {
     }
 
     func saveState(sync: Bool = false) {
-        guard !isPrivate else { return }
+        guard !isPrivate && !isSecondaryWindow else { return }
         pendingSaveWork?.cancel()
         pendingSaveWork = nil
         let persistedTabs = tabs.filter { !$0.isAgentOwned }.map {
@@ -955,12 +982,14 @@ final class BrowserStore {
         allowPrivateNetwork: Bool
     ) {
         guard let idx = spaces.firstIndex(where: { $0.id == id }) else { return }
+        let validatedTZ = SpaceTimezonePolicy.validatedIdentifier(timezone)
         spaces[idx].name = name
         spaces[idx].policy = Self.enforceMinPolicy(policy, minPolicy: mdm.minPolicy)
         spaces[idx].proxyTemplate = proxyTemplate
         spaces[idx].userAgentOverride = userAgentOverride
-        spaces[idx].timezone = timezone
+        spaces[idx].timezone = validatedTZ
         spaces[idx].allowPrivateNetwork = allowPrivateNetwork
+        applyProxyConfiguration(for: spaces[idx])
         scheduleSave()
         recordEvent(actor: "identity", action: "update_space", target: name, status: "ok", detail: "Updated Identity settings", tokens: 0, owasp: nil)
         onChange?()
@@ -1068,6 +1097,66 @@ final class BrowserStore {
         return cfg
     }
 
+    private func makeCustomProxyConfig(for space: SpaceModel) -> ProxyConfiguration? {
+        guard let raw = space.proxyTemplate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch SpaceProxyParser.parse(raw) {
+        case .success(let spec):
+            guard let nwPort = NWEndpoint.Port(rawValue: spec.port) else {
+                recordEvent(actor: "identity", action: "proxy_invalid", target: space.name, status: "warn", detail: "Invalid proxy port \(spec.port)", tokens: 0, owasp: nil)
+                return nil
+            }
+            let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(spec.host), port: nwPort)
+            let cfg: ProxyConfiguration
+            switch spec.kind {
+            case .http:
+                cfg = ProxyConfiguration(httpCONNECTProxy: endpoint)
+            case .https:
+                cfg = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: NWProtocolTLS.Options())
+            case .socks5:
+                cfg = ProxyConfiguration(socksv5Proxy: endpoint)
+            }
+            if let user = spec.username, let pass = spec.password {
+                cfg.applyCredential(username: user, password: pass)
+            }
+            return cfg
+        case .failure(let err):
+            recordEvent(actor: "identity", action: "proxy_invalid", target: space.name, status: "warn", detail: err.userMessage, tokens: 0, owasp: nil)
+            return nil
+        }
+    }
+
+    private func resolveProxyConfigurations(for space: SpaceModel, isEphemeralStore: Bool) -> [ProxyConfiguration] {
+        if mdm.forceDLP, let dlp = makeLoopbackProxyConfig() {
+            return [dlp]
+        }
+        if isEphemeralStore {
+            if !isPrivate, let dlp = makeLoopbackProxyConfig() {
+                return [dlp]
+            }
+            if let custom = makeCustomProxyConfig(for: space) {
+                return [custom]
+            }
+            return []
+        }
+        if let custom = makeCustomProxyConfig(for: space) {
+            return [custom]
+        }
+        return []
+    }
+
+    private func applyProxyConfiguration(for space: SpaceModel) {
+        if let sid = space.dataStoreID, !space.isEphemeral, !isPrivate, !forceEphemeralStores,
+           let ds = dataStoreCache[sid] {
+            ds.proxyConfigurations = resolveProxyConfigurations(for: space, isEphemeralStore: false)
+        } else if let eph = ephemeralStoreCache[space.id] {
+            eph.proxyConfigurations = resolveProxyConfigurations(for: space, isEphemeralStore: true)
+            ephemeralProxyConfiguredIDs.insert(space.id)
+        }
+    }
+
     func dataStore(for space: SpaceModel) -> WKWebsiteDataStore {
         guard let sid = space.dataStoreID, !space.isEphemeral, !isPrivate, !forceEphemeralStores else {
             // Isolate each ephemeral/private space into its own nonPersistent WKWebsiteDataStore.
@@ -1079,9 +1168,11 @@ final class BrowserStore {
                 ephemeralStoreCache[space.id] = created
                 ephStore = created
             }
-            let shouldAttachProxy = (!isPrivate || mdm.forceDLP)
-            if shouldAttachProxy, !ephemeralProxyConfiguredIDs.contains(space.id), let cfg = makeLoopbackProxyConfig() {
-                ephStore.proxyConfigurations = [cfg]
+            if !ephemeralProxyConfiguredIDs.contains(space.id) {
+                let configs = resolveProxyConfigurations(for: space, isEphemeralStore: true)
+                if !configs.isEmpty {
+                    ephStore.proxyConfigurations = configs
+                }
                 ephemeralProxyConfiguredIDs.insert(space.id)
             }
             return ephStore
@@ -1090,8 +1181,9 @@ final class BrowserStore {
             return cached
         }
         let created = WKWebsiteDataStore(forIdentifier: sid)
-        if mdm.forceDLP, let cfg = makeLoopbackProxyConfig() {
-            created.proxyConfigurations = [cfg]
+        let configs = resolveProxyConfigurations(for: space, isEphemeralStore: false)
+        if !configs.isEmpty {
+            created.proxyConfigurations = configs
         }
         dataStoreCache[sid] = created
         return created

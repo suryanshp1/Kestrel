@@ -116,6 +116,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
 
         super.init(window: win)
         win.delegate = self
+        extensionHost.attach(window: win)
         buildLayout()
         wireCallbacks()
         appearanceObservation = win.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
@@ -134,13 +135,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         }
         tabSwitcherHUD?.dismiss()
         readingListPopover?.close()
-        if store.isPrivate {
+        if store.isPrivate || store.isSecondaryWindow {
             let tabIDs = Set(hosts.keys).union(agentEngine.cdpViewportWindows.keys).union(store.tabs.map(\.id))
             for tabID in tabIDs {
                 agentEngine.cleanupCDPInteractionState(for: tabID)
             }
-            agentEngine.evidenceRecorder.cancelAll()
-            for tabID in Array(agentEngine.cdpViewportWindows.keys) {
+            if store.isPrivate {
+                agentEngine.evidenceRecorder.cancelAll()
+            }
+            for tabID in Array(agentEngine.cdpViewportWindows.keys) where hosts[tabID] != nil {
                 agentEngine.closeCDPViewportWindow(for: tabID)
             }
             for host in hosts.values { host.teardown() }
@@ -277,6 +280,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
         omnibox.onSecurityIconClicked = { [weak self] anchor in self?.toggleSiteInfoPopover(relativeTo: anchor) }
         omnibox.onZoomResetClicked = { [weak self] in self?.resetZoom() }
         omnibox.onBookmarkClicked = { [weak self] anchor in self?.toggleBookmarkPopover(relativeTo: anchor) }
+        omnibox.onAutofillClicked = { [weak self] _ in self?.autofillActiveTab() }
         omnibox.onShieldClicked = { [weak self] in self?.toggleSiteShield() }
         omnibox.onExportClicked = { [weak self] anchor in self?.showExportMenu(relativeTo: anchor) }
 
@@ -723,8 +727,85 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, TabHostA
             let scheme = URL(string: tab.urlString)?.scheme?.lowercased()
             let canBookmark = !isInternal && (scheme == "http" || scheme == "https")
             omnibox.setBookmarked(canBookmark && store.bookmarksStore.isBookmarked(url: tab.urlString), isInternal: !canBookmark)
+            let origin = (!store.isPrivate && !tab.isAgentOwned) ? KeychainAutofill.normalizeOrigin(tab.urlString) : ""
+            let hasSaved = !origin.isEmpty && KeychainAutofill.hasCredential(forOrigin: origin)
+            omnibox.setSavedLoginAvailable(hasSaved, origin: origin.isEmpty ? nil : origin)
         } else {
             omnibox.setBookmarked(false, isInternal: true)
+            omnibox.setSavedLoginAvailable(false, origin: nil)
+        }
+    }
+
+    @objc func autofillActiveTab() {
+        guard !store.isPrivate,
+              let tab = store.activeTab,
+              !tab.isAgentOwned,
+              let wv = activeWebView() else { return }
+        let origin = KeychainAutofill.normalizeOrigin(wv.url?.absoluteString ?? tab.urlString)
+        guard !origin.isEmpty,
+              let cred = KeychainAutofill.load(origin: origin),
+              let win = window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Autofill login for \(origin)?"
+        alert.informativeText = "Account: \(cred.username)\n\nCredentials will be injected inside an isolated content world without exposing the password to page scripts."
+        alert.addButton(withTitle: "Autofill")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: win) { [weak self] resp in
+            guard resp == .alertFirstButtonReturn else { return }
+            Task { @MainActor in
+                let res = await KeychainAutofill.fillActivePage(webView: wv, expectedOrigin: origin)
+                let ok = (res["injected"] as? Bool) == true
+                self?.store.recordEvent(
+                    actor: "keychain",
+                    action: "human_autofill",
+                    target: origin,
+                    status: ok ? "ok" : "warn",
+                    detail: (res["reason"] as? String) ?? (ok ? "Autofilled saved login (secret omitted)" : "Autofill skipped"),
+                    tokens: 0,
+                    owasp: "ASI03"
+                )
+            }
+        }
+    }
+
+    func requestSavePasswordPrompt(tabID: UUID, origin: String, username: String, password: String) {
+        guard let tab = store.tabs.first(where: { $0.id == tabID }),
+              let win = window else { return }
+        let existing = KeychainAutofill.load(origin: origin)
+        guard KeychainAutofill.shouldOfferSavePrompt(
+            origin: origin,
+            username: username,
+            password: password,
+            isPrivate: store.isPrivate,
+            isAgentOwned: tab.isAgentOwned,
+            existing: existing
+        ) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = existing == nil ? "Save password for \(origin)?" : "Update saved password for \(origin)?"
+        alert.informativeText = "Stored locally in macOS Keychain (this device only)."
+        let userField = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        userField.stringValue = username
+        userField.placeholderString = "Username"
+        alert.accessoryView = userField
+        alert.addButton(withTitle: existing == nil ? "Save" : "Update")
+        alert.addButton(withTitle: "Not Now")
+        alert.beginSheetModal(for: win) { [weak self] resp in
+            guard resp == .alertFirstButtonReturn else { return }
+            let saved = KeychainAutofill.save(origin: origin, username: userField.stringValue, password: password)
+            if saved {
+                self?.store.recordEvent(
+                    actor: "keychain",
+                    action: "password_saved",
+                    target: origin,
+                    status: "ok",
+                    detail: "Saved login via human prompt (secret omitted)",
+                    tokens: 0,
+                    owasp: "ASI03"
+                )
+                self?.updateBookmarkIndicator()
+            }
         }
     }
 

@@ -53,9 +53,23 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     // Page & Storage pane
     private let pagePane = NSView()
+    private let pageSectionControl = NSSegmentedControl(
+        labels: DevToolsPageSection.allCases.map(\.title),
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let revealSecretsToggle = NSButton(checkboxWithTitle: "Show values", target: nil, action: nil)
+    private let pageScroll = NSScrollView()
     private let pageTextView = NSTextView()
+    private let headersScroll = NSScrollView()
+    private let headersTable = NSTableView()
+    private let cookiesScroll = NSScrollView()
+    private let cookiesTable = NSTableView()
     private let viewSourceBtn = NSButton(title: "View Source", target: nil, action: nil)
     private var lastPageSnapshot: DevToolsPageSnapshot?
+    private var lastResponseHeaders: DevToolsResponseHeaders?
+    private var lastCookies: [DevToolsCookieEntry] = []
     private var lastWebMCPTools: [WebMCPTool] = []
     private var lastShieldDisabled = false
     private var lastBlockedCount: UInt64 = 0
@@ -76,6 +90,7 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     var onClearConsole: (() -> Void)?
     var onRefreshNetwork: (() -> Void)?
     var onRefreshPage: (() -> Void)?
+    var onDeleteCookie: ((DevToolsCookieEntry) -> Void)?
     var onViewSource: (() -> Void)?
     var onCopyText: ((String) -> Void)?
 
@@ -577,10 +592,19 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let bar = NSView()
         bar.translatesAutoresizingMaskIntoConstraints = false
 
-        let pageBarLabel = NSTextField(labelWithString: "Metadata, storage & WebMCP tools")
-        pageBarLabel.font = KestrelTheme.uiFont(size: 11.0, weight: .medium)
-        pageBarLabel.textColor = KestrelTheme.inkMuted
-        pageBarLabel.translatesAutoresizingMaskIntoConstraints = false
+        pageSectionControl.controlSize = .small
+        pageSectionControl.selectedSegment = DevToolsPageSection.overview.rawValue
+        pageSectionControl.target = self
+        pageSectionControl.action = #selector(pageSectionChanged)
+        pageSectionControl.translatesAutoresizingMaskIntoConstraints = false
+
+        revealSecretsToggle.controlSize = .small
+        revealSecretsToggle.font = KestrelTheme.uiFont(size: 10.5)
+        revealSecretsToggle.state = .off
+        revealSecretsToggle.isHidden = true
+        revealSecretsToggle.target = self
+        revealSecretsToggle.action = #selector(revealSecretsToggled)
+        revealSecretsToggle.translatesAutoresizingMaskIntoConstraints = false
 
         viewSourceBtn.bezelStyle = .inline
         viewSourceBtn.font = KestrelTheme.uiFont(size: 11)
@@ -588,7 +612,8 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         viewSourceBtn.action = #selector(viewSourceTapped)
         viewSourceBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        bar.addSubview(pageBarLabel)
+        bar.addSubview(pageSectionControl)
+        bar.addSubview(revealSecretsToggle)
         bar.addSubview(viewSourceBtn)
 
         let barRule = NSBox()
@@ -596,15 +621,68 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         barRule.translatesAutoresizingMaskIntoConstraints = false
 
         configureReadOnlyTextView(pageTextView)
-        let scroll = NSScrollView()
-        scroll.documentView = pageTextView
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
+        pageScroll.documentView = pageTextView
+        pageScroll.hasVerticalScroller = true
+        pageScroll.drawsBackground = false
+        pageScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        // Response headers table
+        let hdrNameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hdrName"))
+        hdrNameCol.title = "Header"; hdrNameCol.width = 210
+        let hdrValCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hdrValue"))
+        hdrValCol.title = "Value"; hdrValCol.width = 480; hdrValCol.resizingMask = .autoresizingMask
+        [hdrNameCol, hdrValCol].forEach { headersTable.addTableColumn($0) }
+        headersTable.backgroundColor = .clear
+        headersTable.rowHeight = 20
+        headersTable.dataSource = self
+        headersTable.delegate = self
+        let hdrMenu = NSMenu()
+        let copyHdr = NSMenuItem(title: "Copy Header Value", action: #selector(copySelectedHeaderValue), keyEquivalent: "")
+        copyHdr.target = self
+        hdrMenu.addItem(copyHdr)
+        headersTable.menu = hdrMenu
+        headersScroll.documentView = headersTable
+        headersScroll.hasVerticalScroller = true
+        headersScroll.drawsBackground = false
+        headersScroll.isHidden = true
+        headersScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        // Cookies table
+        let ckNameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ckName"))
+        ckNameCol.title = "Name"; ckNameCol.width = 160
+        let ckValCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ckValue"))
+        ckValCol.title = "Value"; ckValCol.width = 180
+        let ckDomCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ckDomain"))
+        ckDomCol.title = "Domain"; ckDomCol.width = 150
+        let ckPathCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ckPath"))
+        ckPathCol.title = "Path"; ckPathCol.width = 68
+        let ckFlagsCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ckFlags"))
+        ckFlagsCol.title = "Flags"; ckFlagsCol.width = 180; ckFlagsCol.resizingMask = .autoresizingMask
+        [ckNameCol, ckValCol, ckDomCol, ckPathCol, ckFlagsCol].forEach { cookiesTable.addTableColumn($0) }
+        cookiesTable.backgroundColor = .clear
+        cookiesTable.rowHeight = 20
+        cookiesTable.dataSource = self
+        cookiesTable.delegate = self
+        let ckMenu = NSMenu()
+        let copyCk = NSMenuItem(title: "Copy Cookie Value", action: #selector(copySelectedCookieValue), keyEquivalent: "")
+        copyCk.target = self
+        let delCk = NSMenuItem(title: "Delete Cookie", action: #selector(deleteSelectedCookie), keyEquivalent: "")
+        delCk.target = self
+        ckMenu.addItem(copyCk)
+        ckMenu.addItem(.separator())
+        ckMenu.addItem(delCk)
+        cookiesTable.menu = ckMenu
+        cookiesScroll.documentView = cookiesTable
+        cookiesScroll.hasVerticalScroller = true
+        cookiesScroll.drawsBackground = false
+        cookiesScroll.isHidden = true
+        cookiesScroll.translatesAutoresizingMaskIntoConstraints = false
 
         pagePane.addSubview(bar)
         pagePane.addSubview(barRule)
-        pagePane.addSubview(scroll)
+        pagePane.addSubview(pageScroll)
+        pagePane.addSubview(headersScroll)
+        pagePane.addSubview(cookiesScroll)
 
         NSLayoutConstraint.activate([
             bar.topAnchor.constraint(equalTo: pagePane.topAnchor),
@@ -612,8 +690,11 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             bar.trailingAnchor.constraint(equalTo: pagePane.trailingAnchor),
             bar.heightAnchor.constraint(equalToConstant: 30),
 
-            pageBarLabel.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 10),
-            pageBarLabel.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            pageSectionControl.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 10),
+            pageSectionControl.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+
+            revealSecretsToggle.leadingAnchor.constraint(equalTo: pageSectionControl.trailingAnchor, constant: 12),
+            revealSecretsToggle.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
 
             viewSourceBtn.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
             viewSourceBtn.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
@@ -623,10 +704,20 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             barRule.trailingAnchor.constraint(equalTo: pagePane.trailingAnchor),
             barRule.heightAnchor.constraint(equalToConstant: 1),
 
-            scroll.topAnchor.constraint(equalTo: barRule.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: pagePane.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: pagePane.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: pagePane.bottomAnchor),
+            pageScroll.topAnchor.constraint(equalTo: barRule.bottomAnchor),
+            pageScroll.leadingAnchor.constraint(equalTo: pagePane.leadingAnchor),
+            pageScroll.trailingAnchor.constraint(equalTo: pagePane.trailingAnchor),
+            pageScroll.bottomAnchor.constraint(equalTo: pagePane.bottomAnchor),
+
+            headersScroll.topAnchor.constraint(equalTo: barRule.bottomAnchor),
+            headersScroll.leadingAnchor.constraint(equalTo: pagePane.leadingAnchor),
+            headersScroll.trailingAnchor.constraint(equalTo: pagePane.trailingAnchor),
+            headersScroll.bottomAnchor.constraint(equalTo: pagePane.bottomAnchor),
+
+            cookiesScroll.topAnchor.constraint(equalTo: barRule.bottomAnchor),
+            cookiesScroll.leadingAnchor.constraint(equalTo: pagePane.leadingAnchor),
+            cookiesScroll.trailingAnchor.constraint(equalTo: pagePane.trailingAnchor),
+            cookiesScroll.bottomAnchor.constraint(equalTo: pagePane.bottomAnchor),
         ])
     }
 
@@ -959,10 +1050,59 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     // MARK: - NSTableViewDataSource / NSTableViewDelegate
 
+    func updatePageInspectorData(
+        headers: DevToolsResponseHeaders?,
+        cookies: [DevToolsCookieEntry]
+    ) {
+        self.lastResponseHeaders = headers
+        self.lastCookies = cookies
+        headersTable.reloadData()
+        cookiesTable.reloadData()
+        let section = DevToolsPageSection(rawValue: pageSectionControl.selectedSegment) ?? .overview
+        if section == .overview {
+            renderPageSnapshot()
+        }
+    }
+
+    @objc private func pageSectionChanged() {
+        let section = DevToolsPageSection(rawValue: pageSectionControl.selectedSegment) ?? .overview
+        pageScroll.isHidden = section != .overview
+        headersScroll.isHidden = section != .headers
+        cookiesScroll.isHidden = section != .cookies
+        revealSecretsToggle.isHidden = section == .overview
+        if section == .headers { headersTable.reloadData() }
+        if section == .cookies { cookiesTable.reloadData() }
+    }
+
+    @objc private func revealSecretsToggled() {
+        headersTable.reloadData()
+        cookiesTable.reloadData()
+    }
+
+    @objc private func copySelectedHeaderValue() {
+        let row = headersTable.clickedRow >= 0 ? headersTable.clickedRow : headersTable.selectedRow
+        guard let headers = lastResponseHeaders?.headers, row >= 0, row < headers.count else { return }
+        onCopyText?(headers[row].value)
+    }
+
+    @objc private func copySelectedCookieValue() {
+        let row = cookiesTable.clickedRow >= 0 ? cookiesTable.clickedRow : cookiesTable.selectedRow
+        guard row >= 0, row < lastCookies.count else { return }
+        onCopyText?(lastCookies[row].value)
+    }
+
+    @objc private func deleteSelectedCookie() {
+        let row = cookiesTable.clickedRow >= 0 ? cookiesTable.clickedRow : cookiesTable.selectedRow
+        guard row >= 0, row < lastCookies.count else { return }
+        onDeleteCookie?(lastCookies[row])
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int {
         if tableView === treeTable { return currentElement?.tree.count ?? 0 }
         if tableView === consoleTable { return filteredConsole.count }
         if tableView === networkTable { return filteredNetwork.count }
+        if tableView === headersTable { return lastResponseHeaders?.headers.count ?? 0 }
+        if tableView === cookiesTable { return lastCookies.count }
         return 0
     }
 
@@ -1066,6 +1206,42 @@ final class DevToolsView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             lbl.textColor = color
             lbl.lineBreakMode = .byTruncatingMiddle
             lbl.toolTip = e.url
+            return lbl
+        }
+
+        if tableView === headersTable {
+            guard let item = lastResponseHeaders?.headers[row] else { return nil }
+            let id = tableColumn?.identifier.rawValue ?? ""
+            let revealed = revealSecretsToggle.state == .on
+            let sensitive = DevToolsFormat.isSensitiveHeader(item.name)
+            let text = id == "hdrName"
+                ? item.name
+                : (sensitive ? DevToolsFormat.maskSecret(item.value, revealed: revealed) : item.value)
+            let lbl = NSTextField(labelWithString: text)
+            lbl.font = KestrelTheme.monoFont(size: 10.4, weight: id == "hdrName" ? .medium : .regular)
+            lbl.textColor = id == "hdrName" ? KestrelTheme.accent : (sensitive && !revealed ? KestrelTheme.inkMuted : KestrelTheme.ink)
+            lbl.lineBreakMode = .byTruncatingMiddle
+            lbl.toolTip = (sensitive && !revealed) ? "Toggle 'Show values' to inspect" : text
+            return lbl
+        }
+
+        if tableView === cookiesTable {
+            let ck = lastCookies[row]
+            let id = tableColumn?.identifier.rawValue ?? ""
+            let revealed = revealSecretsToggle.state == .on
+            let text: String
+            var color = KestrelTheme.ink
+            switch id {
+            case "ckName": text = ck.name; color = KestrelTheme.accent
+            case "ckValue": text = DevToolsFormat.maskSecret(ck.value, revealed: revealed); color = revealed ? KestrelTheme.ink : KestrelTheme.inkMuted
+            case "ckDomain": text = ck.domain; color = KestrelTheme.inkMuted
+            case "ckPath": text = ck.path; color = KestrelTheme.inkMuted
+            default: text = ck.flagsSummary; color = KestrelTheme.inkMuted
+            }
+            let lbl = NSTextField(labelWithString: text)
+            lbl.font = KestrelTheme.monoFont(size: 10.2)
+            lbl.textColor = color
+            lbl.lineBreakMode = .byTruncatingMiddle
             return lbl
         }
 

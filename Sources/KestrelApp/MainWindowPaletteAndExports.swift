@@ -114,11 +114,19 @@ extension MainWindowController {
 
     func extensionCatalogPayload() -> [[String: Any]] {
         extensionHost.extensions.map { ext in
-            [
+            let status = ExtensionHost.statusLabel(
+                compatible: ext.compatible,
+                isEnabled: ext.isEnabled,
+                hasBundle: ext.bundleURL != nil
+            )
+            let defaultDetail = ext.bundleURL != nil
+                ? "Loaded unpacked extension via Apple WKWebExtension."
+                : "Compatibility reference only (not pre-installed). Load an unpacked MV\(ext.manifestVersion) folder above to install."
+            return [
                 "name": ext.name,
                 "mv": ext.manifestVersion,
-                "status": ext.compatible ? (ext.isEnabled ? "Loaded" : "Verified") : "Unsupported",
-                "detail": ext.warnings.isEmpty ? "WKWebExtension compatible on macOS 15.4+." : ext.warnings.joined(separator: " ")
+                "status": status,
+                "detail": ext.warnings.isEmpty ? defaultDetail : ext.warnings.joined(separator: " ")
             ]
         }
     }
@@ -246,6 +254,69 @@ extension MainWindowController {
                 tokens: 0,
                 owasp: nil
             )
+        }
+    }
+
+    @objc func importBookmarksHTML() {
+        requestImportBookmarks { [weak self] msg, ok in
+            self?.store.recordEvent(
+                actor: "bookmarks",
+                action: "import_html",
+                target: "bookmarks.html",
+                status: ok ? "ok" : "warn",
+                detail: msg,
+                tokens: 0,
+                owasp: nil
+            )
+        }
+    }
+
+    func requestImportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void) {
+        guard !store.isPrivate else {
+            completion("Switch to a normal window to import bookmarks.", false)
+            return
+        }
+        guard let window else {
+            completion("No active window for open dialog.", false)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.html]
+        panel.message = "Select a Netscape bookmark HTML export file."
+        panel.prompt = "Import"
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .OK, let fileURL = panel.url else {
+                Task { @MainActor in completion("Bookmark import cancelled.", false) }
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let parsed = await Task.detached(priority: .userInitiated) { () -> (entries: [(title: String, url: String, folder: String)], error: String?) in
+                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                          let size = attrs[.size] as? Int64,
+                          size <= Int64(BookmarksStore.maxImportBytes) else {
+                        return ([], "Bookmark file exceeds the 10 MB limit or could not be read.")
+                    }
+                    guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+                        return ([], "Could not read file as UTF-8 HTML.")
+                    }
+                    return (BookmarksStore.parseNetscapeHTML(raw), nil)
+                }.value
+                if let err = parsed.error {
+                    completion(err, false)
+                    return
+                }
+                guard !parsed.entries.isEmpty else {
+                    completion("No valid http:// or https:// bookmarks found in file.", false)
+                    return
+                }
+                let added = self.store.bookmarksStore.addBatch(parsed.entries)
+                self.store.markDirty(.bookmarks)
+                completion("Imported \(added) bookmark(s) (\(parsed.entries.count - added) duplicate(s) skipped).", true)
+            }
         }
     }
 

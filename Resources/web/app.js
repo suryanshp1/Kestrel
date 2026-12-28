@@ -814,7 +814,7 @@
         el('div', { className: 'k-row-head' }, [
           el('div', { className: 'k-row-title', textContent: ext.name }),
           el('div', { className: 'k-row-sub', textContent: 'Manifest V' + ext.mv }),
-          el('div', { className: 'k-state ' + (ext.status === 'Verified' || ext.status === 'Loaded' ? 'k-state-ok' : 'k-state-block'), textContent: ext.status }),
+          el('div', { className: 'k-state ' + (ext.status === 'Loaded' || ext.status === 'Compatible' || ext.status === 'Verified' ? 'k-state-ok' : 'k-state-block'), textContent: ext.status }),
           toggle
         ]),
         detail
@@ -1742,6 +1742,10 @@
     if (urlInput) urlInput.value = '';
     const form = document.getElementById('bm-add-form');
     if (form) form.hidden = true;
+  });
+  document.getElementById('btn-bm-import')?.addEventListener('click', () => {
+    if (hasNativeBridge) postNative('bookmarkAction', { action: 'importHTML' });
+    else window.__kestrelFeedback('bookmarks-feedback', 'Preview mode: imports Netscape HTML inside Kestrel.app.', 'warn');
   });
   document.getElementById('btn-bm-export')?.addEventListener('click', () => {
     if (hasNativeBridge) postNative('bookmarkAction', { action: 'exportHTML' });

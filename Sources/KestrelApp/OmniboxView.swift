@@ -42,6 +42,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
     private let securityIcon = SecurityIconButton()
     let textField = NSTextField()
     private let zoomBtn = NSButton()
+    private let keyBtn = NSButton()
     private let starBtn = NSButton()
     private let shieldBtn = NSButton()
     private let exportBtn = NSButton()
@@ -58,6 +59,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
     var onEndEditing: (() -> Void)?
     var onSecurityIconClicked: ((NSView) -> Void)?
     var onZoomResetClicked: (() -> Void)?
+    var onAutofillClicked: ((NSView) -> Void)?
     var onBookmarkClicked: ((NSView) -> Void)?
     var onShieldClicked: (() -> Void)?
     var onExportClicked: ((NSView) -> Void)?
@@ -134,6 +136,17 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         zoomBtn.translatesAutoresizingMaskIntoConstraints = false
         zoomBtn.heightAnchor.constraint(greaterThanOrEqualToConstant: 20).isActive = true
 
+        keyBtn.image = NSImage(systemSymbolName: "key.fill", accessibilityDescription: "Autofill saved login")
+        keyBtn.isBordered = false
+        keyBtn.contentTintColor = KestrelTheme.accent
+        keyBtn.toolTip = "Autofill saved login from macOS Keychain"
+        keyBtn.target = self
+        keyBtn.action = #selector(autofillTapped)
+        keyBtn.isHidden = true
+        keyBtn.translatesAutoresizingMaskIntoConstraints = false
+        keyBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        keyBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
         starBtn.image = NSImage(systemSymbolName: "star", accessibilityDescription: "Bookmark page")
         starBtn.isBordered = false
         starBtn.contentTintColor = KestrelTheme.inkMuted
@@ -169,7 +182,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         exportBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
         exportBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let trailStack = NSStackView(views: [zoomBtn, starBtn, shieldBtn, exportBtn])
+        let trailStack = NSStackView(views: [zoomBtn, keyBtn, starBtn, shieldBtn, exportBtn])
         trailStack.orientation = .horizontal
         trailStack.spacing = 6
         trailStack.alignment = .centerY
@@ -275,6 +288,16 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
         textField.attributedStringValue = attr
     }
 
+    func setSavedLoginAvailable(_ available: Bool, origin: String?) {
+        keyBtn.isHidden = !available
+        keyBtn.isEnabled = available
+        if available, let origin, !origin.isEmpty {
+            keyBtn.toolTip = "Autofill saved login for \(origin)"
+        }
+    }
+
+    var autofillAnchorView: NSView { keyBtn }
+
     func setBookmarked(_ bookmarked: Bool, isInternal: Bool) {
         starBtn.isHidden = isInternal
         starBtn.isEnabled = !isInternal
@@ -379,6 +402,7 @@ final class OmniboxView: NSView, NSTextFieldDelegate {
 
     @objc private func securityIconTapped() { onSecurityIconClicked?(securityIcon) }
     @objc private func zoomResetTapped() { onZoomResetClicked?() }
+    @objc private func autofillTapped() { onAutofillClicked?(keyBtn) }
     @objc private func bookmarkTapped() { onBookmarkClicked?(starBtn) }
     @objc private func shieldTapped() { onShieldClicked?() }
     @objc private func exportTapped() { onExportClicked?(exportBtn) }

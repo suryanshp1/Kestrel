@@ -1689,4 +1689,49 @@ enum KestrelWebScripts {
       return JSON.stringify({ title, byline, host: location.hostname, blocks: blocks.slice(0, 400) });
     })();
     """#
+
+    /// Dynamic DST-aware timezone override injected in `.page` world at document start
+    /// only when a Space configures a validated IANA timezone identifier.
+    static func timezoneOverrideJS(identifier: String) -> String {
+        let tzExpr = jsonLiteral(identifier)
+        return """
+        (() => {
+          if (location.protocol === 'kestrel:') return;
+          const tz = \(tzExpr);
+          if (!tz || window.__kestrelTZApplied === tz) return;
+          window.__kestrelTZApplied = tz;
+          const origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+          const offsetFmt = (d) => {
+            try {
+              const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' }).formatToParts(d);
+              const name = parts.find((p) => p.type === 'timeZoneName')?.value || 'GMT';
+              if (name === 'GMT' || name === 'UTC') return 0;
+              const m = name.match(/GMT([+-])(\\d{1,2})(?::(\\d{2}))?/);
+              if (!m) return null;
+              const sign = m[1] === '+' ? -1 : 1;
+              return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
+            } catch (_) { return null; }
+          };
+          const OrigDTF = Intl.DateTimeFormat;
+          const WrappedDTF = function(locales, options) {
+            const opts = options ? Object.assign({}, options) : {};
+            if (!opts.timeZone) opts.timeZone = tz;
+            return new OrigDTF(locales, opts);
+          };
+          WrappedDTF.prototype = OrigDTF.prototype;
+          WrappedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+          Object.defineProperty(Intl, 'DateTimeFormat', { value: WrappedDTF, configurable: true, writable: true });
+          Intl.DateTimeFormat.prototype.resolvedOptions = function() {
+            const res = origResolved.call(this);
+            if (!res.timeZone) res.timeZone = tz;
+            return res;
+          };
+          const origGetOffset = Date.prototype.getTimezoneOffset;
+          Date.prototype.getTimezoneOffset = function() {
+            const off = offsetFmt(this);
+            return off !== null ? off : origGetOffset.call(this);
+          };
+        })();
+        """
+    }
 }

@@ -118,6 +118,47 @@ struct DevToolsPageSnapshot: Codable, Equatable, Sendable {
     let cookieNames: [String]
 }
 
+enum DevToolsPageSection: Int, CaseIterable, Sendable {
+    case overview = 0
+    case headers = 1
+    case cookies = 2
+
+    var title: String {
+        switch self {
+        case .overview: return "Overview"
+        case .headers: return "Headers"
+        case .cookies: return "Cookies"
+        }
+    }
+}
+
+struct DevToolsResponseHeaders: Equatable, Sendable {
+    let url: String
+    let statusCode: Int
+    let headers: [DevToolsAttribute]
+}
+
+struct DevToolsCookieEntry: Equatable, Sendable {
+    let name: String
+    let value: String
+    let domain: String
+    let path: String
+    let isSecure: Bool
+    let isHTTPOnly: Bool
+    let isSessionOnly: Bool
+    let sameSite: String
+    let expiresAt: Date?
+
+    var flagsSummary: String {
+        var flags: [String] = []
+        if isSecure { flags.append("Secure") }
+        if isHTTPOnly { flags.append("HttpOnly") }
+        if !sameSite.isEmpty { flags.append("SameSite=\(sameSite)") }
+        if isSessionOnly { flags.append("Session") }
+        return flags.isEmpty ? "—" : flags.joined(separator: " · ")
+    }
+}
+
 enum DevToolsNetworkFilter: Int, CaseIterable, Sendable {
     case all = 0
     case blocked = 1
@@ -283,5 +324,28 @@ enum DevToolsFormat {
             }
         }
         return merged
+    }
+
+    static func isSensitiveHeader(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "set-cookie"
+            || lower == "cookie"
+            || lower == "authorization"
+            || lower == "proxy-authorization"
+            || lower == "x-api-key"
+            || lower == "x-auth-token"
+    }
+
+    static func maskSecret(_ value: String, revealed: Bool) -> String {
+        if revealed { return value }
+        return value.isEmpty ? "" : "••••••••"
+    }
+
+    static func cookieMatchesHost(cookieDomain: String, pageHost: String) -> Bool {
+        let cleanCookie = cookieDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanHost = pageHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanCookie.isEmpty, !cleanHost.isEmpty else { return false }
+        let normalized = cleanCookie.hasPrefix(".") ? String(cleanCookie.dropFirst()) : cleanCookie
+        return cleanHost == normalized || cleanHost.hasSuffix(".\(normalized)")
     }
 }

@@ -76,6 +76,14 @@ extension MainWindowController {
         }
         dt.onRefreshNetwork = { [weak self] in self?.refreshDevToolsNetwork() }
         dt.onRefreshPage = { [weak self] in self?.refreshDevToolsPage() }
+        dt.onDeleteCookie = { [weak self] ck in
+            guard let self, let tab = self.store.activeTab else { return }
+            let h = self.host(for: tab)
+            Task { @MainActor in
+                _ = await h.deleteCookie(name: ck.name, domain: ck.domain, path: ck.path)
+                self.refreshDevToolsPage()
+            }
+        }
         dt.onViewSource = { [weak self] in self?.viewActivePageSource() }
         dt.onCopyText = { [weak self] txt in self?.copyToPasteboard(txt) }
 
@@ -244,8 +252,11 @@ extension MainWindowController {
         let blockedTotal = store.latestShieldStats.blocked_requests
         let tools = active.webMCPTools
         Task { @MainActor in
-            let snap = await h.fetchPageSnapshot()
-            dt.updatePageSnapshot(snap, webMCPTools: tools, shieldDisabled: shieldDisabled, blockedCount: blockedTotal)
+            async let snap = h.fetchPageSnapshot()
+            async let cookies = h.fetchCookiesForCurrentHost()
+            let (pageSnap, cookieList) = await (snap, cookies)
+            dt.updatePageSnapshot(pageSnap, webMCPTools: tools, shieldDisabled: shieldDisabled, blockedCount: blockedTotal)
+            dt.updatePageInspectorData(headers: h.lastMainFrameResponseHeaders, cookies: cookieList)
         }
     }
 

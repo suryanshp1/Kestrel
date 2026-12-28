@@ -18,6 +18,29 @@ extension TabWebViewHost {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any] else { return }
 
+        if message.name == "kestrelAutofill" {
+            guard message.frameInfo.isMainFrame,
+                  let store, !store.isPrivate,
+                  let tab = store.tabs.first(where: { $0.id == tabID }), !tab.isAgentOwned,
+                  (body["type"] as? String) == "offerSave",
+                  let username = body["username"] as? String,
+                  let password = body["password"] as? String else {
+                return
+            }
+            let sec = message.frameInfo.securityOrigin
+            guard sec.protocol.lowercased() == "https", !sec.host.isEmpty else { return }
+            let rawOrigin = sec.port > 0 ? "https://\(sec.host):\(sec.port)" : "https://\(sec.host)"
+            let origin = KeychainAutofill.normalizeOrigin(rawOrigin)
+            guard !origin.isEmpty else { return }
+            actionHandler?.requestSavePasswordPrompt(
+                tabID: tabID,
+                origin: origin,
+                username: String(username.prefix(160)),
+                password: String(password.prefix(512))
+            )
+            return
+        }
+
         if message.name == "kestrelWebMCP",
            let tool = body["tool"] as? [String: Any],
            let name = tool["name"] as? String {
@@ -294,6 +317,12 @@ extension TabWebViewHost {
             case "exportHTML":
                 actionHandler?.requestExportBookmarks { [weak self] msg, ok in
                     self?.sendFeedback(id: "bookmarks-feedback", message: msg, kind: ok ? "ok" : "warn")
+                }
+                return
+            case "importHTML":
+                actionHandler?.requestImportBookmarks { [weak self] msg, ok in
+                    self?.sendFeedback(id: "bookmarks-feedback", message: msg, kind: ok ? "ok" : "warn")
+                    self?.pushBookmarksToInternalPage()
                 }
                 return
             default:

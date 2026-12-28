@@ -314,6 +314,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private let schemeHandler = KestrelSchemeHandler()
     private let shieldWorld = WKContentWorld.world(name: "kestrel-shield")
     private let devtoolsWorld = WKContentWorld.world(name: "kestrel-devtools")
+    private let autofillWorld = WKContentWorld.world(name: "kestrel-autofill")
     private var progressObservation: NSKeyValueObservation?
     private var fullscreenObservation: NSKeyValueObservation?
     private var titleObservation: NSKeyValueObservation?
@@ -331,6 +332,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var pendingInternalLoadURL: String?
     private var lastMainFrameMIMEType: String?
     private var lastMainFrameMIMEURL: URL?
+    private(set) var lastMainFrameResponseHeaders: DevToolsResponseHeaders?
     private var lastTLSInterstitial: (endpoint: TLSEndpoint, expiresAt: Date)?
     static let mediaStateMinInterval: TimeInterval = 0.15
     private var mediaFrameTracker = MediaFrameTracker()
@@ -388,6 +390,7 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let ucc = webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: "kestrel")
         ucc.removeScriptMessageHandler(forName: "kestrelWebMCP")
+        ucc.removeScriptMessageHandler(forName: "kestrelAutofill", contentWorld: autofillWorld)
         webView.removeFromSuperview()
     }
 
@@ -569,7 +572,16 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         self.lastAppliedShieldEnabled = shieldOn
         self.lastAppliedRuleListsVersion = store.compiledRuleListsVersion
         let rules = shieldOn ? store.compiledRuleLists : []
-        Self.attachScripts(to: config.userContentController, handler: self, ruleLists: rules, shieldWorld: shieldWorld)
+        let tzID = SpaceTimezonePolicy.validatedIdentifier(space.timezone)
+        let enableAutofillObserver = !store.isPrivate && !tab.isAgentOwned
+        Self.attachScripts(
+            to: config.userContentController,
+            handler: self,
+            ruleLists: rules,
+            shieldWorld: shieldWorld,
+            timezoneIdentifier: tzID,
+            autofillWorld: enableAutofillObserver ? autofillWorld : nil
+        )
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -650,12 +662,17 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         to controller: WKUserContentController,
         handler: WKScriptMessageHandler,
         ruleLists: [WKContentRuleList],
-        shieldWorld: WKContentWorld
+        shieldWorld: WKContentWorld,
+        timezoneIdentifier: String? = nil,
+        autofillWorld: WKContentWorld? = nil
     ) {
         controller.removeAllUserScripts()
         controller.removeAllContentRuleLists()
         controller.removeScriptMessageHandler(forName: "kestrel")
         controller.removeScriptMessageHandler(forName: "kestrelWebMCP")
+        if let autofillWorld {
+            controller.removeScriptMessageHandler(forName: "kestrelAutofill", contentWorld: autofillWorld)
+        }
 
         let weakHandler = WeakScriptMessageHandler(handler)
         controller.add(weakHandler, name: "kestrel")
@@ -670,6 +687,13 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.networkCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.elementFullscreenBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.mediaObserverJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        if let tzID = SpaceTimezonePolicy.validatedIdentifier(timezoneIdentifier) {
+            controller.addUserScript(WKUserScript(source: KestrelWebScripts.timezoneOverrideJS(identifier: tzID), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if let autofillWorld {
+            controller.add(weakHandler, contentWorld: autofillWorld, name: "kestrelAutofill")
+            controller.addUserScript(WKUserScript(source: KeychainAutofill.savePromptObserverJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: autofillWorld))
+        }
     }
 
     func setMediaMuted(_ muted: Bool) {
@@ -1202,9 +1226,97 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         resolveAllLoadWaiters(succeeded: false)
     }
 
+    nonisolated static func shouldPromptForAuthChallenge(
+        method: String,
+        previousFailureCount: Int,
+        isAgentOwned: Bool
+    ) -> Bool {
+        guard !isAgentOwned, previousFailureCount < 3 else { return false }
+        switch method {
+        case NSURLAuthenticationMethodHTTPBasic,
+             NSURLAuthenticationMethodHTTPDigest,
+             NSURLAuthenticationMethodNTLM,
+             NSURLAuthenticationMethodDefault:
+            return true
+        default:
+            return false
+        }
+    }
+
     func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
-            completionHandler(.performDefaultHandling, nil)
+        let method = challenge.protectionSpace.authenticationMethod
+        if method != NSURLAuthenticationMethodServerTrust {
+            let isAgent = store?.tabs.first(where: { $0.id == tabID })?.isAgentOwned ?? false
+            guard Self.shouldPromptForAuthChallenge(
+                method: method,
+                previousFailureCount: challenge.previousFailureCount,
+                isAgentOwned: isAgent
+            ) else {
+                if isAgent {
+                    store?.recordEvent(
+                        actor: "security",
+                        action: "http_auth_blocked",
+                        target: challenge.protectionSpace.host,
+                        status: "blocked",
+                        detail: "Cancelled HTTP auth challenge on agent-owned tab",
+                        tokens: 0,
+                        owasp: "ASI05"
+                    )
+                }
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            guard let win = webView.window else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            let host = challenge.protectionSpace.host
+            let realm = challenge.protectionSpace.realm?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isHTTPS = challenge.protectionSpace.protocol?.lowercased() == "https"
+            let alert = NSAlert()
+            alert.alertStyle = isHTTPS ? .informational : .warning
+            alert.messageText = "Sign in to \(host)"
+            var detail = realm.isEmpty ? "The server requires a username and password." : "Realm: \(realm)"
+            if !isHTTPS {
+                detail += "\n\nWarning: This connection is not encrypted (HTTP)."
+            }
+            if challenge.previousFailureCount > 0 {
+                detail += "\nPrevious credentials were rejected. Try again."
+            }
+            alert.informativeText = detail
+
+            let container = NSStackView()
+            container.orientation = .vertical
+            container.alignment = .leading
+            container.spacing = 6
+            container.frame = NSRect(x: 0, y: 0, width: 280, height: 54)
+
+            let userField = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            userField.placeholderString = "Username"
+            userField.stringValue = challenge.proposedCredential?.user ?? ""
+            let passField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            passField.placeholderString = "Password"
+            container.addArrangedSubview(userField)
+            container.addArrangedSubview(passField)
+            userField.widthAnchor.constraint(equalToConstant: 280).isActive = true
+            passField.widthAnchor.constraint(equalToConstant: 280).isActive = true
+
+            alert.accessoryView = container
+            alert.window.initialFirstResponder = userField.stringValue.isEmpty ? userField : passField
+            alert.addButton(withTitle: "Sign In")
+            alert.addButton(withTitle: "Cancel")
+            alert.beginSheetModal(for: win) { resp in
+                guard resp == .alertFirstButtonReturn else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                    return
+                }
+                let cred = URLCredential(
+                    user: userField.stringValue,
+                    password: passField.stringValue,
+                    persistence: .forSession
+                )
+                completionHandler(.useCredential, cred)
+            }
             return
         }
         guard let endpoint = TLSEndpoint.fromChallenge(
@@ -1412,6 +1524,20 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if navigationResponse.isForMainFrame {
             lastMainFrameMIMEType = navigationResponse.response.mimeType?.lowercased()
             lastMainFrameMIMEURL = navigationResponse.response.url
+            if let http = navigationResponse.response as? HTTPURLResponse {
+                let headerItems = http.allHeaderFields.compactMap { pair -> DevToolsAttribute? in
+                    guard let k = pair.key as? String else { return nil }
+                    let v = String(describing: pair.value)
+                    return DevToolsAttribute(name: k, value: v)
+                }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                lastMainFrameResponseHeaders = DevToolsResponseHeaders(
+                    url: http.url?.absoluteString ?? "",
+                    statusCode: http.statusCode,
+                    headers: Array(headerItems.prefix(120))
+                )
+            } else {
+                lastMainFrameResponseHeaders = nil
+            }
         }
         if !navigationResponse.canShowMIMEType {
             decisionHandler(.download)
@@ -1840,6 +1966,45 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     func fetchViewSourceHTML() async -> String {
         (try? await evalStringInWorld(DevToolsScripts.viewSourceJS, world: devtoolsWorld)) ?? ""
     }
+
+    func fetchCookiesForCurrentHost() async -> [DevToolsCookieEntry] {
+        guard let host = webView.url?.host?.lowercased(), !host.isEmpty else { return [] }
+        let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+        let cookies = await withCheckedContinuation { (cont: CheckedContinuation<[HTTPCookie], Never>) in
+            cookieStore.getAllCookies { list in cont.resume(returning: list) }
+        }
+        return cookies
+            .filter { DevToolsFormat.cookieMatchesHost(cookieDomain: $0.domain, pageHost: host) }
+            .map { c in
+                let sameSite = c.sameSitePolicy?.rawValue ?? ""
+                return DevToolsCookieEntry(
+                    name: c.name,
+                    value: c.value,
+                    domain: c.domain,
+                    path: c.path,
+                    isSecure: c.isSecure,
+                    isHTTPOnly: c.isHTTPOnly,
+                    isSessionOnly: c.isSessionOnly,
+                    sameSite: sameSite,
+                    expiresAt: c.expiresDate
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func deleteCookie(name: String, domain: String, path: String) async -> Bool {
+        let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+        let cookies = await withCheckedContinuation { (cont: CheckedContinuation<[HTTPCookie], Never>) in
+            cookieStore.getAllCookies { list in cont.resume(returning: list) }
+        }
+        guard let match = cookies.first(where: { $0.name == name && $0.domain == domain && $0.path == path }) else {
+            return false
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            cookieStore.delete(match) { cont.resume() }
+        }
+        return true
+    }
 }
 
 @MainActor
@@ -1870,6 +2035,8 @@ protocol TabHostActionDelegate: AnyObject {
     func requestChooseDownloadFolder(completion: @escaping @MainActor (URL?) -> Void)
     func requestRetryDownload(id: UUID)
     func requestExportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void)
+    func requestImportBookmarks(completion: @escaping @MainActor (String, Bool) -> Void)
+    func requestSavePasswordPrompt(tabID: UUID, origin: String, username: String, password: String)
     func interceptCDPDialog(
         tabID: UUID,
         type: String,

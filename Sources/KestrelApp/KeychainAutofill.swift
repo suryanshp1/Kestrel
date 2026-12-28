@@ -98,6 +98,74 @@ enum KeychainAutofill {
         return Credential(username: u, password: p)
     }
 
+    /// Metadata-only check: returns true if a credential exists for the normalized https:// origin
+    /// without decrypting or loading the password into memory.
+    static func hasCredential(forOrigin origin: String) -> Bool {
+        let normalized = normalizeOrigin(origin)
+        guard !normalized.isEmpty else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: normalized,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+    }
+
+    nonisolated static func shouldOfferSavePrompt(
+        origin: String,
+        username: String,
+        password: String,
+        isPrivate: Bool,
+        isAgentOwned: Bool,
+        existing: Credential?
+    ) -> Bool {
+        guard !isPrivate, !isAgentOwned else { return false }
+        let normalized = normalizeOrigin(origin)
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, !cleanUser.isEmpty, !password.isEmpty else { return false }
+        if let existing, existing.username == cleanUser, existing.password == password {
+            return false
+        }
+        return true
+    }
+
+    /// Isolated `kestrel-autofill` content-world observer detecting user-submitted HTTPS login forms.
+    /// Page JS cannot inspect, hook, or spoof messages sent from this world.
+    static let savePromptObserverJS = #"""
+    (() => {
+      if (location.protocol !== 'https:' || window.__kestrelAutofillObserver) return;
+      window.__kestrelAutofillObserver = true;
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+      };
+      const captureFromScope = (scope) => {
+        if (!scope || !window.webkit?.messageHandlers?.kestrelAutofill) return;
+        const pwList = Array.from(scope.querySelectorAll('input[type="password"]')).filter(isVisible);
+        const pw = pwList[0];
+        if (!pw || !pw.value) return;
+        const user = scope.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i], input[type="text"]');
+        const username = user && user.value ? user.value.trim() : '';
+        if (!username) return;
+        try {
+          window.webkit.messageHandlers.kestrelAutofill.postMessage({
+            type: 'offerSave',
+            username: username.slice(0, 160),
+            password: pw.value.slice(0, 512)
+          });
+        } catch (_) {}
+      };
+      document.addEventListener('submit', (ev) => {
+        captureFromScope(ev.target && ev.target.querySelectorAll ? ev.target : document);
+      }, true);
+    })();
+    """#
+
     static func normalizeOrigin(_ raw: String, allowLoopbackHTTP: Bool = false) -> String {
         guard let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),

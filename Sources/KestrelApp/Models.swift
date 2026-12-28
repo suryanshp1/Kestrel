@@ -132,9 +132,159 @@ struct SpaceModel: Identifiable, Codable, Sendable {
         var b: [String] = []
         if let p = proxyTemplate, !p.isEmpty { b.append("Proxy") }
         if let u = userAgentOverride, !u.isEmpty { b.append("Custom UA") }
-        if let t = timezone, !t.isEmpty { b.append(t) }
+        if let t = SpaceTimezonePolicy.validatedIdentifier(timezone) { b.append(t) }
         if allowPrivateNetwork { b.append("LAN dev") }
         return b
+    }
+}
+
+enum SpaceProxyError: Error, Equatable, Sendable {
+    case invalidSyntax
+    case unsupportedScheme(String)
+    case missingHost
+    case invalidPort
+    case missingEnvVar(String)
+    case controlCharacters
+
+    var userMessage: String {
+        switch self {
+        case .invalidSyntax:
+            return "Proxy template must be a valid URL (for example http://user:${PROXY_PASS}@host:8080 or socks5://127.0.0.1:1080)."
+        case .unsupportedScheme(let scheme):
+            return "Unsupported proxy scheme '\(scheme)'. Use http, https, or socks5."
+        case .missingHost:
+            return "Proxy URL is missing a host."
+        case .invalidPort:
+            return "Proxy URL must include a valid port (1–65535)."
+        case .missingEnvVar(let name):
+            return "Environment variable '${\(name)}' is not set."
+        case .controlCharacters:
+            return "Proxy URL cannot contain control characters."
+        }
+    }
+}
+
+struct SpaceProxySpec: Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        case http
+        case https
+        case socks5
+    }
+
+    let kind: Kind
+    let host: String
+    let port: UInt16
+    let username: String?
+    let password: String?
+}
+
+/// Parses per-Space proxy templates with `${ENV_VAR}` interpolation without writing resolved
+/// credentials to disk or logs.
+enum SpaceProxyParser {
+    nonisolated static func interpolateEnv(
+        _ template: String,
+        env: [String: String]
+    ) -> Result<String, SpaceProxyError> {
+        var result = ""
+        result.reserveCapacity(template.count)
+        var idx = template.startIndex
+        while idx < template.endIndex {
+            if template[idx] == "$",
+               template.index(after: idx) < template.endIndex,
+               template[template.index(after: idx)] == "{" {
+                let nameStart = template.index(idx, offsetBy: 2)
+                guard let closeIdx = template[nameStart...].firstIndex(of: "}") else {
+                    return .failure(.invalidSyntax)
+                }
+                let varName = String(template[nameStart..<closeIdx])
+                guard !varName.isEmpty,
+                      varName.first.map({ $0.isLetter || $0 == "_" }) == true,
+                      varName.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+                    return .failure(.invalidSyntax)
+                }
+                guard let value = env[varName], !value.isEmpty else {
+                    return .failure(.missingEnvVar(varName))
+                }
+                result.append(value)
+                idx = template.index(after: closeIdx)
+                continue
+            }
+            result.append(template[idx])
+            idx = template.index(after: idx)
+        }
+        return .success(result)
+    }
+
+    nonisolated static func parse(
+        _ rawTemplate: String,
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Result<SpaceProxySpec, SpaceProxyError> {
+        guard !rawTemplate.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return .failure(.controlCharacters)
+        }
+        let trimmed = rawTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.invalidSyntax) }
+        let expanded: String
+        switch interpolateEnv(trimmed, env: env) {
+        case .success(let val): expanded = val
+        case .failure(let err): return .failure(err)
+        }
+        guard !expanded.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return .failure(.controlCharacters)
+        }
+        guard let components = URLComponents(string: expanded),
+              let rawScheme = components.scheme?.lowercased() else {
+            return .failure(.invalidSyntax)
+        }
+        let kind: SpaceProxySpec.Kind
+        let defaultPort: Int
+        switch rawScheme {
+        case "http":
+            kind = .http
+            defaultPort = 8080
+        case "https":
+            kind = .https
+            defaultPort = 443
+        case "socks5", "socks5h":
+            kind = .socks5
+            defaultPort = 1080
+        default:
+            return .failure(.unsupportedScheme(rawScheme))
+        }
+        guard let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return .failure(.missingHost)
+        }
+        let rawPort = components.port ?? defaultPort
+        guard rawPort >= 1 && rawPort <= 65535 else {
+            return .failure(.invalidPort)
+        }
+        let username = components.user.flatMap { $0.isEmpty ? nil : $0 }
+        let password = components.password.flatMap { $0.isEmpty ? nil : $0 }
+        return .success(SpaceProxySpec(
+            kind: kind,
+            host: host,
+            port: UInt16(rawPort),
+            username: username,
+            password: password
+        ))
+    }
+}
+
+enum SpaceTimezonePolicy {
+    nonisolated static func validatedIdentifier(_ raw: String?) -> String? {
+        guard let raw,
+              !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        guard let tz = TimeZone(identifier: trimmed) else {
+            return nil
+        }
+        return trimmed.uppercased() == "UTC" ? "UTC" : tz.identifier
     }
 }
 

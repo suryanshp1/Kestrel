@@ -17,8 +17,9 @@ struct ExtensionRecord: Identifiable, Sendable {
 /// First-party Apple WKWebExtension (macOS 15.4+) host manager with upfront manifest.json auditing
 /// and explicit per-permission user consent prompts (PRD FR-09).
 @MainActor
-final class ExtensionHost {
+final class ExtensionHost: NSObject {
     private var _controller: AnyObject?
+    private weak var hostWindow: NSWindow?
     private(set) var extensions: [ExtensionRecord] = [
         ExtensionRecord(id: UUID(), name: "Bitwarden Password Manager", version: "2026.11", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil),
         ExtensionRecord(id: UUID(), name: "1Password", version: "8.11", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil),
@@ -32,12 +33,18 @@ final class ExtensionHost {
         ExtensionRecord(id: UUID(), name: "Raindrop.io", version: "6.6", manifestVersion: 3, curatedVerified: true, compatible: true, warnings: [], isEnabled: false, bundleURL: nil)
     ]
 
+    func attach(window: NSWindow?) {
+        self.hostWindow = window
+    }
+
     /// Shared WKWebExtensionController wired to WKWebViewConfiguration.webExtensionController
     /// for non-ephemeral Spaces (ADR-01 / FR-09).
     var sharedController: AnyObject? {
         if #available(macOS 15.4, *) {
             if _controller == nil {
-                _controller = WKWebExtensionController()
+                let ctrl = WKWebExtensionController()
+                ctrl.delegate = self
+                _controller = ctrl
             }
             return _controller
         }
@@ -124,9 +131,95 @@ final class ExtensionHost {
             }
         }
         if let window {
+            self.hostWindow = window
             panel.beginSheetModal(for: window, completionHandler: runHandler)
         } else {
             runHandler(panel.runModal())
         }
+    }
+
+    nonisolated static func statusLabel(compatible: Bool, isEnabled: Bool, hasBundle: Bool) -> String {
+        guard compatible else { return "Unsupported" }
+        return (isEnabled && hasBundle) ? "Loaded" : "Compatible"
+    }
+
+    private func confirmExtensionGrant(
+        title: String,
+        items: [String],
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard !items.isEmpty, let window = hostWindow ?? NSApp.keyWindow else {
+            completion(false)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = "• " + items.sorted().joined(separator: "\n• ")
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Deny")
+        alert.beginSheetModal(for: window) { resp in
+            completion(resp == .alertFirstButtonReturn)
+        }
+    }
+}
+
+@available(macOS 15.4, *)
+extension ExtensionHost: WKWebExtensionControllerDelegate {
+    func webExtensionController(
+        _ controller: WKWebExtensionController,
+        promptForPermissions permissions: Set<WKWebExtension.Permission>,
+        in tab: (any WKWebExtensionTab)?,
+        for extensionContext: WKWebExtensionContext,
+        completionHandler: @escaping (Set<WKWebExtension.Permission>, Date?) -> Void
+    ) {
+        let name = extensionContext.webExtension.displayName ?? "Extension"
+        let labels = permissions.map(\.rawValue)
+        confirmExtensionGrant(title: "Allow \(name) permissions?", items: labels) { allowed in
+            completionHandler(allowed ? permissions : [], nil)
+        }
+    }
+
+    func webExtensionController(
+        _ controller: WKWebExtensionController,
+        promptForPermissionToAccess urls: Set<URL>,
+        in tab: (any WKWebExtensionTab)?,
+        for extensionContext: WKWebExtensionContext,
+        completionHandler: @escaping (Set<URL>, Date?) -> Void
+    ) {
+        let name = extensionContext.webExtension.displayName ?? "Extension"
+        let labels = urls.map(\.absoluteString)
+        confirmExtensionGrant(title: "Allow \(name) to access sites?", items: labels) { allowed in
+            completionHandler(allowed ? urls : [], nil)
+        }
+    }
+
+    func webExtensionController(
+        _ controller: WKWebExtensionController,
+        promptForPermissionMatchPatterns matchPatterns: Set<WKWebExtension.MatchPattern>,
+        in tab: (any WKWebExtensionTab)?,
+        for extensionContext: WKWebExtensionContext,
+        completionHandler: @escaping (Set<WKWebExtension.MatchPattern>, Date?) -> Void
+    ) {
+        let name = extensionContext.webExtension.displayName ?? "Extension"
+        let labels = matchPatterns.map(\.string)
+        confirmExtensionGrant(title: "Allow \(name) site patterns?", items: labels) { allowed in
+            completionHandler(allowed ? matchPatterns : [], nil)
+        }
+    }
+
+    func webExtensionController(
+        _ controller: WKWebExtensionController,
+        presentActionPopup action: WKWebExtension.Action,
+        for context: WKWebExtensionContext,
+        completionHandler: @escaping ((any Error)?) -> Void
+    ) {
+        guard let popover = action.popupPopover,
+              let anchor = (hostWindow ?? NSApp.keyWindow)?.contentView else {
+            completionHandler(nil)
+            return
+        }
+        popover.show(relativeTo: NSRect(x: anchor.bounds.midX, y: anchor.bounds.maxY - 46, width: 1, height: 1), of: anchor, preferredEdge: .minY)
+        completionHandler(nil)
     }
 }

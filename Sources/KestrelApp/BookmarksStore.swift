@@ -186,6 +186,65 @@ final class BookmarksStore {
         return lines.joined(separator: "\n")
     }
 
+    nonisolated static let maxImportBytes = 10 * 1024 * 1024
+
+    /// Parses a Netscape bookmark HTML export safely without executing HTML or invoking a WebView.
+    /// Accepts only http:// and https:// URLs validated by `validateHTTPURL`.
+    nonisolated static func parseNetscapeHTML(_ html: String) -> [(title: String, url: String, folder: String)] {
+        guard !html.isEmpty, html.utf8.count <= maxImportBytes else { return [] }
+
+        func unescapeHTML(_ raw: String) -> String {
+            var s = raw
+            s = s.replacingOccurrences(of: "&quot;", with: "\"")
+            s = s.replacingOccurrences(of: "&#39;", with: "'")
+            s = s.replacingOccurrences(of: "&apos;", with: "'")
+            s = s.replacingOccurrences(of: "&lt;", with: "<")
+            s = s.replacingOccurrences(of: "&gt;", with: ">")
+            s = s.replacingOccurrences(of: "&amp;", with: "&")
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let tagPattern = #"(?is)<H3\b[^>]*>(.*?)</H3>|<A\b[^>]*\bHREF\s*=\s*["']([^"']+)["'][^>]*>(.*?)</A>|(</DL>)"#
+        guard let regex = try? NSRegularExpression(pattern: tagPattern) else { return [] }
+        let ns = html as NSString
+        let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+
+        var folderStack: [String] = ["Bookmarks"]
+        var results: [(title: String, url: String, folder: String)] = []
+        var seen: Set<String> = []
+
+        for m in matches {
+            if results.count >= maxItems { break }
+            if m.range(at: 1).location != NSNotFound {
+                let rawFolder = ns.substring(with: m.range(at: 1))
+                let stripped = rawFolder.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                let clean = unescapeHTML(stripped)
+                if !clean.isEmpty {
+                    folderStack.append(String(clean.prefix(64)))
+                }
+            } else if m.range(at: 2).location != NSNotFound, m.range(at: 3).location != NSNotFound {
+                let rawURL = unescapeHTML(ns.substring(with: m.range(at: 2)))
+                guard let validated = validateHTTPURL(rawURL) else { continue }
+                let key = validated.normalized.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                let rawTitle = ns.substring(with: m.range(at: 3))
+                let strippedTitle = rawTitle.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                let cleanTitle = unescapeHTML(strippedTitle)
+                let folder = folderStack.last ?? "Bookmarks"
+                results.append((
+                    title: cleanTitle.isEmpty ? validated.host : String(cleanTitle.prefix(160)),
+                    url: validated.normalized,
+                    folder: folder
+                ))
+            } else if m.range(at: 4).location != NSNotFound {
+                if folderStack.count > 1 {
+                    folderStack.removeLast()
+                }
+            }
+        }
+        return results
+    }
+
     private static let isoEncoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
