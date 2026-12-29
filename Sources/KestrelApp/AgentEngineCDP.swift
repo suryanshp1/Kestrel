@@ -1455,10 +1455,11 @@ extension AgentEngine {
     }
 
     func takeSnapshotImage(on wv: WKWebView, configuration: WKSnapshotConfiguration) async -> (image: NSImage?, error: Error?) {
-        await withCheckedContinuation { cont in
-            wv.takeSnapshot(with: configuration) { image, err in
-                cont.resume(returning: (image, err))
-            }
+        do {
+            let image = try await wv.takeSnapshot(configuration: configuration)
+            return (image, nil)
+        } catch {
+            return (nil, error)
         }
     }
 

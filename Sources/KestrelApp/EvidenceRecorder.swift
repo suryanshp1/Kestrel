@@ -573,11 +573,7 @@ final class EvidenceRecorder {
     private func snapshotCGImage(from webView: WKWebView, maxWidth: Int, maxHeight: Int?) async -> CGImage? {
         let cfg = WKSnapshotConfiguration()
         cfg.afterScreenUpdates = false
-        let image: NSImage? = await withCheckedContinuation { cont in
-            webView.takeSnapshot(with: cfg) { img, _ in
-                cont.resume(returning: img)
-            }
-        }
+        let image = try? await webView.takeSnapshot(configuration: cfg)
         guard let image else { return nil }
         let cg: CGImage?
         if let direct = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
