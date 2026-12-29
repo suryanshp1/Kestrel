@@ -92,7 +92,7 @@ jobs:
 
       - name: Upload DMG artifact
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Kestrel-arm64-dmg
           path: dist/Kestrel-*-arm64.dmg

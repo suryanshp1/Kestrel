@@ -159,7 +159,7 @@ jobs:
 
       - name: Upload dSYMs (private workflow artifact)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Kestrel-${{ env.VERSION }}-arm64-dSYM
           path: dist/dSYM
@@ -167,7 +167,7 @@ jobs:
 
       - name: Upload dry-run artifact
         if: "!startsWith(github.ref, 'refs/tags/v')"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Kestrel-${{ env.VERSION }}-arm64
           path: |
