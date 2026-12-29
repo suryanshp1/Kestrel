@@ -9,7 +9,7 @@ name = "kestrel_core"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "content-blocking"] }
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "content-blocking"] }
 aes-gcm = { version = "0.10", features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.23"
