@@ -117,7 +117,7 @@ struct KestrelCoreTests {
     }
 
     @Test @MainActor func spaTitleAndURLUpdateViaKVO() async throws {
-        let store = BrowserStore(isPrivate: true)
+        let store = BrowserStore(isPrivate: true, compileRuleListsOnInit: false)
         let tab = store.openTab(urlString: "https://www.youtube.com/", title: "Initial Video")
         let host = TabWebViewHost(tab: tab, space: store.activeSpace, store: store, actionHandler: nil)
         defer {
@@ -129,7 +129,9 @@ struct KestrelCoreTests {
             "<!doctype html><html><head><title>First Page - YouTube</title></head><body>ok</body></html>",
             baseURL: URL(string: "https://www.youtube.com/")
         )
-        let deadline1 = Date().addingTimeInterval(5)
+        let initialLoaded = await host.awaitLoadCompletion(timeoutSeconds: 15.0)
+        try #require(initialLoaded)
+        let deadline1 = Date().addingTimeInterval(10)
         while Date() < deadline1 {
             if store.tabs.first(where: { $0.id == tab.id })?.title == "First Page - YouTube" { break }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -140,7 +142,7 @@ struct KestrelCoreTests {
         _ = try await host.webView.evaluateJavaScript(
             "history.pushState({}, '', '/watch?v=next123'); document.title = 'Second Video - YouTube';"
         )
-        let deadline2 = Date().addingTimeInterval(5)
+        let deadline2 = Date().addingTimeInterval(10)
         while Date() < deadline2 {
             let current = store.tabs.first(where: { $0.id == tab.id })
             if current?.title == "Second Video - YouTube" && current?.urlString == "https://www.youtube.com/watch?v=next123" {

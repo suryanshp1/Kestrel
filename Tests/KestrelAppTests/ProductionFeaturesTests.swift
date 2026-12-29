@@ -265,6 +265,9 @@ struct ProductionFeaturesTests {
         #expect(html.contains("Line1 Line2"))
         #expect(!html.contains("Line1\r\nLine2"))
 
+        // Drain pending async writes from add/addBatch before overwriting the fixture file.
+        store.flush()
+
         // Seed file directly with mixed valid and invalid schemes, verify load(from:) filters strictly.
         let now = ISO8601DateFormatter().string(from: Date())
         let seeded: [[String: String]] = [
