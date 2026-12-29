@@ -14,7 +14,9 @@ use serde_json::json;
 use std::env;
 use std::fs;
 
-const CLI_USAGE: &str = "Usage: kestrel <mcp [--slim] [--allow-private-network] [--http --port N]|cdp <status|serve [--port 9222] [--require-token] [--allow-private-network]>|fetch <url> [--dump markdown|links|ax|text] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>";
+const CLI_USAGE: &str = "Usage: kestrel <mcp [--slim] [--allow-private-network] [--http --port N]|cdp <status|serve [--port 9222] [--require-token|--insecure-no-auth] [--allow-private-network]>|fetch <url> [--dump markdown|links|ax|text] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>";
+
+const MAX_VAULT_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_vault_input(src: &str) -> Result<String, String> {
     if src.is_empty() {
@@ -22,6 +24,12 @@ fn read_vault_input(src: &str) -> Result<String, String> {
     }
     let path = std::path::Path::new(src);
     if path.exists() {
+        let len = fs::metadata(path)
+            .map_err(|e| format!("failed to stat '{}': {}", src, e))?
+            .len();
+        if len > MAX_VAULT_INPUT_BYTES {
+            return Err(format!("input '{}' exceeds 16 MiB limit ({} bytes)", src, len));
+        }
         return fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", src, e));
     }
     if src.starts_with('{') || src.starts_with('[') {
@@ -47,25 +55,33 @@ fn markdown_to_plain_text(md: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("  ");
         }
-        // Unwrap [label](url) -> label
+        // Single-pass linear unwrap of [label](url) -> label (avoids O(n^2) rescanning on unmatched '[').
         let mut unwrapped = String::with_capacity(line.len());
-        let chars: Vec<char> = line.chars().collect();
+        let bytes = line.as_bytes();
         let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '[' {
-                if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']').map(|p| p + i + 1) {
-                    if close_br + 1 < chars.len() && chars[close_br + 1] == '(' {
-                        if let Some(close_p) = chars[close_br + 2..].iter().position(|&c| c == ')').map(|p| p + close_br + 2) {
-                            let label: String = chars[i + 1..close_br].iter().collect();
-                            unwrapped.push_str(&label);
-                            i = close_p + 1;
-                            continue;
-                        }
+        let mut last_unmatched_open: Option<usize> = None;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                last_unmatched_open = Some(unwrapped.len());
+                unwrapped.push('[');
+                i += 1;
+            } else if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if let Some(open_pos) = last_unmatched_open.take() {
+                    if let Some(rel_close) = line[i + 2..].find(')') {
+                        let label = unwrapped[open_pos + 1..].to_string();
+                        unwrapped.truncate(open_pos);
+                        unwrapped.push_str(&label);
+                        i += 2 + rel_close + 1;
+                        continue;
                     }
                 }
+                unwrapped.push(']');
+                i += 1;
+            } else {
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                unwrapped.push(ch);
+                i += ch.len_utf8();
             }
-            unwrapped.push(chars[i]);
-            i += 1;
         }
         if !unwrapped.trim().is_empty() {
             out.push(unwrapped.trim().to_string());
@@ -193,7 +209,7 @@ fn main() {
                         .find(|w| w[0] == "--port")
                         .and_then(|w| w[1].parse().ok())
                         .unwrap_or(9222);
-                    let require_token = args.iter().any(|a| a == "--require-token");
+                    let insecure_no_auth = args.iter().any(|a| a == "--insecure-no-auth");
                     let allow_private = args.iter().any(|a| a == "--allow-private-network");
                     let env_token = env::var("KESTREL_CDP_TOKEN").ok().filter(|s| !s.is_empty());
                     if let Some(ref tok) = env_token {
@@ -204,13 +220,20 @@ fn main() {
                     }
                     let bearer_token = if let Some(tok) = env_token {
                         Some(tok)
-                    } else if require_token {
+                    } else if insecure_no_auth {
+                        eprintln!("WARNING: running CDP server without bearer auth (--insecure-no-auth)");
+                        None
+                    } else {
                         use std::io::Write;
                         use std::os::unix::fs::OpenOptionsExt;
                         let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
                         let tok_dir = env::var_os("KESTREL_DATA_DIR")
                             .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp")).join("Kestrel"));
+                            .or_else(|| dirs::data_dir().map(|d| d.join("Kestrel")));
+                        let Some(tok_dir) = tok_dir else {
+                            eprintln!("kestrel cdp error: cannot resolve data dir for cdp.token; set KESTREL_CDP_TOKEN or KESTREL_DATA_DIR");
+                            std::process::exit(1);
+                        };
                         let _ = std::fs::create_dir_all(&tok_dir);
                         let tok_path = tok_dir.join("cdp.token");
                         let _ = std::fs::remove_file(&tok_path);
@@ -227,8 +250,6 @@ fn main() {
                             std::process::exit(1);
                         }
                         Some(tok)
-                    } else {
-                        None
                     };
                     let allowed_origins: Vec<String> = env::var("KESTREL_CDP_ALLOWED_ORIGINS")
                         .unwrap_or_default()
@@ -352,17 +373,9 @@ fn main() {
             }
         }
         "audit" => {
-            let verify = camel::audit_verify();
+            // `audit_read` already returns `{ verify, entries }` from core (avoid verifying twice).
             let raw = camel::audit_read(20);
-            let entries = raw
-                .get("entries")
-                .cloned()
-                .unwrap_or_else(|| raw.clone());
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "verify": verify, "entries": entries }))
-                    .unwrap()
-            );
+            println!("{}", serde_json::to_string_pretty(&raw).unwrap());
         }
         "ext-audit" => {
             let manifest = args.get(2).map(String::as_str).unwrap_or("{}");
@@ -536,8 +549,32 @@ fn main() {
             }
         }
         "kill" => {
-            let entry = camel::audit_append("cli", "user", "kill_switch", "all-agents", "ok", "CLI global kill switch invoked");
-            println!("{}", serde_json::to_string_pretty(&entry).unwrap());
+            let live_result = mcp::try_forward_to_app(json!({
+                "tool": "agent_kill",
+                "args": {}
+            }));
+            let live_status = match live_result {
+                mcp::ForwardResult::Response(_) => "signaled_live_gui",
+                mcp::ForwardResult::NotRunning => "gui_not_running",
+                mcp::ForwardResult::TimedOut(_) => "gui_timeout",
+                mcp::ForwardResult::Failed(_) => "gui_signal_failed",
+            };
+            let entry = camel::audit_append(
+                "cli",
+                "user",
+                "kill_switch",
+                "all-agents",
+                "ok",
+                &format!("CLI global kill switch invoked ({})", live_status),
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "live_status": live_status,
+                    "audit": entry
+                }))
+                .unwrap()
+            );
         }
         "pipeline" => {
             let goal = args.get(2).map(String::as_str).unwrap_or("Read page summary");

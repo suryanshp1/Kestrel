@@ -85,14 +85,16 @@ final class ReadingListStore {
         persist(sync: true)
     }
 
+    private static let sharedEncoder = JSONEncoder()
+    private static let sharedDecoder = JSONDecoder()
+
     private func persist(sync: Bool = false) {
         guard !isPrivate else { return }
-        let snapshot = allItems
+        guard let data = try? Self.sharedEncoder.encode(allItems) else { return }
         let dest = storageURL
         let work: @Sendable () -> Void = {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: dest, options: .atomic)
-            }
+            try? data.write(to: dest, options: .atomic)
+            _ = chmod(dest.path, 0o600)
         }
         if sync {
             ioQueue.sync(execute: work)
@@ -103,7 +105,7 @@ final class ReadingListStore {
 
     private static func load(from url: URL) -> [ReadingListItem] {
         guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ReadingListItem].self, from: data) else {
+              let decoded = try? sharedDecoder.decode([ReadingListItem].self, from: data) else {
             return []
         }
         return Array(decoded.prefix(maxItems))

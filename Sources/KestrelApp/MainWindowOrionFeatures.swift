@@ -199,6 +199,18 @@ extension MainWindowController {
     func openLocalPDF(url: URL) {
         guard let viewer = PDFViewerWindowController(fileURL: url) else { return }
         pdfViewers.append(viewer)
+        if let viewerWindow = viewer.window {
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: viewerWindow,
+                queue: .main
+            ) { [weak self, weak viewer] _ in
+                Task { @MainActor in
+                    guard let self, let viewer else { return }
+                    self.pdfViewers.removeAll { $0 === viewer }
+                }
+            }
+        }
         viewer.showWindow(nil)
         viewer.window?.makeKeyAndOrderFront(nil)
         store.recordEvent(actor: "pdf", action: "open_local", target: url.lastPathComponent, status: "ok", detail: "Opened in native PDFKit viewer", tokens: 0, owasp: nil)
@@ -207,12 +219,6 @@ extension MainWindowController {
     @objc func translateActivePage() {
         guard let tab = store.activeTab, !tab.urlString.hasPrefix("kestrel://"),
               let wv = activeWebView(), let window else { return }
-        guard #available(macOS 15.0, *) else {
-            let alert = NSAlert()
-            alert.messageText = "Translation requires macOS 15 or newer"
-            alert.beginSheetModal(for: window)
-            return
-        }
         wv.evaluateJavaScript("(document.body ? document.body.innerText : '').trim().slice(0, 6000)") { [weak self] res, _ in
             guard let self, let text = res as? String, !text.isEmpty else { return }
             Task { @MainActor in

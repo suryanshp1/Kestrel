@@ -21,3 +21,7 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 opt-level = "z"
+
+# Optimize adblock-rust matching and PBKDF2/AES-GCM hot paths for speed while keeping CLI size-optimized.
+[profile.release.package.kestrel-core]
+opt-level = 3

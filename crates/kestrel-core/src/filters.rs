@@ -149,14 +149,39 @@ pub fn append_custom_rule(rule: &str) -> Result<shield::ShieldInitSummary, Strin
         return Err("Scriptlet rules (+js) are not permitted via append_custom_rule".into());
     }
     let path = filters_dir().join("custom.txt");
-    let mut existing = fs::read_to_string(&path).unwrap_or_default();
-    if !existing.lines().any(|l| l.trim() == trimmed) {
-        if !existing.is_empty() && !existing.ends_with('\n') {
+    static CUSTOM_RULES_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+    {
+        let _guard = crate::util::lock_or_recover(&CUSTOM_RULES_LOCK);
+        let mut existing = fs::read_to_string(&path).unwrap_or_default();
+        if !existing.lines().any(|l| l.trim() == trimmed) {
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(trimmed);
             existing.push('\n');
+            let tmp_path = path.with_extension(format!("txt.{}.tmp", uuid::Uuid::new_v4().simple()));
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("Write custom.txt tmp failed: {}", e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            use std::io::Write;
+            if let Err(e) = file.write_all(existing.as_bytes()).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Write custom.txt failed: {}", e));
+            }
+            drop(file);
+            if let Err(e) = fs::rename(&tmp_path, &path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Rename custom.txt failed: {}", e));
+            }
         }
-        existing.push_str(trimmed);
-        existing.push('\n');
-        fs::write(&path, &existing).map_err(|e| format!("Write custom.txt failed: {}", e))?;
     }
     let all = load_cached_rules_text();
     Ok(shield::init_shield(&all, true))

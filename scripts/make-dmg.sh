@@ -2,8 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")"
 APP="$ROOT/dist/Kestrel.app"
-DMG="$ROOT/dist/Kestrel-0.1.0-arm64.dmg"
+DMG="$ROOT/dist/Kestrel-${VERSION}-arm64.dmg"
 
 if [ ! -d "$APP" ]; then
   echo "Building Kestrel.app first..."

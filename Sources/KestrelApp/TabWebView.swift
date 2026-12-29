@@ -92,7 +92,7 @@ final class KestrelSchemeHandler: NSObject, WKURLSchemeHandler {
             "Content-Type": mime,
             "Content-Length": String(data.count),
             "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'self' kestrel:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            "Content-Security-Policy": "default-src 'self' kestrel:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         ]
         if let httpResp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
             urlSchemeTask.didReceive(httpResp)
@@ -682,8 +682,8 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         controller.add(weakHandler, name: "kestrelWebMCP")
         for list in ruleLists { controller.add(list) }
 
-        // Reuse cached scriptlet JS instead of crossing C-FFI & locking SHIELD on every new tab.
-        let guardedScriptlet = "if (location.protocol !== 'kestrel:') {\n\(Self.cachedScriptletJS)\n}"
+        // Scope YouTube scriptlets strictly to YouTube hosts (never execute them on unrelated origins).
+        let guardedScriptlet = "if (location.protocol !== 'kestrel:' && /(^|\\.)youtube\\.com$/i.test(location.hostname)) {\n\(Self.cachedScriptletJS)\n}"
         controller.addUserScript(WKUserScript(source: guardedScriptlet, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.webMCPBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         controller.addUserScript(WKUserScript(source: KestrelWebScripts.consoleCaptureJS, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
@@ -1931,7 +1931,9 @@ final class TabWebViewHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard let rule = (try? await evalStringInWorld(DevToolsScripts.hideNodeJS(nodeId: nodeId), world: devtoolsWorld)),
               !rule.isEmpty, rule != "<null>" else { return nil }
         if rule.contains("##") {
-            _ = KestrelCoreBridge.filtersAppendCustom(rule)
+            Task.detached(priority: .utility) {
+                _ = KestrelCoreBridge.filtersAppendCustom(rule)
+            }
             store?.recordEvent(actor: "devtools", action: "hide_element", target: rule, status: "ok", detail: "Persisted cosmetic rule via DevTools", tokens: 0, owasp: nil)
         }
         return rule

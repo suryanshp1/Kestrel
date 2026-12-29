@@ -158,24 +158,30 @@ enum KeychainAutofill {
     static func loadAll(origin: String) -> [Credential] {
         let normalized = normalizeOrigin(origin)
         guard !normalized.isEmpty else { return [] }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecReturnAttributes as String: true,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll
-        ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let items = result as? [[String: Any]] else {
-            return []
+        // Query attributes only first so unrelated origins' passwords are never decrypted into memory.
+        let attrs = listRawAttributes()
+        let matchingAccounts = attrs.compactMap { item -> String? in
+            guard let rawAccount = item[kSecAttrAccount as String] as? String,
+                  matchesOrigin(rawAccount, origin: normalized) else {
+                return nil
+            }
+            return rawAccount
         }
+        guard !matchingAccounts.isEmpty else { return [] }
+
         var byUser: [String: Credential] = [:]
         var isCompositeByUser: [String: Bool] = [:]
-        for item in items {
-            guard let rawAccount = item[kSecAttrAccount as String] as? String,
-                  matchesOrigin(rawAccount, origin: normalized),
-                  let data = item[kSecValueData as String] as? Data,
+        for rawAccount in matchingAccounts {
+            let itemQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: rawAccount,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne
+            ]
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(itemQuery as CFDictionary, &result) == errSecSuccess,
+                  let data = result as? Data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String],
                   let u = obj["u"], !u.isEmpty,
                   let p = obj["p"], !p.isEmpty else {

@@ -372,7 +372,11 @@ final class AgentEngine {
         umask(oldMask)
         guard bound == 0 else { close(fd); return }
         chmod(sockPath, 0o600)
-        guard listen(fd, 8) == 0 else { close(fd); return }
+        guard listen(fd, 32) == 0 else { close(fd); return }
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
         self.socketFD = fd
 
         let source = Self.makeAcceptSource(fd: fd) { [weak self] clientFD in
@@ -397,12 +401,22 @@ final class AgentEngine {
     ) -> DispatchSourceRead {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue.global(qos: .userInitiated))
         source.setEventHandler {
-            let clientFD = accept(fd, nil, nil)
-            if clientFD >= 0 {
+            while true {
+                let clientFD = accept(fd, nil, nil)
+                if clientFD < 0 {
+                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                        if errno == EINTR { continue }
+                    }
+                    break
+                }
                 DispatchQueue.global(qos: .userInitiated).async {
                     onClient(clientFD)
                 }
             }
+        }
+        // Close fd strictly inside the cancel handler to avoid FD-reuse race with concurrent accept().
+        source.setCancelHandler {
+            close(fd)
         }
         return source
     }
@@ -1159,14 +1173,16 @@ final class AgentEngine {
                 default:
                     safeProfile = "lockdown"
                 }
-                let raw = KestrelCoreBridge.camelRunPipelineJSON(
-                    sessionID: sessionID,
-                    goal: camelGoal,
-                    targetURL: camelURL,
-                    domText: camelDomText,
-                    keys: camelKeys,
-                    profile: safeProfile
-                )
+                let raw = await Task.detached(priority: .userInitiated) {
+                    KestrelCoreBridge.camelRunPipelineJSON(
+                        sessionID: sessionID,
+                        goal: camelGoal,
+                        targetURL: camelURL,
+                        domText: camelDomText,
+                        keys: camelKeys,
+                        profile: safeProfile
+                    )
+                }.value
                 guard let data = raw.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     finish(["ok": false, "error": "Failed to decode camel_plan report"])
@@ -1599,7 +1615,10 @@ final class AgentEngine {
     }
 
     deinit {
-        socketSource?.cancel()
-        if socketFD >= 0 { close(socketFD) }
+        if let source = socketSource {
+            source.cancel()
+        } else if socketFD >= 0 {
+            close(socketFD)
+        }
     }
 }

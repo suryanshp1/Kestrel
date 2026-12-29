@@ -110,9 +110,13 @@ struct ProxyHandle {
 }
 
 static ACTIVE_PROXY: LazyLock<Mutex<Option<ProxyHandle>>> = LazyLock::new(|| Mutex::new(None));
+static PROXY_LIFECYCLE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+const PROXY_THREAD_STACK_BYTES: usize = 1024 * 1024;
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
 
 pub fn try_start_proxy(allowlist: Vec<String>, profile: &str) -> Result<ProxyStartResult, String> {
-    stop_proxy();
+    let _lifecycle = lock_or_recover(&PROXY_LIFECYCLE_LOCK);
+    stop_proxy_locked();
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind loopback proxy: {}", e))?;
     let port = listener
@@ -134,7 +138,7 @@ pub fn try_start_proxy(allowlist: Vec<String>, profile: &str) -> Result<ProxySta
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -149,18 +153,19 @@ impl Drop for ConnGuard {
             }
             match incoming {
                 Ok(mut stream) => {
-                    if active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+                    if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_CONNS {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
                         let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         continue;
                     }
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                    active_conns.fetch_add(1, Ordering::Relaxed);
                     let c = cfg.clone();
                     let guard = ConnGuard(active_conns.clone());
                     let mut fallback = stream.try_clone().ok();
                     let spawned = thread::Builder::new()
-                        .stack_size(256 * 1024)
+                        .name("kestrel-proxy".into())
+                        .stack_size(PROXY_THREAD_STACK_BYTES)
                         .spawn(move || {
                             let _guard = guard;
                             handle_connection(stream, c);
@@ -200,44 +205,44 @@ pub fn start_proxy(allowlist: Vec<String>, profile: &str) -> ProxyStartResult {
     })
 }
 
-pub fn stop_proxy() -> bool {
-    if let Ok(mut guard) = ACTIVE_PROXY.lock() {
-        if let Some(handle) = guard.take() {
-            handle.stop_flag.store(true, Ordering::Relaxed);
-            // Wake the blocking accept() loop immediately.
-            let _ = TcpStream::connect(("127.0.0.1", handle.port));
-            return true;
-        }
+fn stop_proxy_locked() -> bool {
+    let mut guard = lock_or_recover(&ACTIVE_PROXY);
+    if let Some(handle) = guard.take() {
+        handle.stop_flag.store(true, Ordering::Relaxed);
+        // Wake the blocking accept() loop immediately.
+        let _ = TcpStream::connect(("127.0.0.1", handle.port));
+        return true;
     }
     false
 }
 
+pub fn stop_proxy() -> bool {
+    let _lifecycle = lock_or_recover(&PROXY_LIFECYCLE_LOCK);
+    stop_proxy_locked()
+}
+
 pub fn configure_proxy(allowlist: Vec<String>, profile: &str) {
-    if let Ok(guard) = ACTIVE_PROXY.lock() {
-        if let Some(handle) = guard.as_ref() {
-            if let Ok(mut cfg) = handle.config.lock() {
-                cfg.allowlist = allowlist;
-                cfg.profile = profile.to_string();
-            }
-        }
+    let guard = lock_or_recover(&ACTIVE_PROXY);
+    if let Some(handle) = guard.as_ref() {
+        let mut cfg = lock_or_recover(&handle.config);
+        cfg.allowlist = allowlist;
+        cfg.profile = profile.to_string();
     }
 }
 
 pub fn proxy_stats() -> ProxyStats {
-    if let Ok(guard) = ACTIVE_PROXY.lock() {
-        if let Some(handle) = guard.as_ref() {
-            if let Ok(cfg) = handle.config.lock() {
-                return ProxyStats {
-                    running: true,
-                    port: cfg.port,
-                    profile: cfg.profile.clone(),
-                    allowlist_count: cfg.allowlist.len(),
-                    inspected_requests: cfg.inspected,
-                    blocked_requests: cfg.blocked,
-                    recent_blocks: cfg.recent_blocks.clone(),
-                };
-            }
-        }
+    let guard = lock_or_recover(&ACTIVE_PROXY);
+    if let Some(handle) = guard.as_ref() {
+        let cfg = lock_or_recover(&handle.config);
+        return ProxyStats {
+            running: true,
+            port: cfg.port,
+            profile: cfg.profile.clone(),
+            allowlist_count: cfg.allowlist.len(),
+            inspected_requests: cfg.inspected,
+            blocked_requests: cfg.blocked,
+            recent_blocks: cfg.recent_blocks.clone(),
+        };
     }
     ProxyStats {
         running: false,
@@ -273,29 +278,33 @@ fn verify_proxy_auth(headers: &[String], expected_token: &str) -> bool {
     if expected_token.is_empty() {
         return false;
     }
+    let mut auth_val: Option<&str> = None;
     for h in headers {
         if let Some((name, val)) = h.split_once(':') {
             if name.trim().eq_ignore_ascii_case("proxy-authorization") {
-                let trimmed_orig = val.trim();
-                let mut parts = trimmed_orig.splitn(2, |c: char| c.is_ascii_whitespace());
-                let scheme = parts.next().unwrap_or("");
-                let param = parts.next().unwrap_or("").trim();
-                if scheme.eq_ignore_ascii_case("basic") {
-                    if let Ok(decoded) = B64.decode(param) {
-                        if let Ok(creds) = std::str::from_utf8(&decoded) {
-                            let pass = creds.split_once(':').map(|(_, p)| p).unwrap_or(creds);
-                            if constant_time_eq(pass.as_bytes(), expected_token.as_bytes()) {
-                                return true;
-                            }
-                        }
-                    }
-                } else if scheme.eq_ignore_ascii_case("bearer")
-                    && constant_time_eq(param.as_bytes(), expected_token.as_bytes())
-                {
-                    return true;
+                if auth_val.is_some() {
+                    // Reject duplicate Proxy-Authorization headers to avoid ambiguity.
+                    return false;
                 }
+                auth_val = Some(val.trim());
             }
         }
+    }
+    let Some(trimmed_orig) = auth_val else {
+        return false;
+    };
+    let mut parts = trimmed_orig.splitn(2, |c: char| c.is_ascii_whitespace());
+    let scheme = parts.next().unwrap_or("");
+    let param = parts.next().unwrap_or("").trim();
+    if scheme.eq_ignore_ascii_case("basic") {
+        if let Ok(decoded) = B64.decode(param) {
+            if let Ok(creds) = std::str::from_utf8(&decoded) {
+                let pass = creds.split_once(':').map(|(_, p)| p).unwrap_or(creds);
+                return constant_time_eq(pass.as_bytes(), expected_token.as_bytes());
+            }
+        }
+    } else if scheme.eq_ignore_ascii_case("bearer") {
+        return constant_time_eq(param.as_bytes(), expected_token.as_bytes());
     }
     false
 }
@@ -310,6 +319,7 @@ fn write_proxy_auth_required(stream: &mut TcpStream) -> std::io::Result<()> {
     )
 }
 
+/// Empty allowlist means unmanaged mode (no FQDN restriction); Shield, URL Guard, and DLP still apply.
 fn is_allowed_fqdn(host: &str, allowlist: &[String]) -> bool {
     if allowlist.is_empty() {
         return true;
@@ -346,11 +356,16 @@ fn handle_connection(mut client: TcpStream, cfg: Arc<Mutex<ProxyConfig>>) {
     let method = parts[0];
     let target = parts[1];
 
-    // Drain headers with strict count and line-size limits to avoid memory abuse and smuggling.
+    // Drain headers with strict count, line-size, and total deadline limits (anti-slowloris).
+    let header_deadline = std::time::Instant::now() + HEADER_READ_DEADLINE;
     let mut headers = Vec::new();
     let mut line = String::new();
     let mut saw_end = false;
     for _ in 0..64 {
+        if std::time::Instant::now() >= header_deadline {
+            let _ = write_forbidden(&mut client, "Request header deadline exceeded");
+            return;
+        }
         match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
             Ok(0) => {
                 saw_end = true;

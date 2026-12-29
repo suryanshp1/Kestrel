@@ -59,7 +59,7 @@ jobs:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-release-metrics.jsonl
         run: |
           chmod +x scripts/verify-metrics.sh
-          ./scripts/verify-metrics.sh
+          ./scripts/verify-metrics.sh --skip-tests
 
       - name: Generate SHA-256 checksum
         working-directory: dist

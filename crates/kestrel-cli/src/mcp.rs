@@ -21,7 +21,7 @@ pub struct McpServerOptions {
 const MAX_HTTP_CONNS: usize = 32;
 const MAX_IPC_RESP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
-const CLI_THREAD_STACK_BYTES: usize = 256 * 1024;
+const CLI_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
@@ -302,11 +302,13 @@ fn dispatch_jsonrpc_line(raw: &str, slim: bool, allow_private_network: bool) -> 
         }
     };
 
+    let has_id = msg.get("id").is_some() && !msg.get("id").is_some_and(Value::is_null);
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    if method == "notifications/initialized" {
+    // Per JSON-RPC 2.0 / MCP spec, never emit responses/errors for notifications (messages without id).
+    if method.starts_with("notifications/") || (!has_id && !method.is_empty()) {
         return None;
     }
 

@@ -36,14 +36,30 @@ if [ -d "$ROOT/Resources/extensions" ]; then
 fi
 chmod +x "$APP_DIR/Contents/MacOS/KestrelApp" "$APP_DIR/Contents/MacOS/kestrel" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 install_name_tool -id "@rpath/libkestrel_core.dylib" "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
-install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/KestrelApp" 2>/dev/null || true
-install_name_tool -delete_rpath "$ROOT/target/release" "$APP_DIR/Contents/MacOS/kestrel" 2>/dev/null || true
+# Ensure @executable_path/../Frameworks is present and strip any build-machine LC_RPATH entries.
+if ! otool -l "$APP_DIR/Contents/MacOS/KestrelApp" | grep -q "@executable_path/../Frameworks"; then
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/KestrelApp"
+fi
+while IFS= read -r rpath; do
+  case "$rpath" in
+    /Library/Developer/*|"$ROOT/target/release")
+      install_name_tool -delete_rpath "$rpath" "$APP_DIR/Contents/MacOS/KestrelApp"
+      ;;
+  esac
+done < <(otool -l "$APP_DIR/Contents/MacOS/KestrelApp" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+if otool -l "$APP_DIR/Contents/MacOS/kestrel" | grep -q "$ROOT/target/release"; then
+  install_name_tool -delete_rpath "$ROOT/target/release" "$APP_DIR/Contents/MacOS/kestrel"
+fi
 # Archive debug symbols outside the .app bundle so release crashes stay symbolicated without bloating dist/.app.
 DSYM_DIR="$ROOT/dist/dSYM"
 rm -rf "$DSYM_DIR"
 mkdir -p "$DSYM_DIR"
-dsymutil "$APP_DIR/Contents/MacOS/KestrelApp" -o "$DSYM_DIR/KestrelApp.dSYM" 2>/dev/null || true
-dsymutil "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib" -o "$DSYM_DIR/libkestrel_core.dylib.dSYM" 2>/dev/null || true
+if ! dsymutil "$APP_DIR/Contents/MacOS/KestrelApp" -o "$DSYM_DIR/KestrelApp.dSYM"; then
+  echo "WARNING: dsymutil failed for KestrelApp" >&2
+fi
+if ! dsymutil "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib" -o "$DSYM_DIR/libkestrel_core.dylib.dSYM"; then
+  echo "WARNING: dsymutil failed for libkestrel_core.dylib" >&2
+fi
 strip "$APP_DIR/Contents/MacOS/KestrelApp"
 strip -x "$APP_DIR/Contents/Frameworks/libkestrel_core.dylib"
 

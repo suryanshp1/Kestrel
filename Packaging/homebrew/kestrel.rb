@@ -2,10 +2,10 @@ cask "kestrel" do
   version "0.1.0"
   sha256 :no_check # Replace with release SHA-256 on tagged build
 
-  url "https://github.com/kestrel-browser/kestrel/releases/download/v#{version}/Kestrel-#{version}-arm64.dmg"
+  url "https://github.com/suryanshp1/Kestrel/releases/download/v#{version}/Kestrel-#{version}-arm64.dmg"
   name "Kestrel"
   desc "Lightweight native macOS browser with adblock-rust shields and CaMeL agent security"
-  homepage "https://github.com/kestrel-browser/kestrel"
+  homepage "https://github.com/suryanshp1/Kestrel"
 
   depends_on macos: ">= :sequoia"
   depends_on arch: :arm64

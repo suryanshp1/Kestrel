@@ -8,7 +8,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_BIDI_CONNECTIONS: usize = 16;
-const BIDI_THREAD_STACK_BYTES: usize = 256 * 1024;
+const BIDI_THREAD_STACK_BYTES: usize = 1024 * 1024;
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {

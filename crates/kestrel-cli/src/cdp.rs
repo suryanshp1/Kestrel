@@ -22,7 +22,7 @@ const MAX_CDP_CONNS: usize = 16;
 const MAX_DOM_NODES: usize = 512;
 const MAX_PRELOAD_SCRIPTS: usize = 64;
 const MAX_PRELOAD_TOTAL_BYTES: usize = 512 * 1024;
-const CDP_THREAD_STACK_BYTES: usize = 256 * 1024;
+const CDP_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_CONTEXT_ID: &str = "kestrel-default-context";
 
 struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
@@ -322,6 +322,27 @@ fn now_secs() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn percent_decode_query_url(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn is_loopback_host(host: Option<&str>, expected_port: u16) -> bool {
@@ -648,7 +669,12 @@ fn handle_client(mut stream: TcpStream, bound_port: u16, opts: &CdpServerOptions
         }
         ("PUT", "/json/new") | ("GET", "/json/new") => {
             let qs = query_string(&head.target);
-            let target_url = if qs.is_empty() { "about:blank" } else { qs };
+            let decoded_qs = if qs.is_empty() {
+                String::new()
+            } else {
+                percent_decode_query_url(qs)
+            };
+            let target_url = if decoded_qs.is_empty() { "about:blank" } else { decoded_qs.as_str() };
             let mut used_allow_private = false;
             if target_url != "about:blank" {
                 let guard = url_guard::validate_url_with_options(target_url, "agent_readonly", opts.allow_private_network);

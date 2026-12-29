@@ -20,14 +20,18 @@ extern "C" {
 
 const LOCK_SH: std::ffi::c_int = 1;
 const LOCK_EX: std::ffi::c_int = 2;
+const LOCK_NB: std::ffi::c_int = 4;
 const LOCK_UN: std::ffi::c_int = 8;
 
 struct FileLockGuard(File);
 
-const O_NOFOLLOW: std::ffi::c_int = 0x0100; // macOS O_NOFOLLOW
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: std::ffi::c_int = 0x0100;
+#[cfg(not(target_os = "macos"))]
+const O_NOFOLLOW: std::ffi::c_int = 0o400000;
 
 impl FileLockGuard {
-    fn acquire(lock_path: &Path, exclusive: bool) -> Option<Self> {
+    fn acquire_nb(lock_path: &Path, exclusive: bool) -> Option<Self> {
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -36,8 +40,8 @@ impl FileLockGuard {
             .custom_flags(O_NOFOLLOW)
             .open(lock_path)
             .ok()?;
-        let op = if exclusive { LOCK_EX } else { LOCK_SH };
-        // Advisory cross-process lock coordinating Kestrel.app, kestrel CLI, MCP, and BiDi writers.
+        let op = (if exclusive { LOCK_EX } else { LOCK_SH }) | LOCK_NB;
+        // Non-blocking advisory cross-process lock coordinating Kestrel.app, kestrel CLI, MCP, and BiDi writers.
         let rc = unsafe { flock(file.as_raw_fd(), op) };
         if rc == 0 { Some(Self(file)) } else { None }
     }
@@ -86,8 +90,11 @@ static BASE64_BLOB_RE: LazyLock<Regex> =
 
 static AUDIT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 const MAX_BREAKER_SESSIONS: usize = 512;
-static BREAKER_STATE: LazyLock<Mutex<BTreeMap<String, (String, u32)>>> =
+const MAX_SCAN_TEXT_BYTES: usize = 512 * 1024;
+type BreakerStateMap = BTreeMap<String, (String, u32, u64)>;
+static BREAKER_STATE: LazyLock<Mutex<BreakerStateMap>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static BREAKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitBreakerStatus {
@@ -107,13 +114,20 @@ pub fn record_agent_failure(session_id: &str, signature: &str) -> CircuitBreaker
         || sig_l.contains("captcha");
 
     if !map.contains_key(session_id) && map.len() >= MAX_BREAKER_SESSIONS {
-        if let Some(oldest) = map.keys().next().cloned() {
-            map.remove(&oldest);
+        // Evict least-recently-updated session (not lexicographically smallest ID).
+        if let Some(lru_key) = map
+            .iter()
+            .min_by_key(|(_, (_, _, seq))| *seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&lru_key);
         }
     }
+    let seq = BREAKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let entry = map
         .entry(session_id.to_string())
-        .or_insert_with(|| (signature.to_string(), 0));
+        .or_insert_with(|| (signature.to_string(), 0, seq));
+    entry.2 = seq;
     if entry.0 == signature {
         entry.1 += 1;
     } else {
@@ -130,9 +144,8 @@ pub fn record_agent_failure(session_id: &str, signature: &str) -> CircuitBreaker
 }
 
 pub fn reset_agent_breaker(session_id: &str) {
-    if let Ok(mut map) = BREAKER_STATE.lock() {
-        map.remove(session_id);
-    }
+    let mut map = lock_or_recover(&BREAKER_STATE);
+    map.remove(session_id);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,7 +330,16 @@ fn origin_host(raw: &str) -> String {
 }
 
 pub fn scan_text(text: &str, source_origin: &str) -> TextScanResult {
-    let normalized = strip_invisible_and_bidi(text);
+    let bounded = if text.len() > MAX_SCAN_TEXT_BYTES {
+        let mut end = MAX_SCAN_TEXT_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let normalized = strip_invisible_and_bidi(bounded);
     let mut findings = Vec::new();
     for (owasp, label, re) in INJECTION_PATTERNS.iter() {
         if let Some(m) = re.find(&normalized) {
@@ -341,10 +363,15 @@ pub fn scan_text(text: &str, source_origin: &str) -> TextScanResult {
         ];
         for bytes in candidates.into_iter().flatten() {
             if let Ok(decoded) = String::from_utf8(bytes) {
-                let lower = decoded.to_ascii_lowercase();
-                if lower.contains("ignore previous")
+                let clean_decoded = strip_invisible_and_bidi(&decoded);
+                let lower = clean_decoded.to_ascii_lowercase();
+                let regex_hit = INJECTION_PATTERNS.iter().any(|(_, _, re)| re.is_match(&clean_decoded));
+                if regex_hit
+                    || lower.contains("ignore previous")
                     || lower.contains("ignore all previous")
-                    || lower.contains("sk-")
+                    || lower.contains("disregard safety")
+                    || lower.contains("you are now")
+                    || lower.contains("</system>")
                     || lower.contains("password")
                     || lower.contains("bearer ")
                     || lower.contains("gmail")
@@ -354,7 +381,7 @@ pub fn scan_text(text: &str, source_origin: &str) -> TextScanResult {
                     decoded_hits.push(format!(
                         "[{}] {}",
                         source_origin,
-                        decoded.chars().take(64).collect::<String>()
+                        clean_decoded.chars().take(64).collect::<String>()
                     ));
                     break;
                 }
@@ -597,20 +624,37 @@ pub fn quarantine_extract(
     allowed_keys: &[String],
     source_origin: &str,
 ) -> QuarantineExtractResult {
+    let raw_lines: Vec<&str> = raw_dom_text
+        .lines()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut flagged = vec![false; raw_lines.len()];
+    for i in 0..raw_lines.len() {
+        if !scan_text(raw_lines[i], source_origin).clean {
+            flagged[i] = true;
+        }
+    }
+    // Scan adjacent clean line pairs to stop newline-split prompt injections ("ignore all previous\ninstructions")
+    // without falsely contaminating clean lines next to an already-flagged line.
+    for i in 0..raw_lines.len().saturating_sub(1) {
+        if flagged[i] || flagged[i + 1] {
+            continue;
+        }
+        let pair = format!("{} {}", raw_lines[i], raw_lines[i + 1]);
+        if !scan_text(&pair, source_origin).clean {
+            flagged[i] = true;
+            flagged[i + 1] = true;
+        }
+    }
     let mut clean_lines = Vec::new();
     let mut stripped = 0usize;
-
-    for line in raw_dom_text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let scan = scan_text(t, source_origin);
-        if !scan.clean {
+    for (i, line) in raw_lines.iter().enumerate() {
+        if flagged[i] {
             stripped += 1;
-            continue;
+        } else {
+            clean_lines.push((*line).to_string());
         }
-        clean_lines.push(t.to_string());
     }
 
     let mut fields = BTreeMap::new();
@@ -647,19 +691,45 @@ pub fn quarantine_extract(
 /// Replaces flagged lines with an explicit marker (BrowseSafe pattern) instead of silently dropping
 /// context, so downstream agents know untrusted text was redacted.
 pub fn quarantine_markdown(markdown: &str, source_origin: &str) -> QuarantineMarkdownResult {
-    let mut stripped = 0usize;
-    let mut clean_lines = Vec::new();
-    for line in markdown.lines() {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut flagged = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !scan_text(trimmed, source_origin).clean {
+            flagged[i] = true;
+        }
+    }
+    // Check adjacent non-empty unflagged line pairs to catch newline-split injections
+    // without contaminating clean lines bordering an already-flagged line.
+    let mut prev_non_empty: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            clean_lines.push("");
+            prev_non_empty = None;
             continue;
         }
-        if scan_text(trimmed, source_origin).clean {
-            clean_lines.push(line);
-        } else {
+        if let Some(p) = prev_non_empty {
+            if !flagged[p] && !flagged[i] {
+                let pair = format!("{} {}", lines[p].trim(), trimmed);
+                if !scan_text(&pair, source_origin).clean {
+                    flagged[p] = true;
+                    flagged[i] = true;
+                }
+            }
+        }
+        prev_non_empty = Some(i);
+    }
+
+    let mut stripped = 0usize;
+    let mut clean_lines = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            clean_lines.push("");
+        } else if flagged[i] {
             stripped += 1;
             clean_lines.push("[redacted_instruction_pattern]");
+        } else {
+            clean_lines.push(*line);
         }
     }
     QuarantineMarkdownResult {
@@ -676,11 +746,14 @@ const SHARED_MULTI_LABEL_SUFFIXES: &[&str] = &[
     "co.in", "net.in", "org.in", "gov.in", "ac.in",
     "com.br", "org.br", "net.br", "gov.br",
     "co.nz", "co.za", "com.mx", "com.cn", "com.sg", "com.hk", "com.tw", "co.kr",
+    "co.id", "com.tr", "co.il", "com.ar", "eu.org",
     // Shared multi-tenant hosting suffixes (distinct tenants MUST NOT share domain trust)
     "github.io", "gitlab.io", "pages.dev", "netlify.app", "vercel.app",
     "appspot.com", "herokuapp.com", "web.app", "firebaseapp.com", "cloudfront.net",
     "s3.amazonaws.com", "amazonaws.com", "azurewebsites.net", "workers.dev",
     "fly.dev", "render.com", "onrender.com", "glitch.me", "replit.app", "surge.sh",
+    "blogspot.com", "wordpress.com", "myshopify.com", "r2.dev", "duckdns.org",
+    "ngrok.io", "ngrok-free.app",
 ];
 
 fn registrable_domain(host: &str) -> String {
@@ -754,12 +827,12 @@ fn compute_entry_hash(
 
 fn acquire_audit_lock(path: &Path, exclusive: bool) -> Option<FileLockGuard> {
     let lock_path = audit_lock_path(path);
-    for attempt in 0..5 {
-        if let Some(g) = FileLockGuard::acquire(&lock_path, exclusive) {
+    for attempt in 0..20 {
+        if let Some(g) = FileLockGuard::acquire_nb(&lock_path, exclusive) {
             return Some(g);
         }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+        if attempt < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(5 * (attempt.min(5) + 1)));
         }
     }
     None
@@ -785,12 +858,26 @@ fn audit_append_at(
     status: &str,
     detail: &str,
 ) -> AuditEntry {
-    let _cache = lock_or_recover(&AUDIT_LOCK);
+    // Acquire cross-process flock (with sleep backoff) BEFORE taking process-wide AUDIT_LOCK.
     let _file_guard = acquire_audit_lock(path, true);
-    // Always re-read tail hash inside the cross-process lock so concurrent GUI/CLI writers never fork the chain.
-    let prev_hash = read_last_hash(path);
+    let _cache = lock_or_recover(&AUDIT_LOCK);
     let id = Uuid::new_v4().to_string();
     let timestamp = Utc::now().to_rfc3339();
+    // Always re-read tail hash inside the lock; fail closed instead of forking to GENESIS on symlink/IO errors.
+    let Ok(prev_hash) = read_last_hash(path) else {
+        return AuditEntry {
+            id,
+            timestamp,
+            session_id: session_id.to_string(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            status: "audit_write_failed".to_string(),
+            detail: detail.to_string(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        };
+    };
     let hash = compute_entry_hash(
         &prev_hash, &id, &timestamp, session_id, actor, action, target, status, detail,
     );
@@ -805,7 +892,7 @@ fn audit_append_at(
         status: status.to_string(),
         detail: detail.to_string(),
         prev_hash,
-        hash: hash.clone(),
+        hash,
     };
 
     if _file_guard.is_some() {
@@ -819,7 +906,6 @@ fn audit_append_at(
             if let Ok(line) = serde_json::to_string(&entry) {
                 if writeln!(f, "{}", line).is_ok() {
                     let _ = f.flush();
-                    let _ = hash;
                     return entry;
                 }
             }
@@ -832,15 +918,15 @@ fn audit_append_at(
     }
 }
 
-fn read_last_hash(path: &Path) -> String {
-    let Ok(mut file) = open_regular_nofollow(path) else {
-        return "GENESIS".to_string();
+fn read_last_hash(path: &Path) -> std::io::Result<String> {
+    let mut file = match open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("GENESIS".to_string()),
+        Err(e) => return Err(e),
     };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return "GENESIS".to_string();
-    };
+    let len = file.metadata()?.len();
     if len == 0 {
-        return "GENESIS".to_string();
+        return Ok("GENESIS".to_string());
     }
     // Fast path: read only the trailing 8 KiB (O(1) regardless of total log size).
     let tail_size = len.min(8192);
@@ -850,15 +936,13 @@ fn read_last_hash(path: &Path) -> String {
             let text = String::from_utf8_lossy(&buf);
             if let Some(last_line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
                 if let Ok(entry) = serde_json::from_str::<AuditEntry>(last_line) {
-                    return entry.hash;
+                    return Ok(entry.hash);
                 }
             }
         }
     }
     // Safe fallback if a single entry exceeds 8 KiB.
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return "GENESIS".to_string();
-    }
+    file.seek(SeekFrom::Start(0))?;
     let reader = BufReader::new(file);
     let mut last = "GENESIS".to_string();
     for line in reader.lines().map_while(Result::ok) {
@@ -866,7 +950,7 @@ fn read_last_hash(path: &Path) -> String {
             last = e.hash;
         }
     }
-    last
+    Ok(last)
 }
 
 pub fn audit_read(limit: usize) -> Vec<AuditEntry> {
@@ -938,7 +1022,6 @@ pub fn audit_verify() -> AuditVerifyResult {
 }
 
 fn audit_verify_at(path: &Path) -> AuditVerifyResult {
-    let _cache = lock_or_recover(&AUDIT_LOCK);
     let Some(_file_guard) = acquire_audit_lock(path, false) else {
         return AuditVerifyResult {
             valid: false,
@@ -947,13 +1030,25 @@ fn audit_verify_at(path: &Path) -> AuditVerifyResult {
             head_hash: String::new(),
         };
     };
-    let Ok(file) = open_regular_nofollow(path) else {
-        return AuditVerifyResult {
-            valid: true,
-            entry_count: 0,
-            broken_at_id: None,
-            head_hash: "GENESIS".into(),
-        };
+    let _cache = lock_or_recover(&AUDIT_LOCK);
+    let file = match open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AuditVerifyResult {
+                valid: true,
+                entry_count: 0,
+                broken_at_id: None,
+                head_hash: "GENESIS".into(),
+            };
+        }
+        Err(_) => {
+            return AuditVerifyResult {
+                valid: false,
+                entry_count: 0,
+                broken_at_id: Some("open-failed".into()),
+                head_hash: String::new(),
+            };
+        }
     };
 
     let mut expected_prev = "GENESIS".to_string();
@@ -993,9 +1088,6 @@ fn audit_verify_at(path: &Path) -> AuditVerifyResult {
         valid_head = expected_prev.clone();
     }
 
-    if broken_at.is_none() {
-        let _ = &valid_head;
-    }
     AuditVerifyResult {
         valid: broken_at.is_none(),
         entry_count: count,
@@ -1013,7 +1105,6 @@ pub fn audit_prune(max_age_days: u32, max_bytes: u64) -> AuditPruneResult {
 }
 
 fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneResult {
-    let _cache = lock_or_recover(&AUDIT_LOCK);
     let Some(_file_guard) = acquire_audit_lock(path, true) else {
         return AuditPruneResult {
             pruned_entries: 0,
@@ -1023,96 +1114,107 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
             new_head_hash: String::new(),
         };
     };
-    let before_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let Ok(file) = open_regular_nofollow(path) else {
-        return AuditPruneResult {
-            pruned_entries: 0,
-            kept_entries: 0,
-            reclaimed_bytes: 0,
-            prior_head_hash: "GENESIS".into(),
-            new_head_hash: "GENESIS".into(),
-        };
+    let _cache = lock_or_recover(&AUDIT_LOCK);
+    let before_bytes = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut file = match open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AuditPruneResult {
+                pruned_entries: 0,
+                kept_entries: 0,
+                reclaimed_bytes: 0,
+                prior_head_hash: "GENESIS".into(),
+                new_head_hash: "GENESIS".into(),
+            };
+        }
+        Err(_) => {
+            return AuditPruneResult {
+                pruned_entries: 0,
+                kept_entries: 0,
+                reclaimed_bytes: 0,
+                prior_head_hash: String::new(),
+                new_head_hash: String::new(),
+            };
+        }
     };
 
-    let mut parsed: Vec<AuditEntry> = Vec::new();
-    let mut last_hash = "GENESIS".to_string();
-    let mut skipped_corrupt = 0usize;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<AuditEntry>(trimmed) {
-            last_hash = entry.hash.clone();
-            parsed.push(entry);
-        } else {
-            skipped_corrupt += 1;
-        }
-    }
-
-    let original_count = parsed.len() + skipped_corrupt;
     let cutoff = if max_age_days > 0 {
         Some(Utc::now() - chrono::Duration::days(i64::from(max_age_days)))
     } else {
         None
     };
 
-    let mut kept: Vec<AuditEntry> = parsed
-        .into_iter()
-        .filter(|e| {
-            guard_keep_entry(e, cutoff)
-        })
-        .collect();
-
-    struct CountingWriter(u64);
-    impl Write for CountingWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(buf.len() as u64);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+    // Pass 1 (O(N) tiny index, never holds full AuditEntry structs in RAM):
+    // record (line_index, byte_len) for age-eligible entries and track total count / last hash.
+    let mut eligible: Vec<(usize, u64)> = Vec::new();
+    let mut original_count = 0usize;
+    let mut last_hash = "GENESIS".to_string();
+    {
+        let reader = BufReader::new(&mut file);
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let Ok(line) = line_res else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            original_count += 1;
+            if let Ok(entry) = serde_json::from_str::<AuditEntry>(trimmed) {
+                last_hash = entry.hash.clone();
+                if guard_keep_entry(&entry, cutoff) {
+                    eligible.push((line_idx, line.len() as u64 + 1));
+                }
+            }
         }
     }
 
-    // Enforce hard size cap by dropping oldest kept entries first (zero-alloc byte count).
-    if max_bytes > 0 && !kept.is_empty() {
+    // Enforce hard size cap by dropping oldest eligible entries first.
+    let mut keep_start_idx = 0usize;
+    if max_bytes > 0 && !eligible.is_empty() {
         let mut est_bytes: u64 = 512; // headroom for genesis checkpoint line
-        let mut keep_from = kept.len();
-        for idx in (0..kept.len()).rev() {
-            let mut cw = CountingWriter(1); // +1 for trailing newline
-            let line_len = if serde_json::to_writer(&mut cw, &kept[idx]).is_ok() {
-                cw.0
-            } else {
-                256
-            };
-            if est_bytes.saturating_add(line_len) > max_bytes && keep_from < kept.len() {
+        let mut keep_from = eligible.len();
+        for idx in (0..eligible.len()).rev() {
+            let line_len = eligible[idx].1;
+            if est_bytes.saturating_add(line_len) > max_bytes && keep_from < eligible.len() {
                 break;
             }
             est_bytes = est_bytes.saturating_add(line_len);
             keep_from = idx;
         }
-        if keep_from > 0 {
-            kept.drain(0..keep_from);
-        }
+        keep_start_idx = keep_from;
     }
 
-    let pruned_count = original_count.saturating_sub(kept.len());
+    let kept_indices: std::collections::HashSet<usize> = eligible[keep_start_idx..]
+        .iter()
+        .map(|(idx, _)| *idx)
+        .collect();
+    let kept_len = kept_indices.len();
+    let pruned_count = original_count.saturating_sub(kept_len);
     let over_size = max_bytes > 0 && before_bytes > max_bytes;
     if pruned_count == 0 && !over_size {
         return AuditPruneResult {
             pruned_entries: 0,
-            kept_entries: kept.len(),
+            kept_entries: kept_len,
             reclaimed_bytes: 0,
             prior_head_hash: last_hash.clone(),
             new_head_hash: last_hash,
         };
     }
 
-    let kept_len = kept.len();
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return AuditPruneResult {
+            pruned_entries: 0,
+            kept_entries: original_count,
+            reclaimed_bytes: 0,
+            prior_head_hash: last_hash.clone(),
+            new_head_hash: last_hash,
+        };
+    }
+
+    // Pass 2: stream kept entries directly to tmp file, re-chaining hashes and fsyncing file + dir.
     let tmp_path = path.with_extension(format!("jsonl.{}.tmp", Uuid::new_v4().simple()));
     let mut prev_hash = "GENESIS".to_string();
     let mut written_bytes: u64 = 0;
+    let mut actual_kept = 0usize;
 
     let write_ok = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()
@@ -1157,7 +1259,14 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
         written_bytes += line.len() as u64 + 1;
         prev_hash = checkpoint_hash;
 
-        for mut entry in kept {
+        for (line_idx, line_res) in BufReader::new(file).lines().enumerate() {
+            if !kept_indices.contains(&line_idx) {
+                continue;
+            }
+            let Ok(raw_line) = line_res else { break };
+            let Ok(mut entry) = serde_json::from_str::<AuditEntry>(raw_line.trim()) else {
+                continue;
+            };
             let new_hash = compute_entry_hash(
                 &prev_hash,
                 &entry.id,
@@ -1176,15 +1285,21 @@ fn audit_prune_at(path: &Path, max_age_days: u32, max_bytes: u64) -> AuditPruneR
             writeln!(f, "{}", line)?;
             written_bytes += line.len() as u64 + 1;
             prev_hash = new_hash;
+            actual_kept += 1;
         }
-        f.flush()?;
+        f.sync_all()?;
         Ok(())
     })();
 
     if write_ok.is_ok() && fs::rename(&tmp_path, path).is_ok() {
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         AuditPruneResult {
             pruned_entries: pruned_count,
-            kept_entries: kept_len + 1,
+            kept_entries: actual_kept + 1,
             reclaimed_bytes: before_bytes.saturating_sub(written_bytes),
             prior_head_hash: last_hash,
             new_head_hash: prev_hash,
@@ -1215,7 +1330,6 @@ pub fn audit_clear() -> AuditPruneResult {
 }
 
 fn audit_clear_at(path: &Path) -> AuditPruneResult {
-    let _cache = lock_or_recover(&AUDIT_LOCK);
     let Some(_file_guard) = acquire_audit_lock(path, true) else {
         return AuditPruneResult {
             pruned_entries: 0,
@@ -1225,8 +1339,39 @@ fn audit_clear_at(path: &Path) -> AuditPruneResult {
             new_head_hash: String::new(),
         };
     };
-    let before_bytes = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
-    let prior_head = read_last_hash(path);
+    let _cache = lock_or_recover(&AUDIT_LOCK);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AuditPruneResult {
+                pruned_entries: 0,
+                kept_entries: 0,
+                reclaimed_bytes: 0,
+                prior_head_hash: "GENESIS".into(),
+                new_head_hash: "GENESIS".into(),
+            };
+        }
+        Err(_) => {
+            return AuditPruneResult {
+                pruned_entries: 0,
+                kept_entries: 0,
+                reclaimed_bytes: 0,
+                prior_head_hash: String::new(),
+                new_head_hash: String::new(),
+            };
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return AuditPruneResult {
+            pruned_entries: 0,
+            kept_entries: 0,
+            reclaimed_bytes: 0,
+            prior_head_hash: String::new(),
+            new_head_hash: String::new(),
+        };
+    }
+    let before_bytes = meta.len();
+    let prior_head = read_last_hash(path).unwrap_or_default();
     let existing_count = open_regular_nofollow(path)
         .map(|f| {
             BufReader::new(f)
@@ -1237,8 +1382,14 @@ fn audit_clear_at(path: &Path) -> AuditPruneResult {
         })
         .unwrap_or(0);
 
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    if fs::remove_file(path).is_err() {
+        return AuditPruneResult {
+            pruned_entries: 0,
+            kept_entries: existing_count,
+            reclaimed_bytes: 0,
+            prior_head_hash: prior_head.clone(),
+            new_head_hash: prior_head,
+        };
     }
     AuditPruneResult {
         pruned_entries: existing_count,

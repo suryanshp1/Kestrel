@@ -74,12 +74,21 @@ jobs:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-swift-audit.jsonl
         run: make test-swift
 
+      - name: Verify web JS syntax
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            node --check Resources/web/app.js
+            node --check Resources/web/webmcp-demo.js
+          else
+            echo "SKIP: node not installed"
+          fi
+
       - name: Verify metrics, signature & OWASP red-team SLAs
         env:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-metrics-audit.jsonl
         run: |
           chmod +x scripts/verify-metrics.sh
-          ./scripts/verify-metrics.sh
+          ./scripts/verify-metrics.sh --skip-tests
 
       - name: Upload DMG artifact
         if: github.event_name == 'push'

@@ -222,23 +222,29 @@ fn bytes_into_string_lossy(buf: Vec<u8>) -> String {
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+const MAX_CONTINUATION_FRAMES: usize = 1024;
+
 fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: bool) -> io::Result<WsMessage> {
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
+    let mut frag_count: usize = 0;
     loop {
         let remaining = max_payload.saturating_sub(frag_buf.len());
         let (fin, opcode, payload) = read_single_frame(stream, remaining, require_masked)?;
         match opcode {
-            0x8 => return Ok(WsMessage::Close),
-            0x9 => {
-                if frag_opcode.is_none() {
-                    return Ok(WsMessage::Ping(payload));
+            0x8..=0xA => {
+                if !fin || payload.len() > 125 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid WebSocket control frame"));
                 }
-                continue;
-            }
-            0xA => {
+                if opcode == 0x8 {
+                    return Ok(WsMessage::Close);
+                }
                 if frag_opcode.is_none() {
-                    return Ok(WsMessage::Pong(payload));
+                    return Ok(if opcode == 0x9 {
+                        WsMessage::Ping(payload)
+                    } else {
+                        WsMessage::Pong(payload)
+                    });
                 }
                 continue;
             }
@@ -251,10 +257,15 @@ fn read_frame_inner(stream: &mut impl Read, max_payload: usize, require_masked: 
                 }
                 frag_opcode = Some(opcode);
                 frag_buf = payload;
+                frag_count = 0;
             }
             0x0 => {
                 if frag_opcode.is_none() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected continuation frame"));
+                }
+                frag_count += 1;
+                if frag_count > MAX_CONTINUATION_FRAMES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Too many WebSocket continuation frames"));
                 }
                 if frag_buf.len().saturating_add(payload.len()) > max_payload {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Fragmented WebSocket message exceeds limit"));
@@ -290,7 +301,8 @@ pub fn client_connect(addr: &str, path: &str) -> io::Result<TcpStream> {
     let mut reader = BufReader::new(&mut stream);
     let mut status = String::new();
     crate::util::read_bounded_line(&mut reader, &mut status, crate::util::MAX_HTTP_HEADER_LINE_BYTES)?;
-    if !status.contains("101") {
+    let status_code = status.split_whitespace().nth(1).unwrap_or("");
+    if !status.starts_with("HTTP/1.1 ") || status_code != "101" {
         return Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("WS upgrade failed: {}", status.trim())));
     }
     let expected = compute_accept_key(&key);

@@ -1213,14 +1213,36 @@ extension AgentEngine {
         let originalURL = URL(fileURLWithPath: expanded).standardizedFileURL
         let resolvedURL = originalURL.resolvingSymlinksInPath().standardizedFileURL
 
-        let blockedFilenames: Set<String> = ["mcp.token", "cdp.token"]
+        let blockedFilenames: Set<String> = [
+            "mcp.token", "cdp.token", "state.json", "history.json",
+            "bookmarks.json", "downloads.json", "reading_list.json",
+            "session_audit.jsonl", ".netrc", ".npmrc", ".pypirc", "credentials",
+        ]
         if blockedFilenames.contains(originalURL.lastPathComponent.lowercased())
             || blockedFilenames.contains(resolvedURL.lastPathComponent.lowercased()) {
-            return .failure(UploadPathError(message: "Refusing to upload sensitive token file"))
+            return .failure(UploadPathError(message: "Refusing to upload sensitive credential or browser state file"))
         }
 
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let homeResolved = home.resolvingSymlinksInPath().standardizedFileURL
+        let appSupportDir = KestrelPaths.appSupportDirectory.standardizedFileURL
+        let appSupportResolved = appSupportDir.resolvingSymlinksInPath().standardizedFileURL
+        let relativeSensitiveDirs = [
+            "Library/Keychains",
+            "Library/Safari",
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Arc",
+            "Library/Application Support/BraveSoftware",
+            "Library/Application Support/Firefox",
+            "Library/Application Support/Kestrel",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".config/gcloud",
+            ".config/gh",
+        ]
         var blockedPrefixes: [String] = [
             "/etc",
             "/private/etc",
@@ -1228,17 +1250,13 @@ extension AgentEngine {
             "/private/var/db",
             "/System",
             "/Library/Keychains",
-            home.appendingPathComponent("Library/Keychains").path,
-            home.appendingPathComponent(".ssh").path,
-            home.appendingPathComponent(".aws").path,
-            home.appendingPathComponent(".gnupg").path,
-            home.appendingPathComponent(".config/gcloud").path,
-            homeResolved.appendingPathComponent("Library/Keychains").path,
-            homeResolved.appendingPathComponent(".ssh").path,
-            homeResolved.appendingPathComponent(".aws").path,
-            homeResolved.appendingPathComponent(".gnupg").path,
-            homeResolved.appendingPathComponent(".config/gcloud").path,
+            appSupportDir.path,
+            appSupportResolved.path,
         ]
+        for rel in relativeSensitiveDirs {
+            blockedPrefixes.append(home.appendingPathComponent(rel).path)
+            blockedPrefixes.append(homeResolved.appendingPathComponent(rel).path)
+        }
         blockedPrefixes = blockedPrefixes.map { $0.lowercased() }
 
         let origLower = originalURL.path.lowercased()

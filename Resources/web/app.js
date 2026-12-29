@@ -569,7 +569,7 @@
       ]);
       tile.addEventListener('click', () => {
         if (hasNativeBridge) postNative('navigateCurrent', { url: item.url });
-        else window.open(item.url, '_blank', 'noopener');
+        else if (/^https?:\/\//i.test(item.url)) window.open(item.url, '_blank', 'noopener');
       });
 
       const wrap = el('div', { className: 'ntp-tile-wrap' }, [tile]);
@@ -1449,7 +1449,7 @@
     if (hasNativeBridge) postNative('copyText', { text: txt });
     else if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(txt).then(() => {
-        window.__kestrelFeedback('agent-feedback', 'Copied --slim MCP configuration (8 core tools).', 'ok');
+        window.__kestrelFeedback('agent-feedback', 'Copied --slim MCP configuration (10 core tools).', 'ok');
       }).catch(() => {
         window.__kestrelFeedback('agent-feedback', 'Clipboard access denied — copy snippet manually.', 'warn');
       });

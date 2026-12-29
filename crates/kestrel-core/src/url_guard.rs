@@ -44,12 +44,34 @@ pub fn is_always_blocked_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || oct[0] == 0
+                || oct == [100, 100, 100, 200] // Alibaba Cloud IMDS
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_always_blocked_ip(std::net::IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            // Extract embedded IPv4 from transitional IPv6 encodings so IMDS/link-local cannot bypass.
+            let embedded_v4 = if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 && !v6.is_loopback() && !v6.is_unspecified() {
+                // IPv4-compatible ::a.b.c.d
+                Some(std::net::Ipv4Addr::from([(seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8]))
+            } else if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
+                // IPv4-translated ::ffff:0:a.b.c.d
+                Some(std::net::Ipv4Addr::from([(seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8]))
+            } else if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                // NAT64 64:ff9b::a.b.c.d
+                Some(std::net::Ipv4Addr::from([(seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8]))
+            } else if seg[0] == 0x2002 {
+                // 6to4 2002:aabb:ccdd::
+                Some(std::net::Ipv4Addr::from([(seg[1] >> 8) as u8, seg[1] as u8, (seg[2] >> 8) as u8, seg[2] as u8]))
+            } else {
+                None
+            };
+            if let Some(v4) = embedded_v4 {
+                if is_always_blocked_ip(std::net::IpAddr::V4(v4)) {
+                    return true;
+                }
+            }
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10

@@ -54,9 +54,8 @@ pub fn run_batch(urls: Vec<String>, max_workers: usize, profile: &str) -> Worker
     let t0 = Instant::now();
     let cap = max_workers.clamp(1, 5);
     let urls: Vec<String> = urls.into_iter().take(MAX_BATCH_URLS).collect();
-    let lightpanda_session: Option<Arc<Mutex<LightpandaSession>>> =
-        LightpandaSession::try_spawn().map(|s| Arc::new(Mutex::new(s)));
-    let lightpanda_available = lightpanda_session.is_some();
+    let lightpanda_available = router::lightpanda_path().is_some();
+    let lightpanda_pool: Arc<Mutex<Vec<LightpandaSession>>> = Arc::new(Mutex::new(Vec::new()));
 
     let total_urls = urls.len();
     let queue: Arc<Mutex<VecDeque<(usize, String)>>> = Arc::new(Mutex::new(
@@ -72,11 +71,15 @@ pub fn run_batch(urls: Vec<String>, max_workers: usize, profile: &str) -> Worker
         let q = Arc::clone(&queue);
         let out = Arc::clone(&results_buf);
         let prof = profile.to_string();
-        let lp = lightpanda_session.clone();
+        let lp_pool = if lightpanda_available {
+            Some(Arc::clone(&lightpanda_pool))
+        } else {
+            None
+        };
         handles.push(thread::spawn(move || loop {
             let next = q.lock().ok().and_then(|mut g| g.pop_front());
             let Some((idx, raw_url)) = next else { break };
-            let r = execute_single(&raw_url, &prof, lp.as_deref());
+            let r = execute_single(&raw_url, &prof, lp_pool.as_deref());
             if let Ok(mut g) = out.lock() {
                 g.push((idx, r));
             }
@@ -85,7 +88,7 @@ pub fn run_batch(urls: Vec<String>, max_workers: usize, profile: &str) -> Worker
     for h in handles {
         let _ = h.join();
     }
-    drop(lightpanda_session);
+    drop(lightpanda_pool);
 
     let mut indexed = Arc::try_unwrap(results_buf)
         .map(|m| m.into_inner().unwrap_or_default())
@@ -117,7 +120,7 @@ pub fn run_batch(urls: Vec<String>, max_workers: usize, profile: &str) -> Worker
 fn execute_single(
     raw_url: &str,
     profile: &str,
-    lightpanda: Option<&Mutex<LightpandaSession>>,
+    lightpanda_pool: Option<&Mutex<Vec<LightpandaSession>>>,
 ) -> WorkerTaskResult {
     let t0 = Instant::now();
     let val = url_guard::validate_url(raw_url, profile);
@@ -160,12 +163,24 @@ fn execute_single(
         };
     }
 
-    // Prefer optional user-installed AGPL-isolated Lightpanda CDP sidecar over loopback WebSocket;
-    // fall back cleanly to shared redirect-checked zero-paint HTTP fetch when absent.
-    let (engine, http_status, body) = if let Some(lp) = lightpanda
-        .and_then(|m| m.lock().ok())
-        .and_then(|mut s| s.fetch(&url))
-    {
+    // Prefer optional user-installed AGPL-isolated Lightpanda CDP sidecar via a per-worker pool
+    // (avoids global mutex serialization and drops dead sessions immediately on timeout/error).
+    let lp_body = lightpanda_pool.and_then(|pool| {
+        let mut session = pool
+            .lock()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .or_else(LightpandaSession::try_spawn)?;
+        let fetched = session.fetch(&url);
+        if fetched.is_some() {
+            if let Ok(mut p) = pool.lock() {
+                p.push(session);
+            }
+        }
+        // On None/timeout, session is dropped here so its dead socket is never reused.
+        fetched
+    });
+    let (engine, http_status, body) = if let Some(lp) = lp_body {
         ("lightpanda_cdp".to_string(), 200u32, lp)
     } else {
         match http_client::fetch_checked(&url, &HttpFetchOptions::zero_paint(profile)) {
@@ -296,7 +311,22 @@ impl LightpandaSession {
         .to_string();
 
         ws::write_text(&mut self.stream, &nav_cmd, true).ok()?;
-        let _ = ws::read_frame(&mut self.stream, 4 * 1024 * 1024);
+        let mut navigated = false;
+        for _ in 0..8 {
+            if let Ok(ws::WsMessage::Text(txt)) = ws::read_frame(&mut self.stream, 4 * 1024 * 1024) {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("id").and_then(Value::as_u64) == Some(nav_id) {
+                        navigated = true;
+                        break;
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+        if !navigated {
+            return None;
+        }
         ws::write_text(&mut self.stream, &eval_cmd, true).ok()?;
         for _ in 0..6 {
             if let Ok(ws::WsMessage::Text(txt)) = ws::read_frame(&mut self.stream, 4 * 1024 * 1024) {

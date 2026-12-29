@@ -244,13 +244,19 @@ extension MainWindowController {
     }
 
     func verifyAuditChain() {
-        let v = KestrelCoreBridge.auditVerify()
-        store.recordEvent(
-            actor: "audit", action: "verify_chain", target: "\(v.entry_count) entries",
-            status: v.valid ? "ok" : "blocked",
-            detail: v.valid ? "SHA-256 chain valid" : "Chain broken at \(v.broken_at_id ?? "unknown")",
-            tokens: 0, owasp: "ASI10"
-        )
+        Task { [weak self] in
+            let v = await Task.detached(priority: .utility) {
+                KestrelCoreBridge.auditVerify()
+            }.value
+            await MainActor.run {
+                self?.store.recordEvent(
+                    actor: "audit", action: "verify_chain", target: "\(v.entry_count) entries",
+                    status: v.valid ? "ok" : "blocked",
+                    detail: v.valid ? "SHA-256 chain valid" : "Chain broken at \(v.broken_at_id ?? "unknown")",
+                    tokens: 0, owasp: "ASI10"
+                )
+            }
+        }
     }
 
     @objc func exportBookmarksHTML() {

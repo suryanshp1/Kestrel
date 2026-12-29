@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' kestrel:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' kestrel:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>New Tab</title>
   <link rel="stylesheet" href="font.css">
@@ -693,7 +693,7 @@
         <div class="k-subpanel" data-subpanel="mcp" hidden>
           <div class="k-section-head">
             <h2>Connect Claude Code, Cursor, or Codex</h2>
-            <p class="k-note">Local stdio server over a private 0600 Unix socket. Use <span class="k-mono">--slim</span> for an 8-tool footprint.</p>
+            <p class="k-note">Local stdio server over a private 0600 Unix socket. Use <span class="k-mono">--slim</span> for a 10-tool footprint.</p>
           </div>
           <div class="k-form-row">
             <button type="button" class="k-btn" id="btn-copy-mcp">Copy stdio config</button>

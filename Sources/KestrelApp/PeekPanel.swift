@@ -25,7 +25,7 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         for list in ruleLists { config.userContentController.add(list) }
         let shieldWorld = WKContentWorld.world(name: "kestrel-shield")
         config.userContentController.addUserScript(
-            WKUserScript(source: "if (location.protocol !== 'kestrel:') {\n\(TabWebViewHost.cachedScriptletJS)\n}", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld)
+            WKUserScript(source: "if (location.protocol !== 'kestrel:' && /(^|\\.)youtube\\.com$/i.test(location.hostname)) {\n\(TabWebViewHost.cachedScriptletJS)\n}", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: shieldWorld)
         )
         self.webView = WKWebView(frame: .zero, configuration: config)
         self.webView.isInspectable = false
@@ -229,37 +229,39 @@ final class PeekOverlayController: NSWindowController, WKUIDelegate, WKNavigatio
         }
     }
 
-    @objc(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:)
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = frame.request.url?.host ?? "Confirm"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        if let win = window {
-            alert.beginSheetModal(for: win) { resp in completionHandler(resp == .alertFirstButtonReturn) }
-        } else {
-            completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            let alert = NSAlert()
+            alert.messageText = frame.request.url?.host ?? "Confirm"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Cancel")
+            if let win = window {
+                alert.beginSheetModal(for: win) { resp in cont.resume(returning: resp == .alertFirstButtonReturn) }
+            } else {
+                cont.resume(returning: alert.runModal() == .alertFirstButtonReturn)
+            }
         }
     }
 
-    @objc(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:)
-    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (String?) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = frame.request.url?.host ?? "Prompt"
-        alert.informativeText = prompt
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        input.stringValue = defaultText ?? ""
-        alert.accessoryView = input
-        alert.window.initialFirstResponder = input
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        if let win = window {
-            alert.beginSheetModal(for: win) { resp in
-                completionHandler(resp == .alertFirstButtonReturn ? input.stringValue : nil)
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
+        await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+            let alert = NSAlert()
+            alert.messageText = frame.request.url?.host ?? "Prompt"
+            alert.informativeText = prompt
+            let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            input.stringValue = defaultText ?? ""
+            alert.accessoryView = input
+            alert.window.initialFirstResponder = input
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Cancel")
+            if let win = window {
+                alert.beginSheetModal(for: win) { resp in
+                    cont.resume(returning: resp == .alertFirstButtonReturn ? input.stringValue : nil)
+                }
+            } else {
+                cont.resume(returning: alert.runModal() == .alertFirstButtonReturn ? input.stringValue : nil)
             }
-        } else {
-            completionHandler(alert.runModal() == .alertFirstButtonReturn ? input.stringValue : nil)
         }
     }
 

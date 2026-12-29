@@ -82,10 +82,15 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
             }
         }
         let pinned_ip = resolved[0].ip();
-        let resolve_arg = if pinned_ip.is_ipv6() {
-            format!("{}:{}:[{}]", host, port, pinned_ip)
+        let formatted_host = if host.contains(':') {
+            format!("[{}]", host)
         } else {
-            format!("{}:{}:{}", host, port, pinned_ip)
+            host.to_string()
+        };
+        let resolve_arg = if pinned_ip.is_ipv6() {
+            format!("{}:{}:[{}]", formatted_host, port, pinned_ip)
+        } else {
+            format!("{}:{}:{}", formatted_host, port, pinned_ip)
         };
 
         // Do not pass --compressed (unbounded decompression bomb bypasses --max-filesize);
@@ -148,8 +153,11 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
         } else {
             (text.as_str(), if status.success() { 200 } else { 0 })
         };
+        if code == 0 {
+            return Err("HTTP fetch failed (timeout, TLS error, or size limit exceeded)".into());
+        }
 
-        // Split after the final HTTP header block (skipping 100 Continue interim headers).
+        // Split after the final HTTP header block (skipping all 1xx interim headers, e.g. 100/102/103).
         let (mut headers, mut body) = ("", raw);
         let mut rem = raw;
         loop {
@@ -162,8 +170,13 @@ pub fn fetch_checked(initial_url: &str, opts: &HttpFetchOptions<'_>) -> Result<(
             let candidate_body = &rem[pos + sep_len..];
             headers = candidate_hdrs;
             body = candidate_body;
-            let first_line = candidate_hdrs.lines().next().unwrap_or("");
-            if first_line.contains(" 100 ") && (candidate_body.starts_with("HTTP/")) {
+            let status_code = candidate_hdrs
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if (100..200).contains(&status_code) && candidate_body.starts_with("HTTP/") {
                 rem = candidate_body;
                 continue;
             }
