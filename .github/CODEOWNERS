@@ -1,7 +1,6 @@
-# Update handle/team below once GitHub organization teams are finalized.
-* @kestrel-browser/maintainers
-/crates/kestrel-core/src/camel*.rs @kestrel-browser/maintainers
-/crates/kestrel-core/src/url_guard.rs @kestrel-browser/maintainers
-/crates/kestrel-core/src/proxy.rs @kestrel-browser/maintainers
-/crates/kestrel-core/src/vault.rs @kestrel-browser/maintainers
-/Resources/Kestrel.entitlements @kestrel-browser/maintainers
+* @suryanshp1
+/crates/kestrel-core/src/camel*.rs @suryanshp1
+/crates/kestrel-core/src/url_guard.rs @suryanshp1
+/crates/kestrel-core/src/proxy.rs @suryanshp1
+/crates/kestrel-core/src/vault.rs @suryanshp1
+/Resources/Kestrel.entitlements @suryanshp1

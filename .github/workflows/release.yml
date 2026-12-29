@@ -1,78 +1,241 @@
-name: Release
+name: Kestrel macOS Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    tags: ["v*.*.*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   MACOSX_DEPLOYMENT_TARGET: "15.4"
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-release:
-    name: Build & Publish macOS arm64 DMG
+  build-sign-release:
+    name: Build, Verify & Publish macOS arm64 DMG
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify tag matches Cargo.toml version
+      - name: Verify tag matches Cargo.toml and Info.plist
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          echo "Tag: ${TAG_VERSION} | Cargo.toml: ${CARGO_VERSION}"
-          test "$TAG_VERSION" = "$CARGO_VERSION"
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          CARGO="$(awk -F'"' '/^\[workspace\.package\]/{p=1;next} /^\[/{p=0} p&&/^version *=/{print $2; exit}' Cargo.toml)"
+          PLIST="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist)"
+          if [[ "$TAG" != "$CARGO" || "$TAG" != "$PLIST" ]]; then
+            echo "::error::Tag v$TAG mismatches Cargo.toml=$CARGO Info.plist=$PLIST"
+            exit 1
+          fi
+          echo "VERSION=$TAG" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD" >> "$GITHUB_ENV"
 
-      - name: Build & test
+      - name: Resolve version (manual dry-run)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: |
+          set -euo pipefail
+          echo "VERSION=$(awk -F'"' '/^\[workspace\.package\]/{p=1;next} /^\[/{p=0} p&&/^version *=/{print $2; exit}' Cargo.toml)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist)" >> "$GITHUB_ENV"
+
+      - name: Verify C ABI header parity
+        run: |
+          chmod +x scripts/check-abi.sh
+          ./scripts/check-abi.sh
+
+      - name: Build & test (Rust + Swift)
         env:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-release-audit.jsonl
         run: |
+          set -euo pipefail
           cargo build --release -p kestrel-core
           cargo test --workspace --release
           make dmg
           make test-swift
 
-      - name: Developer ID sign & notarize (when Apple secrets are configured)
+      - name: Import Developer ID cert, API key & optional Passkeys profile
         env:
-          DEVELOPER_ID_APP: ${{ secrets.DEVELOPER_ID_APP }}
-          ASC_KEY_PATH: ${{ secrets.ASC_KEY_PATH }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          KESTREL_PROVISION_PROFILE_BASE64: ${{ secrets.KESTREL_PROVISION_PROFILE_BASE64 }}
         run: |
-          if [ -n "${DEVELOPER_ID_APP:-}" ] && [ -n "${ASC_KEY_PATH:-}" ]; then
-            chmod +x scripts/notarize.sh
-            ./scripts/notarize.sh
-          else
-            echo "WARNING: Developer ID secrets not set; release artifact is ad-hoc signed."
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
+            echo "::notice::No Developer ID certificate configured; release will be ad-hoc signed."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          if [[ -n "${APPLE_API_KEY_P8_BASE64:-}" ]]; then
+            echo "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+            echo "APPLE_API_KEY_P8_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "${KESTREL_PROVISION_PROFILE_BASE64:-}" ]]; then
+            echo "$KESTREL_PROVISION_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/Kestrel.provisionprofile"
+            echo "KESTREL_PROVISION_PROFILE=$RUNNER_TEMP/Kestrel.provisionprofile" >> "$GITHUB_ENV"
           fi
 
-      - name: Verify release SLAs
+      - name: Developer ID sign, notarize & staple (when configured)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_API_KEY_P8_PATH:-}" ]]; then
+            chmod +x scripts/notarize.sh
+            ./scripts/notarize.sh
+            if codesign -d --entitlements - dist/Kestrel.app 2>/dev/null | grep -q "disable-library-validation"; then
+              echo "::error::disable-library-validation leaked into Developer ID build!"
+              exit 1
+            fi
+          fi
+
+      - name: Verify release SLAs & generate SHA-256
         env:
           KESTREL_AUDIT_PATH: ${{ runner.temp }}/kestrel-release-metrics.jsonl
         run: |
+          set -euo pipefail
           chmod +x scripts/verify-metrics.sh
           ./scripts/verify-metrics.sh --skip-tests
-
-      - name: Generate SHA-256 checksum
-        working-directory: dist
-        run: |
-          DMG="$(ls Kestrel-*-arm64.dmg)"
+          cd dist
+          DMG="Kestrel-${VERSION}-arm64.dmg"
           shasum -a 256 "$DMG" > "${DMG}.sha256"
           cat "${DMG}.sha256"
 
+      - name: Generate appcast.xml
+        run: |
+          set -euo pipefail
+          DMG="dist/Kestrel-${VERSION}-arm64.dmg"
+          LENGTH="$(stat -f%z "$DMG")"
+          cat > dist/appcast.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel>
+              <title>Kestrel Updates</title>
+              <link>https://github.com/suryanshp1/Kestrel/releases/latest/download/appcast.xml</link>
+              <description>Release feed for Kestrel macOS browser.</description>
+              <language>en</language>
+              <item>
+                <title>Kestrel ${VERSION}</title>
+                <sparkle:version>${BUILD_NUMBER}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+                <enclosure
+                  url="https://github.com/suryanshp1/Kestrel/releases/download/v${VERSION}/Kestrel-${VERSION}-arm64.dmg"
+                  length="${LENGTH}"
+                  type="application/octet-stream" />
+              </item>
+            </channel>
+          </rss>
+          EOF
+
+      - name: Clean up keychain, API key & profile
+        if: always()
+        run: |
+          [[ -n "${KEYCHAIN_PATH:-}" && -f "$KEYCHAIN_PATH" ]] && security delete-keychain "$KEYCHAIN_PATH" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/Kestrel.provisionprofile"
+
+      - name: Upload dSYMs (private workflow artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kestrel-${{ env.VERSION }}-arm64-dSYM
+          path: dist/dSYM
+          retention-days: 30
+
+      - name: Upload dry-run artifact
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kestrel-${{ env.VERSION }}-arm64
+          path: |
+            dist/Kestrel-*-arm64.dmg
+            dist/Kestrel-*-arm64.dmg.sha256
+            dist/appcast.xml
+
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          draft: true
+          draft: false
           files: |
             dist/Kestrel-*-arm64.dmg
             dist/Kestrel-*-arm64.dmg.sha256
+            dist/appcast.xml
+
+      - name: Update Homebrew tap (Casks/kestrel.rb)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN not set; skipping tap update."
+            exit 0
+          fi
+          SHA256="$(awk '{print $1}' "dist/Kestrel-${VERSION}-arm64.dmg.sha256")"
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::invalid sha256 '$SHA256'"; exit 1; }
+
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+          GIT_TERMINAL_PROMPT=0 git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/suryanshp1/homebrew-tap.git" "$TAP_DIR"
+          CASK="$TAP_DIR/Casks/kestrel.rb"
+          mkdir -p "$TAP_DIR/Casks"
+          cp Packaging/homebrew/kestrel.rb "$CASK"
+          sed -i '' -E "s/^([[:space:]]*version \")[^\"]+(\")/\1${VERSION}\2/" "$CASK"
+          sed -i '' -E "s/^([[:space:]]*sha256 \")[^\"]+(\")/\1${SHA256}\2/" "$CASK"
+          grep -qE "^[[:space:]]*version \"${VERSION}\"$" "$CASK"
+          grep -qE "^[[:space:]]*sha256 \"${SHA256}\"$" "$CASK"
+          ruby -c "$CASK"
+
+          cd "$TAP_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/kestrel.rb
+          git diff --cached --quiet && { echo "Cask unchanged"; exit 0; }
+          git commit -m "chore(cask): bump kestrel to v${VERSION}"
+          for i in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+            sleep $((i * 5))
+          done
+          echo "::error::Failed to push tap after 3 attempts"
+          exit 1
+
+      - name: Trigger Kestrel-web rebuild
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          WEB_DISPATCH_TOKEN: ${{ secrets.WEB_DISPATCH_TOKEN }}
+        run: |
+          if [[ -z "${WEB_DISPATCH_TOKEN:-}" ]]; then
+            echo "::notice::WEB_DISPATCH_TOKEN not set; run 'npm run deploy' in Kestrel-web manually."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${WEB_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/suryanshp1/Kestrel-web/dispatches" \
+            -d "{\"event_type\":\"release_published\",\"client_payload\":{\"version\":\"${VERSION}\"}}"

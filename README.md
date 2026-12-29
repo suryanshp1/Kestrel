@@ -108,6 +108,18 @@ Built on the **Dual-Lane Hybrid Architecture** — see [`docs/ARCHITECTURE.md`](
 
 ## Quick Start
 
+### Install via Homebrew (Recommended)
+
+```bash
+brew install --cask suryanshp1/tap/kestrel
+# Ad-hoc signed builds: clear macOS quarantine on first launch
+xattr -cr /Applications/Kestrel.app
+```
+
+Direct DMG downloads, SHA-256 verification, and documentation live at [kestrel-web.pages.dev](https://kestrel-web.pages.dev).
+
+### Build from Source
+
 ```bash
 # 1. Run Rust (94/94), Swift Testing (183/183), and isolated OWASP red-team tests
 make test

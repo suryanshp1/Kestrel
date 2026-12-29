@@ -14,7 +14,7 @@ use serde_json::json;
 use std::env;
 use std::fs;
 
-const CLI_USAGE: &str = "Usage: kestrel <mcp [--slim] [--allow-private-network] [--http --port N]|cdp <status|serve [--port 9222] [--require-token|--insecure-no-auth] [--allow-private-network]>|fetch <url> [--dump markdown|links|ax|text] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill>";
+const CLI_USAGE: &str = "Usage: kestrel <mcp [--slim] [--allow-private-network] [--http --port N]|cdp <status|serve [--port 9222] [--require-token|--insecure-no-auth] [--allow-private-network]>|fetch <url> [--dump markdown|links|ax|text] [--allow-private-network]|bidi [port]|status|shield [url] [source]|filters [status|update]|pool <urls...>|pipeline <goal> <url> [dom]|bench|pin [file]|vault <encrypt|decrypt> <src>|import [browser]|audit|ext-audit <json>|redteam|kill|version>";
 
 const MAX_VAULT_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -610,6 +610,9 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        "version" | "-V" | "--version" => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
         }
         "help" | "-h" | "--help" => {
             println!("{}", CLI_USAGE);
